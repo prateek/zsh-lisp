@@ -126,6 +126,7 @@ Should:
 Must:
 - Official formatter with stable output (idempotent).
 - CLI integration: `zsh-lisp fmt` for files/stdin.
+- Status (prototype, 2026-01-16): `zsh-lisp fmt [<file>]` prints canonical formatting to stdout (preserves a leading shebang line; comments are not preserved yet).
 
 Should:
 - Minimal config surface, with “house style” defaults.
@@ -175,7 +176,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `run`, `test`, `repl`, and `--help`.
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `fmt`, `run`, `test`, `repl`, and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

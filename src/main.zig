@@ -6,6 +6,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec -- <cmd> [args...]
+    \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
     \\  zsh-lisp test <file>
     \\  zsh-lisp repl
@@ -13,6 +14,7 @@ const help =
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
+    \\  - `fmt` prints formatted source to stdout.
     \\
 ;
 
@@ -37,6 +39,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "exec")) {
         return runExec(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "fmt")) {
+        return runFmt(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "run")) {
@@ -128,6 +134,41 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     stdout.flush() catch return 1;
 
     return childExitCode(payload);
+}
+
+fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    const max_bytes = 16 * 1024 * 1024;
+
+    const source = switch (args_z.len) {
+        2 => std.fs.File.stdin().readToEndAlloc(allocator, max_bytes) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        },
+        3 => std.fs.cwd().readFileAlloc(allocator, argSlice(args_z[2]), max_bytes) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        },
+        else => {
+            writeHelp(std.fs.File.stderr()) catch {};
+            return 2;
+        },
+    };
+    defer allocator.free(source);
+
+    formatSource(allocator, source, stdout) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    stdout.flush() catch return 1;
+    return 0;
 }
 
 fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -252,6 +293,31 @@ fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype)
     }
 }
 
+fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
+    const rest = try writeShebangIfPresent(source, stdout);
+    const forms = try zsh_lisp.lisp.readAll(allocator, rest);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    for (forms) |form| {
+        try zsh_lisp.lisp.writeValue(stdout, form);
+        try stdout.writeByte('\n');
+    }
+}
+
+fn writeShebangIfPresent(source: []const u8, stdout: anytype) anyerror![]const u8 {
+    const parts = splitShebang(source);
+    const line = parts.line orelse return parts.rest;
+
+    try stdout.writeAll(line);
+    if (line.len == 0 or line[line.len - 1] != '\n') {
+        try stdout.writeByte('\n');
+    }
+    return parts.rest;
+}
+
 fn flushIfPossible(writer: anytype) anyerror!void {
     const T = @TypeOf(writer);
     switch (@typeInfo(T)) {
@@ -316,10 +382,24 @@ fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void 
     }
 }
 
+const ShebangParts = struct {
+    line: ?[]const u8,
+    rest: []const u8,
+};
+
+fn splitShebang(source: []const u8) ShebangParts {
+    if (!std.mem.startsWith(u8, source, "#!")) return .{ .line = null, .rest = source };
+    const newline_index = std.mem.indexOfScalar(u8, source, '\n') orelse {
+        return .{ .line = source, .rest = source[0..0] };
+    };
+    return .{
+        .line = source[0 .. newline_index + 1],
+        .rest = source[(newline_index + 1)..],
+    };
+}
+
 fn stripShebang(source: []const u8) []const u8 {
-    if (!std.mem.startsWith(u8, source, "#!")) return source;
-    const newline_index = std.mem.indexOfScalar(u8, source, '\n') orelse return source[0..0];
-    return source[(newline_index + 1)..];
+    return splitShebang(source).rest;
 }
 
 fn runRepl(allocator: std.mem.Allocator) u8 {
@@ -418,6 +498,30 @@ test "runProgram evaluates forms and prints results" {
 
     try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", out.writer());
     try std.testing.expectEqualStrings("3\n7\n", out.items);
+}
+
+test "formatSource prints canonical formatting" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    try formatSource(allocator, "( + 1   2 )\n(+ 3 4)", out.writer());
+    try std.testing.expectEqualStrings("(+ 1 2)\n(+ 3 4)\n", out.items);
+}
+
+test "formatSource preserves shebang line" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const source =
+        \\#!/usr/bin/env zsh-lisp
+        \\( + 1 2 )
+    ;
+    try formatSource(allocator, source, out.writer());
+    try std.testing.expectEqualStrings("#!/usr/bin/env zsh-lisp\n(+ 1 2)\n", out.items);
 }
 
 test "stripShebang removes the first line when present" {
