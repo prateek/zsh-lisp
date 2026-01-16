@@ -4,6 +4,8 @@ const MapEntry = @import("value.zig").MapEntry;
 const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
+const test_registry_name = "__zsh_lisp_tests__";
+
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
     errdefer env.deinit();
@@ -13,6 +15,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("*", .{ .builtin = builtinMul });
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
+    try env.set("is", .{ .builtin = builtinIs });
     try env.set("list", .{ .builtin = builtinList });
 
     return env;
@@ -47,10 +50,12 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
+    if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
     if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
     if (isSymbol(items[0], "macroexpand")) return evalMacroExpand(allocator, env, items);
+    if (isSymbol(items[0], "run-tests")) return evalRunTests(allocator, env, items);
 
     var op = try eval(allocator, env, items[0]);
     defer op.deinit(allocator);
@@ -106,6 +111,27 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     errdefer value.deinit(allocator);
     try env.set(name, value);
     return value;
+}
+
+fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return error.ExpectedArity;
+
+    const name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    const captured_env: *anyopaque = @ptrCast(env);
+    const lambda = try Lambda.create(allocator, captured_env, envRetainOpaque, envReleaseOpaque, &.{}, items[2..]);
+
+    var fn_value: Value = .{ .lambda = lambda };
+    errdefer fn_value.deinit(allocator);
+
+    const root = rootEnv(env);
+    try root.set(name, fn_value);
+    try registerTest(allocator, root, name);
+
+    return fn_value;
 }
 
 fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -327,10 +353,12 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "if") or
         isSymbol(value, "do") or
         isSymbol(value, "def!") or
+        isSymbol(value, "deftest") or
         isSymbol(value, "defmacro!") or
         isSymbol(value, "let*") or
         isSymbol(value, "fn*") or
-        isSymbol(value, "macroexpand");
+        isSymbol(value, "macroexpand") or
+        isSymbol(value, "run-tests");
 }
 
 fn builtinAdd(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -522,6 +550,13 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     return .{ .boolean = true };
 }
 
+fn builtinIs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len != 1) return error.ExpectedArity;
+    if (isTruthy(args[0])) return .{ .boolean = true };
+    return error.AssertionFailed;
+}
+
 fn builtinList(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     const out = try allocator.alloc(Value, args.len);
     var i: usize = 0;
@@ -533,6 +568,221 @@ fn builtinList(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         out[i] = try args[i].clone(allocator);
     }
     return .{ .list = out };
+}
+
+fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 1) return error.ExpectedArity;
+
+    const root = rootEnv(env);
+    const tests_value = root.get(test_registry_name) orelse {
+        const empty_failures = try allocator.alloc(Value, 0);
+        return makeTestSummary(allocator, 0, 0, 0, empty_failures);
+    };
+    const tests = switch (tests_value) {
+        .vector => |vec| vec,
+        else => return error.ExpectedVector,
+    };
+
+    const snapshot = try allocator.alloc(Value, tests.len);
+    var snapshot_len: usize = 0;
+    defer {
+        for (snapshot[0..snapshot_len]) |*name| name.deinit(allocator);
+        allocator.free(snapshot);
+    }
+
+    for (tests) |test_name| {
+        snapshot[snapshot_len] = try test_name.clone(allocator);
+        snapshot_len += 1;
+    }
+
+    var failures = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (failures.items) |*failure| failure.deinit(allocator);
+        failures.deinit();
+    }
+
+    var passed: i64 = 0;
+    var failed: i64 = 0;
+
+    for (snapshot[0..snapshot_len]) |test_name| {
+        const sym_name = switch (test_name) {
+            .symbol => |sym| sym,
+            else => {
+                failed += 1;
+                try appendFailure(allocator, &failures, "<invalid-test>", "InvalidTestName");
+                continue;
+            },
+        };
+
+        const bound = root.get(sym_name) orelse {
+            failed += 1;
+            try appendFailure(allocator, &failures, sym_name, "UnboundTest");
+            continue;
+        };
+
+        const func = switch (bound) {
+            .lambda => |ptr| ptr,
+            else => {
+                failed += 1;
+                try appendFailure(allocator, &failures, sym_name, "NotCallable");
+                continue;
+            },
+        };
+
+        var out = callLambda(allocator, func, &.{}) catch |err| {
+            failed += 1;
+            try appendFailure(allocator, &failures, sym_name, @errorName(err));
+            continue;
+        };
+        out.deinit(allocator);
+        passed += 1;
+    }
+
+    const failures_slice = try failures.toOwnedSlice();
+    return makeTestSummary(allocator, @intCast(tests.len), passed, failed, failures_slice);
+}
+
+fn makeTestSummary(
+    allocator: std.mem.Allocator,
+    total: i64,
+    passed: i64,
+    failed: i64,
+    failures: []Value,
+) anyerror!Value {
+    errdefer {
+        for (failures) |*failure| failure.deinit(allocator);
+        allocator.free(failures);
+    }
+
+    const entries = try allocator.alloc(MapEntry, 4);
+    var i: usize = 0;
+    errdefer {
+        for (entries[0..i]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "total"),
+        .value = .{ .integer = total },
+    };
+    i += 1;
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "passed"),
+        .value = .{ .integer = passed },
+    };
+    i += 1;
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "failed"),
+        .value = .{ .integer = failed },
+    };
+    i += 1;
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "failures"),
+        .value = .{ .vector = failures },
+    };
+    i += 1;
+
+    return .{ .map = entries };
+}
+
+fn makeFailureMap(allocator: std.mem.Allocator, name: []const u8, err_name: []const u8) anyerror!Value {
+    const entries = try allocator.alloc(MapEntry, 2);
+    var i: usize = 0;
+    errdefer {
+        for (entries[0..i]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "name"),
+        .value = try symbolValue(allocator, name),
+    };
+    i += 1;
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "error"),
+        .value = try stringValue(allocator, err_name),
+    };
+    i += 1;
+
+    return .{ .map = entries };
+}
+
+fn appendFailure(
+    allocator: std.mem.Allocator,
+    failures: *std.array_list.Managed(Value),
+    name: []const u8,
+    err_name: []const u8,
+) anyerror!void {
+    var failure = try makeFailureMap(allocator, name, err_name);
+    errdefer failure.deinit(allocator);
+    try failures.append(failure);
+}
+
+fn keywordValue(allocator: std.mem.Allocator, name: []const u8) anyerror!Value {
+    return .{ .keyword = try allocator.dupe(u8, name) };
+}
+
+fn symbolValue(allocator: std.mem.Allocator, name: []const u8) anyerror!Value {
+    return .{ .symbol = try allocator.dupe(u8, name) };
+}
+
+fn stringValue(allocator: std.mem.Allocator, bytes: []const u8) anyerror!Value {
+    return .{ .string = try allocator.dupe(u8, bytes) };
+}
+
+fn rootEnv(env: *Env) *Env {
+    var current = env;
+    while (current.parent) |parent| current = parent;
+    return current;
+}
+
+fn registerTest(allocator: std.mem.Allocator, root: *Env, name: []const u8) anyerror!void {
+    const maybe_tests = root.get(test_registry_name);
+    if (maybe_tests) |tests_value| {
+        const tests = switch (tests_value) {
+            .vector => |vec| vec,
+            else => return error.ExpectedVector,
+        };
+
+        for (tests) |test_name| {
+            if (isSymbol(test_name, name)) return;
+        }
+
+        const out = try allocator.alloc(Value, tests.len + 1);
+        var i: usize = 0;
+        errdefer {
+            for (out[0..i]) |*item| item.deinit(allocator);
+            allocator.free(out);
+        }
+
+        for (tests) |test_name| {
+            out[i] = try test_name.clone(allocator);
+            i += 1;
+        }
+        out[i] = try symbolValue(allocator, name);
+        i += 1;
+
+        try root.setOwned(test_registry_name, .{ .vector = out });
+        return;
+    }
+
+    const out = try allocator.alloc(Value, 1);
+    out[0] = try symbolValue(allocator, name);
+    errdefer {
+        out[0].deinit(allocator);
+        allocator.free(out);
+    }
+    try root.setOwned(test_registry_name, .{ .vector = out });
 }
 
 fn evalOne(allocator: std.mem.Allocator, env: *Env, input: []const u8) anyerror!Value {
@@ -693,4 +943,39 @@ test "macros can expand into other macro calls" {
     );
     defer out.deinit(allocator);
     try std.testing.expectEqual(@as(i64, 4), out.integer);
+}
+
+test "deftest registers tests and run-tests reports failures" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(do (deftest t1 (is true)) (deftest t2 (is (= 1 2))) (run-tests))",
+        );
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        const entries = out.map;
+        var total: i64 = -1;
+        var passed: i64 = -1;
+        var failed: i64 = -1;
+        for (entries) |entry| {
+            switch (entry.key) {
+                .keyword => |kw| {
+                    if (std.mem.eql(u8, kw, "total")) total = entry.value.integer;
+                    if (std.mem.eql(u8, kw, "passed")) passed = entry.value.integer;
+                    if (std.mem.eql(u8, kw, "failed")) failed = entry.value.integer;
+                },
+                else => {},
+            }
+        }
+
+        try std.testing.expectEqual(@as(i64, 2), total);
+        try std.testing.expectEqual(@as(i64, 1), passed);
+        try std.testing.expectEqual(@as(i64, 1), failed);
+    }
 }

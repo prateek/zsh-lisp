@@ -112,6 +112,7 @@ Should:
 Must:
 - Built-in unit test framework + runner:
   - `deftest`, assertions (`is`), fixtures, focused runs, snapshot/golden support.
+- Status (prototype, 2026-01-16): Minimal test framework exists with `deftest`, `is`, and `run-tests`, plus `zsh-lisp test <file>`.
 - Testable command execution with deterministic stubbing/mocking primitives.
 - CI-friendly output (JUnit/JSON) and great diffs.
 
@@ -174,7 +175,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `run`, `repl`, and `--help`.
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `run`, `test`, `repl`, and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

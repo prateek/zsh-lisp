@@ -66,6 +66,19 @@ pub const Env = struct {
         try self.bindings.put(self.allocator, key, value_clone);
     }
 
+    /// Like `set`, but takes ownership of `value` without cloning it.
+    pub fn setOwned(self: *Env, name: []const u8, value: Value) !void {
+        if (self.bindings.getEntry(name)) |entry| {
+            entry.value_ptr.deinit(self.allocator);
+            entry.value_ptr.* = value;
+            return;
+        }
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try self.bindings.put(self.allocator, key, value);
+    }
+
     fn clearBindings(self: *Env) void {
         var it = self.bindings.iterator();
         while (it.next()) |entry| {

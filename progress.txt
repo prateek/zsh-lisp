@@ -6,3 +6,4 @@
 2026-01-16 17:07 Add `zsh-lisp run <file>` to evaluate script files (ignores shebang line) + tests
 2026-01-16 17:28 Add `fn*` (lexical closures) + user-defined function calls
 2026-01-16 17:55 Add macros (`defmacro!`, `macroexpand`) + `list` builtin + tests
+2026-01-16 18:19 Add minimal test runner (`deftest`, `is`, `run-tests`) + `zsh-lisp test <file>`

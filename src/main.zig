@@ -7,6 +7,7 @@ const help =
     \\Usage:
     \\  zsh-lisp exec -- <cmd> [args...]
     \\  zsh-lisp run <file>
+    \\  zsh-lisp test <file>
     \\  zsh-lisp repl
     \\
     \\Notes:
@@ -40,6 +41,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "run")) {
         return runScript(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "test")) {
+        return runTest(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "repl")) {
@@ -154,6 +159,79 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return 0;
 }
 
+fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    if (args_z.len != 3) {
+        writeHelp(std.fs.File.stderr()) catch {};
+        return 2;
+    }
+
+    const path = argSlice(args_z[2]);
+    const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(source);
+
+    const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
+    defer env.teardown();
+
+    const forms = zsh_lisp.lisp.readAll(allocator, stripShebang(source)) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    for (forms) |form| {
+        var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
+        out.deinit(allocator);
+    }
+
+    var run_ast = zsh_lisp.lisp.readOne(allocator, "(run-tests)") catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer run_ast.deinit(allocator);
+
+    var summary = zsh_lisp.lisp.eval(allocator, env, run_ast) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer summary.deinit(allocator);
+
+    const failed = mapKeywordInt(summary, "failed") orelse {
+        zsh_lisp.lisp.writeValue(stderr, summary) catch {};
+        stderr.writeByte('\n') catch {};
+        stderr.flush() catch {};
+        return 1;
+    };
+    const total = mapKeywordInt(summary, "total") orelse 0;
+
+    if (failed > 0) {
+        writeTestFailures(stderr, summary);
+        stderr.print("FAIL {d}/{d} tests\n", .{ failed, total }) catch {};
+        stderr.flush() catch {};
+        return 1;
+    }
+
+    stdout.print("PASS {d} tests\n", .{total}) catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
 fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
@@ -183,6 +261,58 @@ fn flushIfPossible(writer: anytype) anyerror!void {
         else => {
             if (@hasDecl(T, "flush")) try writer.flush();
         },
+    }
+}
+
+fn mapKeywordValue(value: zsh_lisp.lisp.Value, key: []const u8) ?zsh_lisp.lisp.Value {
+    const map_entries = switch (value) {
+        .map => |entries| entries,
+        else => return null,
+    };
+
+    for (map_entries) |entry| {
+        const kw = switch (entry.key) {
+            .keyword => |name| name,
+            else => continue,
+        };
+        if (std.mem.eql(u8, kw, key)) return entry.value;
+    }
+    return null;
+}
+
+fn mapKeywordInt(value: zsh_lisp.lisp.Value, key: []const u8) ?i64 {
+    const found = mapKeywordValue(value, key) orelse return null;
+    return switch (found) {
+        .integer => |v| v,
+        else => null,
+    };
+}
+
+fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void {
+    const failures = switch (mapKeywordValue(summary, "failures") orelse return) {
+        .vector => |items| items,
+        else => return,
+    };
+
+    for (failures) |failure| {
+        const name = if (mapKeywordValue(failure, "name")) |val|
+            switch (val) {
+                .symbol => |sym| sym,
+                .string => |s| s,
+                else => "<unknown>",
+            }
+        else
+            "<unknown>";
+        const err_name = if (mapKeywordValue(failure, "error")) |val|
+            switch (val) {
+                .string => |s| s,
+                .symbol => |sym| sym,
+                else => "<unknown>",
+            }
+        else
+            "<unknown>";
+
+        stderr.print("FAIL {s}: {s}\n", .{ name, err_name }) catch {};
     }
 }
 
