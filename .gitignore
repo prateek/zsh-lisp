@@ -1,0 +1,6 @@
+# Cloned reference repositories (keep out of commits)
+references/repos/
+
+# OS / editor noise
+.DS_Store
+.logs/

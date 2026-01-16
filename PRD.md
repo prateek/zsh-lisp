@@ -1,0 +1,229 @@
+# PRD: zsh-lisp (working name)
+
+Status: Draft  
+Last updated: 2026-01-16  
+
+## 1) Summary
+
+zsh-lisp is a modern, batteries-included Lisp for shell automation *and* interactive use: it should feel as productive as Clojure for scripting, while exposing the full power of zsh (and other shells underneath) in a Lispy, composable way.
+
+## 2) Problem
+
+Shell scripting is ubiquitous, but most scripts become fragile as they grow:
+
+- Stringly-typed pipelines make data flow hard to reason about.
+- Quoting, globbing, and error propagation are easy to get subtly wrong.
+- Tooling (formatting, linting, testing, IDE support, debugging) is often inconsistent.
+- Performance and startup time matter, but the “fast path” is unclear for many tools.
+
+## 3) Goals (what success looks like)
+
+### 3.1 Product goals
+
+- Make shell automation *maintainable*: data-oriented programming, great errors, great defaults.
+- Make shell automation *safe*: opinionated checks that catch common shell mistakes early.
+- Make shell automation *fast*: excellent startup time, good steady-state performance, scalable compilation story.
+- Make it *easy to adopt*: works in existing repos/CI, integrates with editors, has a clear on-ramp.
+- Be *batteries included*: core stdlib + common workflows included and discoverable.
+
+### 3.2 Adoption goals
+
+- First-class “replace a bash/zsh script” workflow (including `#!/usr/bin/env …`).
+- Smooth install/update story and good cross-platform support.
+- Great docs, koans/katas, and a playground for learning.
+
+## 4) Non-goals (initially)
+
+- Full parity with the zsh interactive ecosystem in v0 (prompts, plugins, completion frameworks) — start with a usable interactive mode and iterate.
+- Becoming a general-purpose “everything language” on day one.
+- Perfect cross-shell parity at the semantic level in v0 — prioritize zsh as the reference while designing for additional backends.
+
+## 5) Target users & primary use cases
+
+### 5.1 Personas
+
+- Power users (dotfiles, automation, one-liners that become scripts)
+- Infra/SRE/DevOps (CI scripts, provisioning, incident tooling)
+- Backend engineers (build tooling, release scripts, local dev workflows)
+
+### 5.2 Use cases (must support)
+
+- Run external commands with structured results (stdout/stderr/exit-status, timing).
+- Compose pipelines with proper streaming semantics.
+- File + process automation (globs, paths, env vars, cwd, signals, job control).
+- Use the language interactively for day-to-day shell workflows (commands + data inspection + REPL-driven iteration).
+- Create robust scripts with unit tests and CI-friendly output.
+
+## 6) Key inspirations (explicit)
+
+- MAL (Make a Lisp): incremental, testable path to a Lisp + strong learning asset. See `references/links.md`.
+- Clojure: data-first philosophy, REPL-driven workflows, strong ergonomics for scripting.
+- Astral/uv strategy: speed, single-tool UX, pragmatic interoperability, “fast by default”.
+
+## 7) Product principles
+
+- **Shell-native semantics**: pipelines, redirection, exit codes, and job control are first-class.
+- **Data-first**: parse/produce structured values; strings are not the default interchange format.
+- **Great defaults**: safe-by-default error handling; batteries included; consistent UX.
+- **Fast feedback**: REPL, great error messages, formatting and linting are instant.
+- **Interop over purity**: calling into the shell/tooling ecosystem is a feature, not a hack.
+
+## 8) Requirements
+
+### 8.1 Language (modern Lisp)
+
+Must:
+- S-expression syntax with a powerful reader and macro system.
+- Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
+- Modules/namespaces (a stable import story).
+- Ergonomic error model (stack traces, source spans, causal chains).
+
+Should:
+- Persistent/immutable data structures by default.
+- A small, principled stdlib (collections, strings, paths, time, concurrency primitives).
+- Deterministic printing/serialization for stable tests and tooling.
+
+### 8.2 Shell integration (zsh-first)
+
+Must:
+- Execute external commands with structured results:
+  - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
+- First-class pipelines with streaming (avoid loading entire stdout into memory by default).
+- Predictable error semantics:
+  - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
+  - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
+- Redirection and file descriptor control.
+- Environment variable + working directory control scoped to blocks/threads/tasks.
+- Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
+- A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
+
+Should:
+- A clean FFI surface for shell builtins and functions (where feasible).
+- Job control primitives (foreground/background, signals).
+- A “shell AST” abstraction so the same program can target zsh first, then bash where possible (fish later).
+
+### 8.3 Testing (world-class, from day 1)
+
+Must:
+- Built-in unit test framework + runner:
+  - `deftest`, assertions (`is`), fixtures, focused runs, snapshot/golden support.
+- Testable command execution with deterministic stubbing/mocking primitives.
+- CI-friendly output (JUnit/JSON) and great diffs.
+
+Should:
+- Property testing for core language semantics.
+- Fuzzing for the reader/parser + compiler front-end.
+- Conformance suite borrowing ideas from MAL’s stepwise tests (adapted to this language).
+
+### 8.4 Formatting (gofmt-like)
+
+Must:
+- Official formatter with stable output (idempotent).
+- CLI integration: `zsh-lisp fmt` for files/stdin.
+
+Should:
+- Minimal config surface, with “house style” defaults.
+
+### 8.5 Linting / static analysis (“ShellCheck for zsh-lisp”)
+
+Must:
+- Analyzer that catches:
+  - unbound vars, unused locals, unreachable forms
+  - suspicious command invocations and quoting/globbing footguns
+  - pipeline error handling issues (e.g., ignored non-zero exit codes)
+  - unsafe string interpolation when building command lines
+- CLI integration: `zsh-lisp check`.
+
+Should:
+- Auto-fixes where safe.
+- Rule packs for CI vs local dev.
+
+### 8.6 Compiler / JIT (world-class)
+
+Must:
+- A clear, incremental compilation story (bytecode or IR with caching).
+- Fast startup for scripts (compile cache + prelude snapshots).
+- Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
+- A stable embedding API (host can run code, call functions, capture diagnostics).
+
+Should:
+- Tiered execution: interpreter → baseline compiler → optimizing JIT for hot paths.
+- Multiple backends (e.g., Cranelift/LLVM) evaluated with a performance budget.
+
+### 8.7 Developer experience & integration
+
+Must:
+- Language server (LSP): completion, hover docs, go-to-def, rename, diagnostics.
+- Syntax highlighting (tree-sitter or similar).
+- Debugging integration (DAP or adapter) + tracing (“why did this run?”).
+
+Should:
+- Local playground (CLI + optional web UI).
+- WASM story:
+  - run the interpreter in the browser
+  - embed in other systems as a sandboxable runtime
+- Koans/katas as a first-class learning path.
+- Contribution path that’s welcoming and fast (templates, good issues, extension points).
+
+### 8.8 Distribution & “uv-like” strategy
+
+Must:
+- Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
+- Fast installs and updates (one command, deterministic, minimal deps).
+- Dependency story starts with git/path deps + a lockfile (no registry required initially).
+- Clear caching model (build cache, dependency cache, compiled artifacts).
+- Ship as a single self-contained binary across major platforms (leverage Zig’s cross-compilation story).
+
+Should:
+- `zsh-lisp init` generates a project with sensible defaults (tests, config, CI hints).
+- Reproducible builds + pinned toolchain versions (lockfile for language deps, and for toolchain if needed).
+
+## 9) MVP scope (v0)
+
+The smallest “wow” that proves the idea:
+
+- A MAL-derived core interpreter (reader/eval/print, macros, functions, collections).
+- Zsh command execution + pipelines with structured results.
+- Built-in test runner + a handful of example tests.
+- Formatter (even if minimal) and linter (even if minimal) shipped together.
+- A simple REPL with history and good errors.
+
+## 10) Milestones (proposed)
+
+- M0: Language core + zsh exec + REPL + test runner
+- M1: Formatter + linter + CI template + docs quickstart
+- M2: Interactive shell mode (usable day-to-day) + module system + deps/lockfile
+- M3: LSP + tracing + debugger integration
+- M4: Compiler baseline + cache + perf budget
+- M5: WASM playground + koans + contributor guide
+
+## 11) Success metrics
+
+- Time-to-first-script: < 5 minutes from install to running a script with a pipeline.
+- Quality: high test coverage for the core; CI runs fast; low flaky test rate.
+- Tooling: formatter and linter become “always on” (fast enough to run on save).
+- Performance: startup and “hot loop” targets defined and tracked with benchmarks.
+
+## 12) Risks & mitigations
+
+- **Semantic mismatch with shells** → define a shell-interop layer (AST + runtime) and document differences.
+- **Scope explosion** → timebox MVP; maintain a clear non-goals list and milestone gates.
+- **JIT complexity** → tiered plan; start with caching + baseline compiler before an optimizing JIT.
+- **Security concerns** → sandboxing story for WASM/embedding and safe defaults for command construction.
+
+## 13) Decisions & open questions
+
+### 13.1 Decisions (as of 2026-01-16)
+
+1. First home: **both** — great scripting *and* a serious interactive mode.
+2. Shell targets: **zsh-first** with a **shell-backend interface**; target **bash** after MVP; **fish** later.
+3. Implementation language: **Zig** (curiosity-driven, but with a serious engineering bar; optimize for single-binary distribution).
+4. Pipeline/error defaults: script mode is strict by default; interactive mode is inspectable and non-fatal by default.
+5. Dependencies: **git/path deps + lockfile** (no registry initially).
+6. “World-class JIT”: optimize for **both** startup time and throughput (tiered execution + caching).
+
+### 13.2 Open questions (remaining)
+
+1. What should the command invocation surface look like (argv-first vs “shell string” escaping, and how does quoting/globbing behave)?
+2. What’s the initial concurrency model (threads, async, or “just processes” in v0)?
+3. What are the v0 security boundaries (especially for WASM/embedding and “safe command construction”)?
