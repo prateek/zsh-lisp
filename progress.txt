@@ -1,2 +1,3 @@
 2026-01-16 15:21 Initial Setup
 2026-01-16 15:39 Prototype `zsh-lisp exec` (Zig scaffold + JSON command runner)
+2026-01-16 16:01 Add s-expression reader (lists/vectors/maps, strings, numbers, symbols/keywords, quote) + tests
