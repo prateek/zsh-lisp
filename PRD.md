@@ -173,7 +173,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `repl`, and `--help`.
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `run`, `repl`, and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

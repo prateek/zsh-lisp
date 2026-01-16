@@ -16,6 +16,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Build: `zig build` (outputs `zig-out/bin/zsh-lisp`)
 - Test: `zig build test`
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
+- Run a Lisp script: `zig build run -- run <file>` (shebang `#!...` line is ignored)
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).

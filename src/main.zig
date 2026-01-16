@@ -6,11 +6,12 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec -- <cmd> [args...]
+    \\  zsh-lisp run <file>
     \\  zsh-lisp repl
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
-    \\  - The zsh-lisp process exits with the same code as the child process.
+    \\  - For `exec`, zsh-lisp exits with the child process’s code.
     \\
 ;
 
@@ -35,6 +36,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "exec")) {
         return runExec(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "run")) {
+        return runScript(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "repl")) {
@@ -118,6 +123,73 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     stdout.flush() catch return 1;
 
     return childExitCode(payload);
+}
+
+fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    if (args_z.len != 3) {
+        writeHelp(std.fs.File.stderr()) catch {};
+        return 2;
+    }
+
+    const path = argSlice(args_z[2]);
+    const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(source);
+
+    runProgram(allocator, stripShebang(source), stdout) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
+    var env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.deinit();
+
+    const forms = try zsh_lisp.lisp.readAll(allocator, source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    for (forms) |form| {
+        var out = try zsh_lisp.lisp.eval(allocator, &env, form);
+        defer out.deinit(allocator);
+
+        try zsh_lisp.lisp.writeValue(stdout, out);
+        try stdout.writeByte('\n');
+        try flushIfPossible(stdout);
+    }
+}
+
+fn flushIfPossible(writer: anytype) anyerror!void {
+    const T = @TypeOf(writer);
+    switch (@typeInfo(T)) {
+        .pointer => |ptr| {
+            if (@hasDecl(ptr.child, "flush")) try writer.flush();
+        },
+        else => {
+            if (@hasDecl(T, "flush")) try writer.flush();
+        },
+    }
+}
+
+fn stripShebang(source: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, source, "#!")) return source;
+    const newline_index = std.mem.indexOfScalar(u8, source, '\n') orelse return source[0..0];
+    return source[(newline_index + 1)..];
 }
 
 fn runRepl(allocator: std.mem.Allocator) u8 {
@@ -206,4 +278,23 @@ fn writeReplError(stderr: *std.io.Writer, err: anytype) void {
 
 fn argSlice(arg_z: [:0]const u8) []const u8 {
     return arg_z[0..arg_z.len];
+}
+
+test "runProgram evaluates forms and prints results" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", out.writer());
+    try std.testing.expectEqualStrings("3\n7\n", out.items);
+}
+
+test "stripShebang removes the first line when present" {
+    const source =
+        \\#!/usr/bin/env zsh-lisp
+        \\(+ 1 2)
+    ;
+    const stripped = stripShebang(source);
+    try std.testing.expectEqualStrings("(+ 1 2)", stripped);
 }

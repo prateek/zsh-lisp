@@ -3,3 +3,4 @@
 2026-01-16 16:01 Add s-expression reader (lists/vectors/maps, strings, numbers, symbols/keywords, quote) + tests
 2026-01-16 16:24 Add minimal evaluator (quote/if/do/def!/let* + `+ - * / =`) + tests
 2026-01-16 16:52 Add deterministic printer + `repl` subcommand (read/eval/print)
+2026-01-16 17:07 Add `zsh-lisp run <file>` to evaluate script files (ignores shebang line) + tests
