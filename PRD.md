@@ -76,6 +76,7 @@ Must:
 - S-expression syntax with a powerful reader and macro system.
 - Status (prototype, 2026-01-16): Reader parses lists/vectors/maps, strings, ints/floats, symbols/keywords, and `'` quote sugar.
 - Status (prototype, 2026-01-16): Minimal evaluator supports `quote`, `if`, `do`, `def!`, `let*`, and built-in arithmetic/comparison (`+`, `-`, `*`, `/`, `=`).
+- Status (prototype, 2026-01-16): Deterministic printer supports core values (nil/bool/numbers/strings, symbols/keywords, lists/vectors/maps).
 - Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
 - Modules/namespaces (a stable import story).
 - Ergonomic error model (stack traces, source spans, causal chains).
@@ -172,7 +173,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec` and `--help`.
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `repl`, and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

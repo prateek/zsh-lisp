@@ -6,6 +6,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec -- <cmd> [args...]
+    \\  zsh-lisp repl
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
@@ -34,6 +35,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "exec")) {
         return runExec(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "repl")) {
+        return runRepl(allocator);
     }
 
     writeHelp(std.fs.File.stderr()) catch {};
@@ -115,6 +120,60 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return childExitCode(payload);
 }
 
+fn runRepl(allocator: std.mem.Allocator) u8 {
+    var env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
+    defer env.deinit();
+
+    const stdin = std.fs.File.stdin();
+    const is_tty = stdin.isTty();
+    var in = stdin.deprecatedReader();
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    while (true) {
+        if (is_tty) {
+            stdout.writeAll("zsh-lisp> ") catch return 1;
+            stdout.flush() catch return 1;
+        }
+
+        const line = (in.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024 * 1024) catch return 1) orelse break;
+        defer allocator.free(line);
+
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, ":q") or std.mem.eql(u8, trimmed, ":quit")) break;
+
+        const forms = zsh_lisp.lisp.readAll(allocator, trimmed) catch |err| {
+            writeReplError(stderr, err);
+            continue;
+        };
+        defer {
+            for (forms) |*form| form.deinit(allocator);
+            allocator.free(forms);
+        }
+
+        for (forms) |form| {
+            var out = zsh_lisp.lisp.eval(allocator, &env, form) catch |err| {
+                writeReplError(stderr, err);
+                continue;
+            };
+            defer out.deinit(allocator);
+
+            zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
+            stdout.writeByte('\n') catch return 1;
+            stdout.flush() catch return 1;
+        }
+    }
+
+    return 0;
+}
+
 fn base64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const encoder = std.base64.standard.Encoder;
     const size = encoder.calcSize(bytes.len);
@@ -138,6 +197,11 @@ fn writeJsonError(stdout: *std.io.Writer, error_name: []const u8) !void {
     try std.json.Stringify.value(payload, .{}, stdout);
     try stdout.writeByte('\n');
     try stdout.flush();
+}
+
+fn writeReplError(stderr: *std.io.Writer, err: anytype) void {
+    stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+    stderr.flush() catch {};
 }
 
 fn argSlice(arg_z: [:0]const u8) []const u8 {

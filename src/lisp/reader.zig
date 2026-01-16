@@ -2,6 +2,20 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const MapEntry = @import("value.zig").MapEntry;
 
+pub const ReadError = std.mem.Allocator.Error || error{
+    EmptyInput,
+    InvalidKeyword,
+    InvalidStringEscape,
+    MapMissingValue,
+    MismatchedCloseDelimiter,
+    TrailingInput,
+    UnexpectedChar,
+    UnexpectedCloseDelimiter,
+    UnexpectedEof,
+    UnterminatedDelimited,
+    UnterminatedString,
+};
+
 pub const Reader = struct {
     input: []const u8,
     index: usize = 0,
@@ -16,7 +30,7 @@ pub const Reader = struct {
         return .{ .index = self.index, .line = self.line, .column = self.column };
     }
 
-    pub fn readNext(self: *Reader, allocator: std.mem.Allocator) !?Value {
+    pub fn readNext(self: *Reader, allocator: std.mem.Allocator) ReadError!?Value {
         self.skipTrivia();
         if (self.eof()) return null;
         return try self.readForm(allocator);
@@ -62,7 +76,7 @@ pub const Reader = struct {
         }
     }
 
-    fn readForm(self: *Reader, allocator: std.mem.Allocator) !Value {
+    fn readForm(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         const ch = self.peek() orelse return error.UnexpectedEof;
         return switch (ch) {
             '(' => self.readDelimited(allocator, .list, ')'),
@@ -75,9 +89,9 @@ pub const Reader = struct {
         };
     }
 
-    fn readDelimited(self: *Reader, allocator: std.mem.Allocator, kind: DelimitedKind, closer: u8) !Value {
+    fn readDelimited(self: *Reader, allocator: std.mem.Allocator, kind: DelimitedKind, closer: u8) ReadError!Value {
         _ = self.advance();
-        var items = std.ArrayList(Value).init(allocator);
+        var items = std.array_list.Managed(Value).init(allocator);
         errdefer {
             for (items.items) |*item| item.deinit(allocator);
             items.deinit();
@@ -105,9 +119,9 @@ pub const Reader = struct {
         };
     }
 
-    fn readMap(self: *Reader, allocator: std.mem.Allocator) !Value {
+    fn readMap(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         _ = self.advance();
-        var entries = std.ArrayList(MapEntry).init(allocator);
+        var entries = std.array_list.Managed(MapEntry).init(allocator);
         errdefer {
             for (entries.items) |*entry| {
                 entry.key.deinit(allocator);
@@ -140,7 +154,7 @@ pub const Reader = struct {
         return .{ .map = try entries.toOwnedSlice() };
     }
 
-    fn readQuote(self: *Reader, allocator: std.mem.Allocator) !Value {
+    fn readQuote(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         _ = self.advance();
         self.skipTrivia();
         var form = try self.readForm(allocator);
@@ -155,9 +169,9 @@ pub const Reader = struct {
         return .{ .list = elems };
     }
 
-    fn readString(self: *Reader, allocator: std.mem.Allocator) !Value {
+    fn readString(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         _ = self.advance();
-        var out = std.ArrayList(u8).init(allocator);
+        var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
 
         while (true) {
@@ -166,7 +180,7 @@ pub const Reader = struct {
                 '"' => break,
                 '\\' => {
                     const esc = self.advance() orelse return error.UnterminatedString;
-                    const mapped = switch (esc) {
+                    const mapped: u8 = switch (esc) {
                         'n' => '\n',
                         'r' => '\r',
                         't' => '\t',
@@ -183,7 +197,7 @@ pub const Reader = struct {
         return .{ .string = try out.toOwnedSlice() };
     }
 
-    fn readAtom(self: *Reader, allocator: std.mem.Allocator) !Value {
+    fn readAtom(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         const start = self.index;
         while (self.peek()) |ch| {
             if (isDelimiter(ch)) break;
@@ -213,7 +227,7 @@ pub const Location = struct {
     column: usize,
 };
 
-pub fn readOne(allocator: std.mem.Allocator, input: []const u8) !Value {
+pub fn readOne(allocator: std.mem.Allocator, input: []const u8) ReadError!Value {
     var reader = Reader.init(input);
     var value = (try reader.readNext(allocator)) orelse return error.EmptyInput;
     errdefer value.deinit(allocator);
@@ -225,9 +239,9 @@ pub fn readOne(allocator: std.mem.Allocator, input: []const u8) !Value {
     return value;
 }
 
-pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ![]Value {
+pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Value {
     var reader = Reader.init(input);
-    var out = std.ArrayList(Value).init(allocator);
+    var out = std.array_list.Managed(Value).init(allocator);
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
         out.deinit();

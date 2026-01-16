@@ -130,7 +130,7 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
 }
 
 fn evalValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror![]Value {
-    var out = std.ArrayList(Value).init(allocator);
+    var out = std.array_list.Managed(Value).init(allocator);
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
         out.deinit();
@@ -146,7 +146,7 @@ fn evalValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) any
 }
 
 fn evalEntries(allocator: std.mem.Allocator, env: *Env, entries: []const MapEntry) anyerror![]MapEntry {
-    var out = std.ArrayList(MapEntry).init(allocator);
+    var out = std.array_list.Managed(MapEntry).init(allocator);
     errdefer {
         for (out.items) |*entry| {
             entry.key.deinit(allocator);

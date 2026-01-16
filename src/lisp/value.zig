@@ -7,6 +7,7 @@ pub const MapEntry = struct {
 
 pub const Value = union(enum) {
     pub const BuiltinFn = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
+    pub const CloneError = std.mem.Allocator.Error;
 
     nil,
     boolean: bool,
@@ -39,7 +40,7 @@ pub const Value = union(enum) {
         self.* = .nil;
     }
 
-    pub fn clone(self: Value, allocator: std.mem.Allocator) !Value {
+    pub fn clone(self: Value, allocator: std.mem.Allocator) CloneError!Value {
         return switch (self) {
             .nil => .nil,
             .boolean => |v| .{ .boolean = v },
@@ -73,7 +74,7 @@ pub const Value = union(enum) {
     }
 };
 
-fn cloneValues(allocator: std.mem.Allocator, values: []const Value) ![]Value {
+fn cloneValues(allocator: std.mem.Allocator, values: []const Value) Value.CloneError![]Value {
     const out = try allocator.alloc(Value, values.len);
     var i: usize = 0;
     errdefer {
@@ -87,7 +88,7 @@ fn cloneValues(allocator: std.mem.Allocator, values: []const Value) ![]Value {
     return out;
 }
 
-fn cloneEntries(allocator: std.mem.Allocator, entries: []const MapEntry) ![]MapEntry {
+fn cloneEntries(allocator: std.mem.Allocator, entries: []const MapEntry) Value.CloneError![]MapEntry {
     const out = try allocator.alloc(MapEntry, entries.len);
     var i: usize = 0;
     errdefer {

@@ -6,3 +6,5 @@ pub const readOne = @import("lisp/reader.zig").readOne;
 pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
+pub const writeValue = @import("lisp/printer.zig").writeValue;
+pub const valueToStringAlloc = @import("lisp/printer.zig").valueToStringAlloc;
