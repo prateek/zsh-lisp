@@ -1,10 +1,11 @@
 const std = @import("std");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
+const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
-pub fn initCoreEnv(allocator: std.mem.Allocator) !Env {
-    var env = Env.init(allocator, null);
+pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
+    const env = try Env.create(allocator, null);
     errdefer env.deinit();
 
     try env.set("+", .{ .builtin = builtinAdd });
@@ -19,6 +20,10 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !Env {
 pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value {
     return switch (form) {
         .nil, .boolean, .integer, .float, .builtin => form,
+        .lambda => |ptr| blk: {
+            ptr.retain();
+            break :blk .{ .lambda = ptr };
+        },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
             const bound = env.get(name) orelse return error.UnboundSymbol;
@@ -38,6 +43,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
+    if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
 
     var op = try eval(allocator, env, items[0]);
     defer op.deinit(allocator);
@@ -47,6 +53,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     return switch (op) {
         .builtin => |func| try func(allocator, args),
+        .lambda => |func| try callLambda(allocator, func, args),
         else => error.NotCallable,
     };
 }
@@ -68,16 +75,7 @@ fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 }
 
 fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    var last: Value = .nil;
-    errdefer last.deinit(allocator);
-
-    for (items[1..]) |form| {
-        const next = try eval(allocator, env, form);
-        last.deinit(allocator);
-        last = next;
-    }
-
-    return last;
+    return evalForms(allocator, env, items[1..]);
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -103,7 +101,7 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     };
     if (bindings.len % 2 != 0) return error.ExpectedEvenBindings;
 
-    var child = Env.init(allocator, env);
+    const child = try Env.create(allocator, env);
     defer child.deinit();
 
     var i: usize = 0;
@@ -113,20 +111,71 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
             else => return error.ExpectedSymbol,
         };
 
-        var value = try eval(allocator, &child, bindings[i + 1]);
+        var value = try eval(allocator, child, bindings[i + 1]);
         defer value.deinit(allocator);
         try child.set(name, value);
     }
 
+    return evalForms(allocator, child, items[2..]);
+}
+
+fn evalForms(allocator: std.mem.Allocator, env: *Env, forms: []const Value) anyerror!Value {
     var last: Value = .nil;
     errdefer last.deinit(allocator);
-    for (items[2..]) |form| {
-        const next = try eval(allocator, &child, form);
+
+    for (forms) |form| {
+        const next = try eval(allocator, env, form);
         last.deinit(allocator);
         last = next;
     }
 
     return last;
+}
+
+fn envRetainOpaque(ptr: *anyopaque) void {
+    const env: *Env = @ptrCast(@alignCast(ptr));
+    env.retain();
+}
+
+fn envReleaseOpaque(ptr: *anyopaque) void {
+    const env: *Env = @ptrCast(@alignCast(ptr));
+    env.release();
+}
+
+fn evalFn(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return error.ExpectedArity;
+
+    const param_vec = switch (items[1]) {
+        .vector => |vec| vec,
+        else => return error.ExpectedVector,
+    };
+
+    const params = try allocator.alloc([]const u8, param_vec.len);
+    defer allocator.free(params);
+
+    for (param_vec, 0..) |param, i| {
+        params[i] = switch (param) {
+            .symbol => |sym| sym,
+            else => return error.ExpectedSymbol,
+        };
+    }
+
+    const captured_env: *anyopaque = @ptrCast(env);
+    const lambda = try Lambda.create(allocator, captured_env, envRetainOpaque, envReleaseOpaque, params, items[2..]);
+    return .{ .lambda = lambda };
+}
+
+fn callLambda(allocator: std.mem.Allocator, func: *Lambda, args: []const Value) anyerror!Value {
+    if (args.len != func.params.len) return error.ExpectedArity;
+
+    const captured_env: *Env = @ptrCast(@alignCast(func.env_ptr));
+    const call_env = try Env.create(allocator, captured_env);
+    defer call_env.deinit();
+
+    for (func.params, args) |name, arg| {
+        try call_env.set(name, arg);
+    }
+    return evalForms(allocator, call_env, func.body);
 }
 
 fn evalValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror![]Value {
@@ -385,24 +434,24 @@ fn evalOne(allocator: std.mem.Allocator, env: *Env, input: []const u8) anyerror!
 
 test "eval supports quote, arithmetic, and let*" {
     const allocator = std.testing.allocator;
-    var env = try initCoreEnv(allocator);
-    defer env.deinit();
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
 
     {
-        var out = try evalOne(allocator, &env, "'a");
+        var out = try evalOne(allocator, env, "'a");
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .symbol);
         try std.testing.expect(std.mem.eql(u8, out.symbol, "a"));
     }
 
     {
-        var out = try evalOne(allocator, &env, "(+ 1 2 3)");
+        var out = try evalOne(allocator, env, "(+ 1 2 3)");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 6), out.integer);
     }
 
     {
-        var out = try evalOne(allocator, &env, "(let* [a 1 b 2] (+ a b))");
+        var out = try evalOne(allocator, env, "(let* [a 1 b 2] (+ a b))");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 3), out.integer);
     }
@@ -410,23 +459,59 @@ test "eval supports quote, arithmetic, and let*" {
 
 test "eval supports if, do, and def!" {
     const allocator = std.testing.allocator;
-    var env = try initCoreEnv(allocator);
-    defer env.deinit();
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
 
     {
-        var out = try evalOne(allocator, &env, "(if false 1 2)");
+        var out = try evalOne(allocator, env, "(if false 1 2)");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 2), out.integer);
     }
 
     {
-        var out = try evalOne(allocator, &env, "(if false 1)");
+        var out = try evalOne(allocator, env, "(if false 1)");
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
     }
 
     {
-        var out = try evalOne(allocator, &env, "(do (def! a 4) (+ a 1))");
+        var out = try evalOne(allocator, env, "(do (def! a 4) (+ a 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 5), out.integer);
+    }
+}
+
+test "eval supports fn* with lexical closures" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "((fn* [a] (+ a 1)) 2)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [x 2] ((fn* [y] (+ x y)) 3))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 5), out.integer);
+    }
+}
+
+test "fn* supports def! and escaping closures without leaks" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(do (def! add1 (fn* [x] (+ x 1))) (add1 2))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(do (def! make-adder (fn* [x] (fn* [y] (+ x y)))) (def! add2 (make-adder 2)) (add2 3))");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 5), out.integer);
     }

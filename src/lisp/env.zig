@@ -3,24 +3,46 @@ const Value = @import("value.zig").Value;
 
 pub const Env = struct {
     allocator: std.mem.Allocator,
-    parent: ?*const Env,
+    parent: ?*Env,
     bindings: std.StringHashMapUnmanaged(Value) = .empty,
+    ref_count: usize = 1,
 
-    pub fn init(allocator: std.mem.Allocator, parent: ?*const Env) Env {
-        return .{
+    pub fn create(allocator: std.mem.Allocator, parent: ?*Env) !*Env {
+        const env = try allocator.create(Env);
+        env.* = .{
             .allocator = allocator,
             .parent = parent,
+            .bindings = .empty,
+            .ref_count = 1,
         };
+        if (parent) |p| p.retain();
+        return env;
+    }
+
+    pub fn retain(self: *Env) void {
+        self.ref_count += 1;
+    }
+
+    pub fn release(self: *Env) void {
+        std.debug.assert(self.ref_count > 0);
+        self.ref_count -= 1;
+        if (self.ref_count > 0) return;
+
+        const allocator = self.allocator;
+        const parent = self.parent;
+
+        self.clearBindings();
+        if (parent) |p| p.release();
+        allocator.destroy(self);
     }
 
     pub fn deinit(self: *Env) void {
-        var it = self.bindings.iterator();
-        while (it.next()) |entry| {
-            self.allocator.free(@constCast(entry.key_ptr.*));
-            entry.value_ptr.deinit(self.allocator);
-        }
-        self.bindings.deinit(self.allocator);
-        self.* = undefined;
+        self.release();
+    }
+
+    pub fn teardown(self: *Env) void {
+        self.clearBindings();
+        self.release();
     }
 
     pub fn get(self: *const Env, name: []const u8) ?Value {
@@ -43,5 +65,14 @@ pub const Env = struct {
         errdefer self.allocator.free(key);
         try self.bindings.put(self.allocator, key, value_clone);
     }
-};
 
+    fn clearBindings(self: *Env) void {
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(@constCast(entry.key_ptr.*));
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.bindings.deinit(self.allocator);
+        self.bindings = .empty;
+    }
+};

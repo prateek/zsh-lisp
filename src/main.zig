@@ -155,8 +155,8 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 }
 
 fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
-    var env = try zsh_lisp.lisp.initCoreEnv(allocator);
-    defer env.deinit();
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
 
     const forms = try zsh_lisp.lisp.readAll(allocator, source);
     defer {
@@ -165,7 +165,7 @@ fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype)
     }
 
     for (forms) |form| {
-        var out = try zsh_lisp.lisp.eval(allocator, &env, form);
+        var out = try zsh_lisp.lisp.eval(allocator, env, form);
         defer out.deinit(allocator);
 
         try zsh_lisp.lisp.writeValue(stdout, out);
@@ -193,8 +193,8 @@ fn stripShebang(source: []const u8) []const u8 {
 }
 
 fn runRepl(allocator: std.mem.Allocator) u8 {
-    var env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
-    defer env.deinit();
+    const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
+    defer env.teardown();
 
     const stdin = std.fs.File.stdin();
     const is_tty = stdin.isTty();
@@ -231,7 +231,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
         }
 
         for (forms) |form| {
-            var out = zsh_lisp.lisp.eval(allocator, &env, form) catch |err| {
+            var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
                 writeReplError(stderr, err);
                 continue;
             };

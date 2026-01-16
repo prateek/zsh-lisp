@@ -5,6 +5,98 @@ pub const MapEntry = struct {
     value: Value,
 };
 
+pub const Lambda = struct {
+    allocator: std.mem.Allocator,
+    ref_count: usize = 1,
+    env_ptr: *anyopaque,
+    env_release: *const fn (*anyopaque) void,
+    params: [][]u8,
+    body: []Value,
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        env_ptr: *anyopaque,
+        env_retain: *const fn (*anyopaque) void,
+        env_release: *const fn (*anyopaque) void,
+        params: []const []const u8,
+        body: []const Value,
+    ) !*Lambda {
+        var params_list = std.array_list.Managed([]u8).init(allocator);
+        errdefer {
+            for (params_list.items) |param| allocator.free(param);
+            params_list.deinit();
+        }
+
+        for (params) |param| {
+            const owned = try allocator.dupe(u8, param);
+            errdefer allocator.free(owned);
+            try params_list.append(owned);
+        }
+
+        const params_owned = try params_list.toOwnedSlice();
+        errdefer {
+            for (params_owned) |param| allocator.free(param);
+            allocator.free(params_owned);
+        }
+
+        var body_list = std.array_list.Managed(Value).init(allocator);
+        errdefer {
+            for (body_list.items) |*form| form.deinit(allocator);
+            body_list.deinit();
+        }
+
+        for (body) |form| {
+            var cloned = try form.clone(allocator);
+            errdefer cloned.deinit(allocator);
+            try body_list.append(cloned);
+        }
+
+        const body_owned = try body_list.toOwnedSlice();
+        errdefer {
+            for (body_owned) |*form| form.deinit(allocator);
+            allocator.free(body_owned);
+        }
+
+        const lambda = try allocator.create(Lambda);
+        errdefer allocator.destroy(lambda);
+
+        lambda.* = .{
+            .allocator = allocator,
+            .ref_count = 1,
+            .env_ptr = env_ptr,
+            .env_release = env_release,
+            .params = params_owned,
+            .body = body_owned,
+        };
+        env_retain(env_ptr);
+
+        return lambda;
+    }
+
+    pub fn retain(self: *Lambda) void {
+        self.ref_count += 1;
+    }
+
+    pub fn release(self: *Lambda) void {
+        std.debug.assert(self.ref_count > 0);
+        self.ref_count -= 1;
+        if (self.ref_count > 0) return;
+
+        const allocator = self.allocator;
+        const env_ptr = self.env_ptr;
+        const env_release = self.env_release;
+
+        for (self.params) |param| allocator.free(param);
+        allocator.free(self.params);
+
+        for (self.body) |*form| form.deinit(allocator);
+        allocator.free(self.body);
+
+        allocator.destroy(self);
+        env_release(env_ptr);
+    }
+};
+
 pub const Value = union(enum) {
     pub const BuiltinFn = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
     pub const CloneError = std.mem.Allocator.Error;
@@ -20,6 +112,7 @@ pub const Value = union(enum) {
     vector: []Value,
     map: []MapEntry,
     builtin: BuiltinFn,
+    lambda: *Lambda,
 
     pub fn deinit(self: *Value, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -36,6 +129,7 @@ pub const Value = union(enum) {
                 }
                 allocator.free(entries);
             },
+            .lambda => |ptr| ptr.release(),
         }
         self.* = .nil;
     }
@@ -53,6 +147,10 @@ pub const Value = union(enum) {
             .vector => |items| .{ .vector = try cloneValues(allocator, items) },
             .map => |entries| .{ .map = try cloneEntries(allocator, entries) },
             .builtin => |ptr| .{ .builtin = ptr },
+            .lambda => |ptr| blk: {
+                ptr.retain();
+                break :blk .{ .lambda = ptr };
+            },
         };
     }
 
@@ -70,6 +168,7 @@ pub const Value = union(enum) {
             .vector => |av| eqlValues(av, b.vector),
             .map => |av| eqlEntries(av, b.map),
             .builtin => |av| av == b.builtin,
+            .lambda => |av| av == b.lambda,
         };
     }
 };
