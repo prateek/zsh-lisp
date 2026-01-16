@@ -23,6 +23,7 @@ pub fn writeValue(writer: anytype, value: Value) anyerror!void {
         .map => |entries| try writeMap(writer, entries),
         .builtin => try writer.writeAll("#<builtin>"),
         .lambda => try writer.writeAll("#<fn>"),
+        .macro => try writer.writeAll("#<macro>"),
     }
 }
 

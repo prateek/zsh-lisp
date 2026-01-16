@@ -13,6 +13,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("*", .{ .builtin = builtinMul });
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
+    try env.set("list", .{ .builtin = builtinList });
 
     return env;
 }
@@ -23,6 +24,10 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         .lambda => |ptr| blk: {
             ptr.retain();
             break :blk .{ .lambda = ptr };
+        },
+        .macro => |ptr| blk: {
+            ptr.retain();
+            break :blk .{ .macro = ptr };
         },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
@@ -42,11 +47,22 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
+    if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
     if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
+    if (isSymbol(items[0], "macroexpand")) return evalMacroExpand(allocator, env, items);
 
     var op = try eval(allocator, env, items[0]);
     defer op.deinit(allocator);
+
+    switch (op) {
+        .macro => |func| {
+            var expanded = try callLambda(allocator, func, items[1..]);
+            defer expanded.deinit(allocator);
+            return eval(allocator, env, expanded);
+        },
+        else => {},
+    }
 
     const args = try evalValues(allocator, env, items[1..]);
     defer deinitValues(allocator, args);
@@ -92,6 +108,29 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     return value;
 }
 
+fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 3) return error.ExpectedArity;
+
+    const name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    var fn_value = try eval(allocator, env, items[2]);
+    errdefer fn_value.deinit(allocator);
+
+    const lambda = switch (fn_value) {
+        .lambda => |ptr| ptr,
+        else => return error.ExpectedLambda,
+    };
+    fn_value = .nil;
+
+    var macro_value: Value = .{ .macro = lambda };
+    errdefer macro_value.deinit(allocator);
+    try env.set(name, macro_value);
+    return macro_value;
+}
+
 fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len < 3) return error.ExpectedArity;
 
@@ -117,6 +156,52 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     }
 
     return evalForms(allocator, child, items[2..]);
+}
+
+fn evalMacroExpand(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 2) return error.ExpectedArity;
+    return macroExpandAll(allocator, env, items[1]);
+}
+
+fn macroExpandAll(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value {
+    const max_expansions: usize = 1000;
+
+    var current = try form.clone(allocator);
+    errdefer current.deinit(allocator);
+
+    var expansions: usize = 0;
+    while (true) {
+        const list_items = switch (current) {
+            .list => |items| items,
+            else => break,
+        };
+        if (list_items.len == 0) break;
+
+        const head = list_items[0];
+        const head_sym = switch (head) {
+            .symbol => |sym| sym,
+            else => break,
+        };
+        if (isSpecialFormHead(head)) break;
+
+        const bound = env.get(head_sym) orelse break;
+        const func = switch (bound) {
+            .macro => |ptr| ptr,
+            else => break,
+        };
+
+        var expanded = try callLambda(allocator, func, list_items[1..]);
+        errdefer expanded.deinit(allocator);
+
+        current.deinit(allocator);
+        current = expanded;
+        expanded = .nil;
+
+        expansions += 1;
+        if (expansions > max_expansions) return error.MacroExpansionLimit;
+    }
+
+    return current;
 }
 
 fn evalForms(allocator: std.mem.Allocator, env: *Env, forms: []const Value) anyerror!Value {
@@ -235,6 +320,17 @@ fn isSymbol(value: Value, name: []const u8) bool {
         .symbol => |sym| std.mem.eql(u8, sym, name),
         else => false,
     };
+}
+
+fn isSpecialFormHead(value: Value) bool {
+    return isSymbol(value, "quote") or
+        isSymbol(value, "if") or
+        isSymbol(value, "do") or
+        isSymbol(value, "def!") or
+        isSymbol(value, "defmacro!") or
+        isSymbol(value, "let*") or
+        isSymbol(value, "fn*") or
+        isSymbol(value, "macroexpand");
 }
 
 fn builtinAdd(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -426,6 +522,19 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     return .{ .boolean = true };
 }
 
+fn builtinList(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    const out = try allocator.alloc(Value, args.len);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*item| item.deinit(allocator);
+        allocator.free(out);
+    }
+    while (i < args.len) : (i += 1) {
+        out[i] = try args[i].clone(allocator);
+    }
+    return .{ .list = out };
+}
+
 fn evalOne(allocator: std.mem.Allocator, env: *Env, input: []const u8) anyerror!Value {
     var ast = try @import("reader.zig").readOne(allocator, input);
     defer ast.deinit(allocator);
@@ -515,4 +624,73 @@ test "fn* supports def! and escaping closures without leaks" {
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 5), out.integer);
     }
+}
+
+test "defmacro! defines a macro and expands during eval" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(do (defmacro! inc (fn* [x] (list '+ x 1))) (inc 2))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(do (defmacro! ignore (fn* [x] 2)) (ignore not-defined))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+}
+
+test "macroexpand returns expanded form without evaluation" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(do (defmacro! inc (fn* [x] (list '+ x 1))) (macroexpand (inc 2)))");
+    defer out.deinit(allocator);
+
+    var expected = try @import("reader.zig").readOne(allocator, "(+ 2 1)");
+    defer expected.deinit(allocator);
+    try std.testing.expect(Value.eql(out, expected));
+}
+
+test "macroexpand returns input when head is not a macro" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(macroexpand (if true 1 2))");
+        defer out.deinit(allocator);
+
+        var expected = try @import("reader.zig").readOne(allocator, "(if true 1 2)");
+        defer expected.deinit(allocator);
+        try std.testing.expect(Value.eql(out, expected));
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(macroexpand (unknown 1))");
+        defer out.deinit(allocator);
+
+        var expected = try @import("reader.zig").readOne(allocator, "(unknown 1)");
+        defer expected.deinit(allocator);
+        try std.testing.expect(Value.eql(out, expected));
+    }
+}
+
+test "macros can expand into other macro calls" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(do (defmacro! inc (fn* [x] (list '+ x 1))) (defmacro! twice (fn* [x] (list '+ x x))) (twice (inc 1)))",
+    );
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 4), out.integer);
 }

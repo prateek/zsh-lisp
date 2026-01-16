@@ -5,3 +5,4 @@
 2026-01-16 16:52 Add deterministic printer + `repl` subcommand (read/eval/print)
 2026-01-16 17:07 Add `zsh-lisp run <file>` to evaluate script files (ignores shebang line) + tests
 2026-01-16 17:28 Add `fn*` (lexical closures) + user-defined function calls
+2026-01-16 17:55 Add macros (`defmacro!`, `macroexpand`) + `list` builtin + tests

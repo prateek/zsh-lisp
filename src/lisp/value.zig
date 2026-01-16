@@ -113,6 +113,7 @@ pub const Value = union(enum) {
     map: []MapEntry,
     builtin: BuiltinFn,
     lambda: *Lambda,
+    macro: *Lambda,
 
     pub fn deinit(self: *Value, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -130,6 +131,7 @@ pub const Value = union(enum) {
                 allocator.free(entries);
             },
             .lambda => |ptr| ptr.release(),
+            .macro => |ptr| ptr.release(),
         }
         self.* = .nil;
     }
@@ -151,6 +153,10 @@ pub const Value = union(enum) {
                 ptr.retain();
                 break :blk .{ .lambda = ptr };
             },
+            .macro => |ptr| blk: {
+                ptr.retain();
+                break :blk .{ .macro = ptr };
+            },
         };
     }
 
@@ -169,6 +175,7 @@ pub const Value = union(enum) {
             .map => |av| eqlEntries(av, b.map),
             .builtin => |av| av == b.builtin,
             .lambda => |av| av == b.lambda,
+            .macro => |av| av == b.macro,
         };
     }
 };
