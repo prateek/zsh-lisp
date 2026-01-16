@@ -1,0 +1,433 @@
+const std = @import("std");
+const Env = @import("env.zig").Env;
+const MapEntry = @import("value.zig").MapEntry;
+const Value = @import("value.zig").Value;
+
+pub fn initCoreEnv(allocator: std.mem.Allocator) !Env {
+    var env = Env.init(allocator, null);
+    errdefer env.deinit();
+
+    try env.set("+", .{ .builtin = builtinAdd });
+    try env.set("-", .{ .builtin = builtinSub });
+    try env.set("*", .{ .builtin = builtinMul });
+    try env.set("/", .{ .builtin = builtinDiv });
+    try env.set("=", .{ .builtin = builtinEql });
+
+    return env;
+}
+
+pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value {
+    return switch (form) {
+        .nil, .boolean, .integer, .float, .builtin => form,
+        .string, .keyword => try form.clone(allocator),
+        .symbol => |name| {
+            const bound = env.get(name) orelse return error.UnboundSymbol;
+            return try bound.clone(allocator);
+        },
+        .list => |items| try evalList(allocator, env, items),
+        .vector => |items| .{ .vector = try evalValues(allocator, env, items) },
+        .map => |entries| .{ .map = try evalEntries(allocator, env, entries) },
+    };
+}
+
+fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len == 0) return .{ .list = try allocator.alloc(Value, 0) };
+
+    if (isSymbol(items[0], "quote")) return evalQuote(allocator, items);
+    if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
+    if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
+    if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
+    if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
+
+    var op = try eval(allocator, env, items[0]);
+    defer op.deinit(allocator);
+
+    const args = try evalValues(allocator, env, items[1..]);
+    defer deinitValues(allocator, args);
+
+    return switch (op) {
+        .builtin => |func| try func(allocator, args),
+        else => error.NotCallable,
+    };
+}
+
+fn evalQuote(allocator: std.mem.Allocator, items: []const Value) anyerror!Value {
+    if (items.len != 2) return error.ExpectedArity;
+    return items[1].clone(allocator);
+}
+
+fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3 or items.len > 4) return error.ExpectedArity;
+
+    var cond = try eval(allocator, env, items[1]);
+    defer cond.deinit(allocator);
+
+    if (isTruthy(cond)) return eval(allocator, env, items[2]);
+    if (items.len == 4) return eval(allocator, env, items[3]);
+    return .nil;
+}
+
+fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    var last: Value = .nil;
+    errdefer last.deinit(allocator);
+
+    for (items[1..]) |form| {
+        const next = try eval(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
+    }
+
+    return last;
+}
+
+fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 3) return error.ExpectedArity;
+
+    const name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    var value = try eval(allocator, env, items[2]);
+    errdefer value.deinit(allocator);
+    try env.set(name, value);
+    return value;
+}
+
+fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return error.ExpectedArity;
+
+    const bindings = switch (items[1]) {
+        .vector => |vec| vec,
+        else => return error.ExpectedVector,
+    };
+    if (bindings.len % 2 != 0) return error.ExpectedEvenBindings;
+
+    var child = Env.init(allocator, env);
+    defer child.deinit();
+
+    var i: usize = 0;
+    while (i < bindings.len) : (i += 2) {
+        const name = switch (bindings[i]) {
+            .symbol => |sym| sym,
+            else => return error.ExpectedSymbol,
+        };
+
+        var value = try eval(allocator, &child, bindings[i + 1]);
+        defer value.deinit(allocator);
+        try child.set(name, value);
+    }
+
+    var last: Value = .nil;
+    errdefer last.deinit(allocator);
+    for (items[2..]) |form| {
+        const next = try eval(allocator, &child, form);
+        last.deinit(allocator);
+        last = next;
+    }
+
+    return last;
+}
+
+fn evalValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror![]Value {
+    var out = std.ArrayList(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    for (items) |item| {
+        var evaluated = try eval(allocator, env, item);
+        errdefer evaluated.deinit(allocator);
+        try out.append(evaluated);
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn evalEntries(allocator: std.mem.Allocator, env: *Env, entries: []const MapEntry) anyerror![]MapEntry {
+    var out = std.ArrayList(MapEntry).init(allocator);
+    errdefer {
+        for (out.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        out.deinit();
+    }
+
+    for (entries) |entry| {
+        var key = try eval(allocator, env, entry.key);
+        errdefer key.deinit(allocator);
+
+        var value = try eval(allocator, env, entry.value);
+        errdefer value.deinit(allocator);
+
+        try out.append(.{ .key = key, .value = value });
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn deinitValues(allocator: std.mem.Allocator, values: []Value) void {
+    for (values) |*value| value.deinit(allocator);
+    allocator.free(values);
+}
+
+fn isTruthy(value: Value) bool {
+    return switch (value) {
+        .nil => false,
+        .boolean => |b| b,
+        else => true,
+    };
+}
+
+fn isSymbol(value: Value, name: []const u8) bool {
+    return switch (value) {
+        .symbol => |sym| std.mem.eql(u8, sym, name),
+        else => false,
+    };
+}
+
+fn builtinAdd(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+
+    var is_float = false;
+    var acc_int: i64 = 0;
+    var acc_float: f64 = 0;
+
+    for (args) |arg| {
+        switch (arg) {
+            .integer => |v| {
+                if (is_float) {
+                    acc_float += @floatFromInt(v);
+                } else {
+                    acc_int += v;
+                }
+            },
+            .float => |v| {
+                if (!is_float) {
+                    is_float = true;
+                    acc_float = @floatFromInt(acc_int);
+                }
+                acc_float += v;
+            },
+            else => return error.ExpectedNumber,
+        }
+    }
+
+    if (is_float) return .{ .float = acc_float };
+    return .{ .integer = acc_int };
+}
+
+fn builtinMul(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+
+    var is_float = false;
+    var acc_int: i64 = 1;
+    var acc_float: f64 = 1;
+
+    for (args) |arg| {
+        switch (arg) {
+            .integer => |v| {
+                if (is_float) {
+                    acc_float *= @floatFromInt(v);
+                } else {
+                    acc_int *= v;
+                }
+            },
+            .float => |v| {
+                if (!is_float) {
+                    is_float = true;
+                    acc_float = @floatFromInt(acc_int);
+                }
+                acc_float *= v;
+            },
+            else => return error.ExpectedNumber,
+        }
+    }
+
+    if (is_float) return .{ .float = acc_float };
+    return .{ .integer = acc_int };
+}
+
+fn builtinSub(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len == 0) return error.ExpectedArity;
+
+    var is_float = false;
+    var acc_int: i64 = undefined;
+    var acc_float: f64 = undefined;
+
+    switch (args[0]) {
+        .integer => |v| acc_int = v,
+        .float => |v| {
+            is_float = true;
+            acc_float = v;
+        },
+        else => return error.ExpectedNumber,
+    }
+
+    if (args.len == 1) {
+        if (is_float) return .{ .float = -acc_float };
+        return .{ .integer = -acc_int };
+    }
+
+    for (args[1..]) |arg| {
+        switch (arg) {
+            .integer => |v| {
+                if (is_float) {
+                    acc_float -= @floatFromInt(v);
+                } else {
+                    acc_int -= v;
+                }
+            },
+            .float => |v| {
+                if (!is_float) {
+                    is_float = true;
+                    acc_float = @floatFromInt(acc_int);
+                }
+                acc_float -= v;
+            },
+            else => return error.ExpectedNumber,
+        }
+    }
+
+    if (is_float) return .{ .float = acc_float };
+    return .{ .integer = acc_int };
+}
+
+fn builtinDiv(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len == 0) return error.ExpectedArity;
+
+    if (args.len == 1) {
+        return switch (args[0]) {
+            .integer => |denom| {
+                if (denom == 0) return error.DivideByZero;
+                if (denom == 1) return .{ .integer = 1 };
+                if (denom == -1) return .{ .integer = -1 };
+                return .{ .float = 1.0 / @as(f64, @floatFromInt(denom)) };
+            },
+            .float => |denom| {
+                if (denom == 0.0) return error.DivideByZero;
+                return .{ .float = 1.0 / denom };
+            },
+            else => error.ExpectedNumber,
+        };
+    }
+
+    var is_float = false;
+    var acc_int: i64 = undefined;
+    var acc_float: f64 = undefined;
+
+    switch (args[0]) {
+        .integer => |v| acc_int = v,
+        .float => |v| {
+            is_float = true;
+            acc_float = v;
+        },
+        else => return error.ExpectedNumber,
+    }
+
+    for (args[1..]) |arg| {
+        switch (arg) {
+            .integer => |denom| {
+                if (denom == 0) return error.DivideByZero;
+
+                if (is_float) {
+                    acc_float /= @floatFromInt(denom);
+                    continue;
+                }
+
+                acc_int = std.math.divExact(i64, acc_int, denom) catch |err| switch (err) {
+                    error.DivisionByZero => return error.DivideByZero,
+                    error.UnexpectedRemainder => {
+                        is_float = true;
+                        acc_float = @as(f64, @floatFromInt(acc_int)) / @as(f64, @floatFromInt(denom));
+                        continue;
+                    },
+                    else => return err,
+                };
+            },
+            .float => |denom| {
+                if (denom == 0.0) return error.DivideByZero;
+
+                if (!is_float) {
+                    is_float = true;
+                    acc_float = @floatFromInt(acc_int);
+                }
+                acc_float /= denom;
+            },
+            else => return error.ExpectedNumber,
+        }
+    }
+
+    if (is_float) return .{ .float = acc_float };
+    return .{ .integer = acc_int };
+}
+
+fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len <= 1) return .{ .boolean = true };
+
+    for (args[1..]) |arg| {
+        if (!Value.eql(args[0], arg)) return .{ .boolean = false };
+    }
+
+    return .{ .boolean = true };
+}
+
+fn evalOne(allocator: std.mem.Allocator, env: *Env, input: []const u8) anyerror!Value {
+    var ast = try @import("reader.zig").readOne(allocator, input);
+    defer ast.deinit(allocator);
+    return eval(allocator, env, ast);
+}
+
+test "eval supports quote, arithmetic, and let*" {
+    const allocator = std.testing.allocator;
+    var env = try initCoreEnv(allocator);
+    defer env.deinit();
+
+    {
+        var out = try evalOne(allocator, &env, "'a");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .symbol);
+        try std.testing.expect(std.mem.eql(u8, out.symbol, "a"));
+    }
+
+    {
+        var out = try evalOne(allocator, &env, "(+ 1 2 3)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, &env, "(let* [a 1 b 2] (+ a b))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+}
+
+test "eval supports if, do, and def!" {
+    const allocator = std.testing.allocator;
+    var env = try initCoreEnv(allocator);
+    defer env.deinit();
+
+    {
+        var out = try evalOne(allocator, &env, "(if false 1 2)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, &env, "(if false 1)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, &env, "(do (def! a 4) (+ a 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 5), out.integer);
+    }
+}

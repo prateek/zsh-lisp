@@ -16,3 +16,4 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Build: `zig build` (outputs `zig-out/bin/zsh-lisp`)
 - Test: `zig build test`
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
+- Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.

@@ -75,6 +75,7 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 Must:
 - S-expression syntax with a powerful reader and macro system.
 - Status (prototype, 2026-01-16): Reader parses lists/vectors/maps, strings, ints/floats, symbols/keywords, and `'` quote sugar.
+- Status (prototype, 2026-01-16): Minimal evaluator supports `quote`, `if`, `do`, `def!`, `let*`, and built-in arithmetic/comparison (`+`, `-`, `*`, `/`, `=`).
 - Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
 - Modules/namespaces (a stable import story).
 - Ergonomic error model (stack traces, source spans, causal chains).
