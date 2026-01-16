@@ -1,1 +1,2 @@
 2026-01-16 15:21 Initial Setup
+2026-01-16 15:39 Prototype `zsh-lisp exec` (Zig scaffold + JSON command runner)

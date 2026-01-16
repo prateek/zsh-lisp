@@ -88,6 +88,7 @@ Should:
 Must:
 - Execute external commands with structured results:
   - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
+  - Status (prototype, 2026-01-16): `zsh-lisp exec -- <cmd> [args...]` runs a command and prints JSON with exit/signal, duration, and captured stdout/stderr.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
@@ -169,6 +170,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec` and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

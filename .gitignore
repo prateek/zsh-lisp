@@ -4,3 +4,8 @@ references/repos/
 # OS / editor noise
 .DS_Store
 .logs/
+
+# Zig build output
+zig-out/
+.zig-cache/
+zig-cache/
