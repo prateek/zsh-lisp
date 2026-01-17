@@ -125,6 +125,7 @@ Must:
   - Status (prototype, 2026-01-17): Add `(with-exec {:cwd <dir?> :env <map?>} <forms...>)` to scope default `:cwd`/`:env` for nested `exec` and `pipe` calls.
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
 - A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
+  - Status (prototype, 2026-01-17): Add a minimal `ShellBackend` abstraction with a `ZshBackend` implementation, and centralize shell-mode `exec` argv construction on it (CLI + Lisp builtin).
 
 Should:
 - A clean FFI surface for shell builtins and functions (where feasible).

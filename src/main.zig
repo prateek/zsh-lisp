@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const zsh_lisp = @import("zsh_lisp");
 const shebang = zsh_lisp.shebang;
+const shell_backend = zsh_lisp.shell_backend;
 
 const help =
     \\zsh-lisp (prototype)
@@ -229,23 +230,24 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     if (shell_rc and !shell_mode) return usageError();
     if (shell_bin_overridden and !shell_mode) return usageError();
 
-    const shell_prefix_no_rc = [_][]const u8{ shell_bin, "-f", "-o", "pipefail", "-c" };
-    const shell_prefix_rc = [_][]const u8{ shell_bin, "-o", "pipefail", "-c" };
-    const shell_prefix: []const []const u8 = if (shell_rc) shell_prefix_rc[0..] else shell_prefix_no_rc[0..];
-
-    const argv_len: usize = if (shell_mode) shell_prefix.len + (args_z.len - cmd_start) + 1 else (args_z.len - cmd_start);
+    const zsh_backend: shell_backend.ZshBackend = .{ .bin = shell_bin, .rc = shell_rc };
+    const argv_len: usize = if (shell_mode)
+        zsh_backend.execArgvLen(args_z.len - (cmd_start + 1))
+    else
+        args_z.len - cmd_start;
 
     const argv = allocator.alloc([]const u8, argv_len) catch {
         writeJsonError(stdout, "OutOfMemory") catch {};
         return 1;
     };
     defer allocator.free(argv);
+
     if (shell_mode) {
-        for (shell_prefix, 0..) |arg, idx| argv[idx] = arg;
-        argv[shell_prefix.len] = argSlice(args_z[cmd_start]);
-        argv[shell_prefix.len + 1] = shell_arg0;
-        for (argv[(shell_prefix.len + 2)..], 0..) |*slot, idx| {
-            slot.* = argSlice(args_z[cmd_start + 1 + idx]);
+        const prefix_len = zsh_backend.writeExecPrefix(argv);
+        argv[prefix_len] = argSlice(args_z[cmd_start]);
+        argv[prefix_len + 1] = shell_arg0;
+        for (args_z[(cmd_start + 1)..], 0..) |arg_z, idx| {
+            argv[prefix_len + 2 + idx] = argSlice(arg_z);
         }
     } else {
         for (argv, 0..) |*slot, idx| {

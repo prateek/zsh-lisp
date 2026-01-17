@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 
 pub const lisp = @import("lisp.zig");
 pub const shebang = @import("shebang.zig");
+pub const shell_backend = @import("shell_backend.zig");
 
 pub const ExecOptions = struct {
     max_output_bytes: usize = 1024 * 1024,

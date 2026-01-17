@@ -46,6 +46,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig: if you need `errdefer value.deinit(allocator)`, the value must be `var` (since `deinit` takes `*Value`).
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
+- Zig 0.15: if you hit `comptime-only type 'comptime_int' depends on runtime control flow`, cast `if` branches to a runtime int type (e.g. `const n: usize = if (cond) 2 else 0`).
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).
 - Zig: `if (maybe_dir) |dir| { ... }` captures `dir` as `const`; to call methods requiring `*std.fs.Dir` (like `close()`), use `var tmp = dir; defer tmp.close();`.
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.

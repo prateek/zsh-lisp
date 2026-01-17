@@ -1,6 +1,7 @@
 const builtin_mod = @import("builtin");
 const std = @import("std");
 const shebang = @import("../shebang.zig");
+const shell_backend = @import("../shell_backend.zig");
 const errors = @import("errors.zig");
 const printer = @import("printer.zig");
 const Env = @import("env.zig").Env;
@@ -1910,22 +1911,20 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
-    const shell_prefix_no_rc = [_][]const u8{ shell_bin, "-f", "-o", "pipefail", "-c" };
-    const shell_prefix_rc = [_][]const u8{ shell_bin, "-o", "pipefail", "-c" };
-    const shell_prefix: []const []const u8 = if (shell_rc) shell_prefix_rc[0..] else shell_prefix_no_rc[0..];
-    const argv_len: usize = if (shell_mode) shell_prefix.len + cmd_args.len + 1 else cmd_args.len;
+    const zsh_backend: shell_backend.ZshBackend = .{ .bin = shell_bin, .rc = shell_rc };
+    const argv_len: usize = if (shell_mode) zsh_backend.execArgvLen(cmd_args.len - 1) else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
 
     if (shell_mode) {
-        for (shell_prefix, 0..) |arg, idx| argv[idx] = arg;
-        argv[shell_prefix.len] = switch (cmd_args[0]) {
+        const prefix_len = zsh_backend.writeExecPrefix(argv);
+        argv[prefix_len] = switch (cmd_args[0]) {
             .string => |s| s,
             else => return error.ExpectedString,
         };
-        argv[shell_prefix.len + 1] = shell_arg0;
+        argv[prefix_len + 1] = shell_arg0;
         for (cmd_args[1..], 0..) |arg, i| {
-            argv[shell_prefix.len + 2 + i] = switch (arg) {
+            argv[prefix_len + 2 + i] = switch (arg) {
                 .string => |s| s,
                 else => return error.ExpectedString,
             };
