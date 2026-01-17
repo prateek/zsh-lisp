@@ -68,3 +68,4 @@
 2026-01-17 22:08 Add `slurp` and `spit` builtins for basic file I/O (`spit` supports `{:append true}`) + update check/LSP + tests
 2026-01-17 22:31 Add core collection builtins (count/first/rest/nth/get/assoc/dissoc) + tests
 2026-01-17 22:49 Add core collection builtin `conj` (lists/vectors/sets) + update check/LSP + tests
+2026-01-17 23:07 Add core collection builtin `map` + update check/LSP + tests

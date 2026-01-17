@@ -2356,6 +2356,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "assoc")) return "`assoc` — return a new map with keys set.\n\nExample: `(assoc {:a 1} :b 2)`";
     if (std.mem.eql(u8, name, "dissoc")) return "`dissoc` — return a new map with keys removed.\n\nExample: `(dissoc {:a 1 :b 2} :a)`";
     if (std.mem.eql(u8, name, "conj")) return "`conj` — add items to a collection (list/vector/set).\n\nExamples: `(conj [1 2] 3)` `(conj (list 2 3) 1)`";
+    if (std.mem.eql(u8, name, "map")) return "`map` — apply a function to each element of a list/vector, returning a list.\n\nExample: `(map (fn* [x] (+ x 1)) [1 2 3])`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
     if (std.mem.eql(u8, name, "slurp")) return "`slurp` — read a file into a string.\n\nExample: `(slurp \"./file.txt\")`";
@@ -2804,6 +2805,7 @@ fn addStaticCompletionCandidates(
         "assoc",
         "dissoc",
         "conj",
+        "map",
         "str",
         "pr-str",
         "slurp",
