@@ -18,7 +18,7 @@ const help =
     \\  zsh-lisp lsp
     \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
-    \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval]
+    \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-eval-ns-per-op <n>]
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
@@ -34,7 +34,7 @@ const help =
     \\  - `fmt` prints formatted source to stdout.
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
-    \\  - `bench` runs a small benchmark suite and prints JSON results.
+    \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` to enforce budgets (budget flags require `--check`).
     \\
 ;
 
@@ -405,6 +405,9 @@ fn runBenchWithIo(
     var eval_iters: usize = 100_000;
     var run_startup = true;
     var run_eval = true;
+    var check_budgets = false;
+    var max_startup_p95_ms: ?u64 = null;
+    var max_eval_ns_per_op: ?u64 = null;
 
     var i: usize = 2;
     while (i < args_z.len) {
@@ -435,11 +438,37 @@ fn runBenchWithIo(
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--check")) {
+            check_budgets = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--max-startup-p95-ms")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            max_startup_p95_ms = std.fmt.parseInt(u64, argSlice(args_z[i]), 10) catch return usageError();
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--max-eval-ns-per-op")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            max_eval_ns_per_op = std.fmt.parseInt(u64, argSlice(args_z[i]), 10) catch return usageError();
+            i += 1;
+            continue;
+        }
 
         return usageError();
     }
 
     if (!run_startup and !run_eval) return usageError();
+
+    const budgets: BenchBudgets = .{
+        .max_startup_p95_ms = max_startup_p95_ms,
+        .max_eval_ns_per_op = max_eval_ns_per_op,
+    };
+
+    if (!validateBenchBudgetFlags(run_startup, run_eval, check_budgets, budgets)) return usageError();
 
     const output = BenchOutput.collect(allocator, .{
         .startup_iters = startup_iters,
@@ -457,6 +486,16 @@ fn runBenchWithIo(
     };
     stdout.writeByte('\n') catch return 1;
     stdout.flush() catch return 1;
+
+    if (check_budgets) {
+        const violations = benchBudgetViolations(output, budgets);
+        if (violations.count() != 0) {
+            writeBenchBudgetViolations(stderr, violations) catch {};
+            stderr.flush() catch {};
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -500,6 +539,68 @@ const BenchOutput = struct {
         return out;
     }
 };
+
+const BenchBudgets = struct {
+    max_startup_p95_ms: ?u64 = null,
+    max_eval_ns_per_op: ?u64 = null,
+};
+
+const BenchBudgetViolation = struct {
+    actual: u64,
+    max: u64,
+};
+
+const BenchBudgetViolations = struct {
+    startup_p95_ms: ?BenchBudgetViolation = null,
+    eval_ns_per_op: ?BenchBudgetViolation = null,
+
+    fn count(self: BenchBudgetViolations) usize {
+        var total: usize = 0;
+        if (self.startup_p95_ms != null) total += 1;
+        if (self.eval_ns_per_op != null) total += 1;
+        return total;
+    }
+};
+
+fn validateBenchBudgetFlags(run_startup: bool, run_eval: bool, check_budgets: bool, budgets: BenchBudgets) bool {
+    if (check_budgets) {
+        if (budgets.max_startup_p95_ms == null and budgets.max_eval_ns_per_op == null) return false;
+        if (!run_startup and budgets.max_startup_p95_ms != null) return false;
+        if (!run_eval and budgets.max_eval_ns_per_op != null) return false;
+        return true;
+    }
+
+    if (budgets.max_startup_p95_ms != null or budgets.max_eval_ns_per_op != null) return false;
+    return true;
+}
+
+fn benchBudgetViolations(output: BenchOutput, budgets: BenchBudgets) BenchBudgetViolations {
+    var violations: BenchBudgetViolations = .{};
+
+    if (budgets.max_startup_p95_ms) |max| {
+        if (output.startup_help) |bench| {
+            if (bench.p95_ms > max) violations.startup_p95_ms = .{ .actual = bench.p95_ms, .max = max };
+        }
+    }
+
+    if (budgets.max_eval_ns_per_op) |max| {
+        if (output.eval) |bench| {
+            if (bench.ns_per_op > max) violations.eval_ns_per_op = .{ .actual = bench.ns_per_op, .max = max };
+        }
+    }
+
+    return violations;
+}
+
+fn writeBenchBudgetViolations(stderr: *std.io.Writer, violations: BenchBudgetViolations) !void {
+    if (violations.startup_p95_ms) |v| {
+        try stderr.print("bench budget exceeded: startup_help.p95_ms {d}ms > {d}ms\n", .{ v.actual, v.max });
+    }
+    if (violations.eval_ns_per_op) |v| {
+        try stderr.print("bench budget exceeded: eval.ns_per_op {d}ns > {d}ns\n", .{ v.actual, v.max });
+    }
+    try stderr.print("FAIL {d} budget(s) exceeded\n", .{violations.count()});
+}
 
 fn benchStartupHelp(allocator: std.mem.Allocator, iterations: usize) anyerror!StartupHelpBench {
     const self_path = try std.fs.selfExePathAlloc(allocator);
@@ -4718,6 +4819,57 @@ test "bench prints JSON results" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"version\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_help\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"eval\":") != null);
+}
+
+test "bench budgets detect violations" {
+    const output: BenchOutput = .{
+        .startup_help = .{
+            .iterations = 10,
+            .min_ms = 1,
+            .p50_ms = 2,
+            .p95_ms = 3,
+            .max_ms = 4,
+        },
+        .eval = .{
+            .iterations = 10,
+            .total_ms = 1,
+            .ns_per_op = 100,
+        },
+    };
+
+    const budgets: BenchBudgets = .{
+        .max_startup_p95_ms = 2,
+        .max_eval_ns_per_op = 50,
+    };
+
+    const violations = benchBudgetViolations(output, budgets);
+    try std.testing.expect(violations.startup_p95_ms != null);
+    try std.testing.expect(violations.eval_ns_per_op != null);
+    try std.testing.expectEqual(@as(usize, 2), violations.count());
+}
+
+test "bench budget flags require --check" {
+    const budgets: BenchBudgets = .{ .max_eval_ns_per_op = 1000 };
+    try std.testing.expect(!validateBenchBudgetFlags(true, true, false, budgets));
+}
+
+test "bench --check requires at least one budget" {
+    const budgets: BenchBudgets = .{};
+    try std.testing.expect(!validateBenchBudgetFlags(true, true, true, budgets));
+}
+
+test "bench rejects budgets for disabled benches" {
+    const budgets: BenchBudgets = .{ .max_startup_p95_ms = 1 };
+    try std.testing.expect(!validateBenchBudgetFlags(false, true, true, budgets));
+}
+
+test "bench accepts compatible budgets" {
+    const budgets: BenchBudgets = .{
+        .max_startup_p95_ms = 100,
+        .max_eval_ns_per_op = 10_000_000,
+    };
+
+    try std.testing.expect(validateBenchBudgetFlags(true, true, true, budgets));
 }
 
 test "runtime errors include stack trace with locations" {

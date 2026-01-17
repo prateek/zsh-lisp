@@ -23,7 +23,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Shell-mode exec defaults to no startup files (`-f`); use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading zsh startup files (e.g. via `ZDOTDIR`).
 - Shell-mode exec can override the shell executable: `--shell-bin <path>` (CLI) or `:shell-bin "<path>"` with `:shell true` (Lisp). For tests without zsh: `(exec {:shell true :shell-bin "/bin/echo"} "HELLO")`.
 - Run language server (LSP over stdio): `zig build run -- lsp`
-- Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`)
+- Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce budgets with `--check --max-startup-p95-ms <n> --max-eval-ns-per-op <n>`)
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.
 - LSP diagnostics locate spans via `SourceMap` using the token slice pointer/len; set `diag.symbol` to an existing token slice (not a constant string) so it can be mapped.
