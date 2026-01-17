@@ -129,7 +129,38 @@ pub const Reader = struct {
     fn readSet(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
         _ = self.advance(); // '#'
         if (self.peek() != '{') return error.UnexpectedChar;
-        return self.readDelimited(allocator, .set, '}');
+        var parsed = try self.readDelimited(allocator, .set, '}');
+        errdefer parsed.deinit(allocator);
+
+        const items = switch (parsed) {
+            .set => |set_items| set_items,
+            else => unreachable,
+        };
+        parsed = .nil;
+
+        errdefer {
+            for (items) |*item| item.deinit(allocator);
+            allocator.free(items);
+        }
+
+        var unique = std.array_list.Managed(Value).init(allocator);
+        errdefer {
+            for (unique.items) |*item| item.deinit(allocator);
+            unique.deinit();
+        }
+
+        for (items) |*item| {
+            if (setContainsValue(unique.items, item.*)) {
+                item.deinit(allocator);
+                item.* = .nil;
+                continue;
+            }
+            try unique.append(item.*);
+            item.* = .nil;
+        }
+
+        allocator.free(items);
+        return .{ .set = try unique.toOwnedSlice() };
     }
 
     fn readMap(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
@@ -160,7 +191,14 @@ pub const Reader = struct {
 
                 var value = try self.readForm(allocator);
                 errdefer value.deinit(allocator);
-                try entries.append(.{ .key = key, .value = value });
+                if (findEntryIndex(entries.items, key)) |idx| {
+                    entries.items[idx].value.deinit(allocator);
+                    entries.items[idx].value = value;
+
+                    key.deinit(allocator);
+                } else {
+                    try entries.append(.{ .key = key, .value = value });
+                }
             }
         }
 
@@ -250,6 +288,20 @@ pub fn readOne(allocator: std.mem.Allocator, input: []const u8) ReadError!Value 
         return error.TrailingInput;
     }
     return value;
+}
+
+fn setContainsValue(items: []const Value, needle: Value) bool {
+    for (items) |item| {
+        if (Value.eql(item, needle)) return true;
+    }
+    return false;
+}
+
+fn findEntryIndex(entries: []const MapEntry, needle: Value) ?usize {
+    for (entries, 0..) |entry, idx| {
+        if (Value.eql(entry.key, needle)) return idx;
+    }
+    return null;
 }
 
 pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Value {
@@ -352,6 +404,24 @@ test "readOne parses vector and map" {
     try std.testing.expect(std.meta.activeTag(set) == .set);
     try std.testing.expectEqual(@as(usize, 3), set.set.len);
     try std.testing.expectEqual(@as(i64, 2), set.set[1].integer);
+}
+
+test "readOne dedupes set elements and map keys" {
+    const allocator = std.testing.allocator;
+
+    var set = try readOne(allocator, "#{1 1 2}");
+    defer set.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(set) == .set);
+    try std.testing.expectEqual(@as(usize, 2), set.set.len);
+    try std.testing.expectEqual(@as(i64, 1), set.set[0].integer);
+    try std.testing.expectEqual(@as(i64, 2), set.set[1].integer);
+
+    var map = try readOne(allocator, "{:a 1 :a 2}");
+    defer map.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(map) == .map);
+    try std.testing.expectEqual(@as(usize, 1), map.map.len);
+    try std.testing.expect(std.mem.eql(u8, map.map[0].key.keyword, "a"));
+    try std.testing.expectEqual(@as(i64, 2), map.map[0].value.integer);
 }
 
 test "readOne skips comments and whitespace" {

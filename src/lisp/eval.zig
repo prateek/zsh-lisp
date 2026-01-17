@@ -43,7 +43,7 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         .list => |items| try evalList(allocator, env, items),
         .vector => |items| .{ .vector = try evalValues(allocator, env, items) },
         .map => |entries| .{ .map = try evalEntries(allocator, env, entries) },
-        .set => |items| .{ .set = try evalValues(allocator, env, items) },
+        .set => |items| .{ .set = try evalSetValues(allocator, env, items) },
     };
 }
 
@@ -331,6 +331,28 @@ fn evalValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) any
     return out.toOwnedSlice();
 }
 
+fn evalSetValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror![]Value {
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    for (items) |item| {
+        var evaluated = try eval(allocator, env, item);
+        errdefer evaluated.deinit(allocator);
+
+        if (sliceContainsValue(out.items, evaluated)) {
+            evaluated.deinit(allocator);
+            continue;
+        }
+
+        try out.append(evaluated);
+    }
+
+    return out.toOwnedSlice();
+}
+
 fn evalEntries(allocator: std.mem.Allocator, env: *Env, entries: []const MapEntry) anyerror![]MapEntry {
     var out = std.array_list.Managed(MapEntry).init(allocator);
     errdefer {
@@ -348,7 +370,14 @@ fn evalEntries(allocator: std.mem.Allocator, env: *Env, entries: []const MapEntr
         var value = try eval(allocator, env, entry.value);
         errdefer value.deinit(allocator);
 
-        try out.append(.{ .key = key, .value = value });
+        if (findEntryIndex(out.items, key)) |idx| {
+            out.items[idx].value.deinit(allocator);
+            out.items[idx].value = value;
+
+            key.deinit(allocator);
+        } else {
+            try out.append(.{ .key = key, .value = value });
+        }
     }
 
     return out.toOwnedSlice();
@@ -372,6 +401,20 @@ fn isSymbol(value: Value, name: []const u8) bool {
         .symbol => |sym| std.mem.eql(u8, sym, name),
         else => false,
     };
+}
+
+fn sliceContainsValue(haystack: []const Value, needle: Value) bool {
+    for (haystack) |item| {
+        if (Value.eql(item, needle)) return true;
+    }
+    return false;
+}
+
+fn findEntryIndex(entries: []const MapEntry, needle: Value) ?usize {
+    for (entries, 0..) |entry, idx| {
+        if (Value.eql(entry.key, needle)) return idx;
+    }
+    return null;
 }
 
 fn isSpecialFormHead(value: Value) bool {
@@ -1617,6 +1660,49 @@ test "eval supports set literals" {
     try std.testing.expectEqual(@as(usize, 2), out.set.len);
     try std.testing.expectEqual(@as(i64, 2), out.set[0].integer);
     try std.testing.expectEqual(@as(i64, 3), out.set[1].integer);
+}
+
+test "eval dedupes set elements after evaluation" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "#{(+ 1 1) 2}");
+    defer out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .set);
+    try std.testing.expectEqual(@as(usize, 1), out.set.len);
+    try std.testing.expectEqual(@as(i64, 2), out.set[0].integer);
+}
+
+test "eval dedupes map keys after evaluation" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "{(+ 1 1) \"a\" 2 \"b\"}");
+    defer out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(usize, 1), out.map.len);
+    try std.testing.expectEqual(@as(i64, 2), out.map[0].key.integer);
+    try std.testing.expectEqualStrings("b", out.map[0].value.string);
+}
+
+test "eql compares maps and sets ignoring order" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(= #{1 2 3} #{3 2 1})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(= {:a 1 :b 2} {:b 2 :a 1})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
 }
 
 test "eval supports if, do, and def!" {

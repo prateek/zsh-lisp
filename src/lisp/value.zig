@@ -174,8 +174,8 @@ pub const Value = union(enum) {
             .keyword => |av| std.mem.eql(u8, av, b.keyword),
             .list => |av| eqlValues(av, b.list),
             .vector => |av| eqlValues(av, b.vector),
-            .map => |av| eqlEntries(av, b.map),
-            .set => |av| eqlValues(av, b.set),
+            .map => |av| eqlMap(av, b.map),
+            .set => |av| eqlSet(av, b.set),
             .builtin => |av| av == b.builtin,
             .lambda => |av| av == b.lambda,
             .macro => |av| av == b.macro,
@@ -226,11 +226,63 @@ fn eqlValues(a: []const Value, b: []const Value) bool {
     return true;
 }
 
-fn eqlEntries(a: []const MapEntry, b: []const MapEntry) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |av, bv| {
-        if (!Value.eql(av.key, bv.key)) return false;
-        if (!Value.eql(av.value, bv.value)) return false;
+fn eqlSet(a: []const Value, b: []const Value) bool {
+    for (a, 0..) |av, idx| {
+        if (sliceContainsValue(a[0..idx], av)) continue;
+        if (!sliceContainsValue(b, av)) return false;
     }
+
+    for (b, 0..) |bv, idx| {
+        if (sliceContainsValue(b[0..idx], bv)) continue;
+        if (!sliceContainsValue(a, bv)) return false;
+    }
+
     return true;
+}
+
+fn sliceContainsValue(haystack: []const Value, needle: Value) bool {
+    for (haystack) |candidate| {
+        if (Value.eql(candidate, needle)) return true;
+    }
+    return false;
+}
+
+fn eqlMap(a: []const MapEntry, b: []const MapEntry) bool {
+    var i = a.len;
+    while (i > 0) {
+        i -= 1;
+        const key = a[i].key;
+        if (entriesContainKey(a[(i + 1)..], key)) continue;
+
+        const value_b = mapLastValue(b, key) orelse return false;
+        if (!Value.eql(a[i].value, value_b)) return false;
+    }
+
+    var j = b.len;
+    while (j > 0) {
+        j -= 1;
+        const key = b[j].key;
+        if (entriesContainKey(b[(j + 1)..], key)) continue;
+
+        if (mapLastValue(a, key) == null) return false;
+    }
+
+    return true;
+}
+
+fn entriesContainKey(entries: []const MapEntry, needle: Value) bool {
+    for (entries) |entry| {
+        if (Value.eql(entry.key, needle)) return true;
+    }
+    return false;
+}
+
+fn mapLastValue(entries: []const MapEntry, needle: Value) ?Value {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = entries[i];
+        if (Value.eql(entry.key, needle)) return entry.value;
+    }
+    return null;
 }
