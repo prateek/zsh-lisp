@@ -23,7 +23,7 @@ const help =
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
-    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + diagnostics + go-to-definition).
+    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -586,6 +586,16 @@ const LspLocation = struct {
     range: LspRange,
 };
 
+const LspMarkupContent = struct {
+    kind: []const u8,
+    value: []const u8,
+};
+
+const LspHover = struct {
+    contents: LspMarkupContent,
+    range: ?LspRange = null,
+};
+
 const LspCompletionOptions = struct {
     resolveProvider: bool = false,
 };
@@ -598,6 +608,7 @@ const LspCompletionItem = struct {
 const LspInitializeCapabilities = struct {
     textDocumentSync: u8 = 1,
     documentFormattingProvider: bool = true,
+    hoverProvider: bool = true,
     definitionProvider: bool = true,
     completionProvider: LspCompletionOptions = .{},
 };
@@ -682,6 +693,11 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/completion")) {
                 try self.handleCompletion(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/hover")) {
+                try self.handleHover(id, params);
                 return null;
             }
 
@@ -873,6 +889,29 @@ const LspServer = struct {
         }
 
         try self.sendResponse(id, items.items);
+    }
+
+    fn handleHover(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const null_hover = @as(?LspHover, null);
+
+        const p = params orelse return self.sendResponse(id, null_hover);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, null_hover);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, null_hover);
+
+        const pos_obj = jsonObjectField(p, "position") orelse return self.sendResponse(id, null_hover);
+        const line = jsonU32Field(pos_obj, "line") orelse return self.sendResponse(id, null_hover);
+        const character = jsonU32Field(pos_obj, "character") orelse return self.sendResponse(id, null_hover);
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, null_hover);
+
+        const cursor_pos: LspPosition = .{ .line = line, .character = character };
+        const cursor_byte_index = lspByteIndexFromPositionUtf16(source, cursor_pos) orelse return self.sendResponse(id, null_hover);
+
+        const result = (try lspHoverAtCursorAlloc(self.allocator, source, cursor_byte_index)) orelse return self.sendResponse(id, null_hover);
+        defer if (result.owned_markdown) |buf| self.allocator.free(buf);
+
+        try self.sendResponse(id, result.hover);
     }
 
     fn publishDiagnostics(self: *LspServer, uri: []const u8) !void {
@@ -1344,6 +1383,207 @@ fn lspCompletionPrefix(source: []const u8, cursor_byte_index: usize) []const u8 
         start -= 1;
     }
     return source[start..end];
+}
+
+const CursorToken = union(enum) {
+    symbol: struct { name: []const u8, span: zsh_lisp.lisp.Span },
+    keyword: struct { name: []const u8, span: zsh_lisp.lisp.Span },
+};
+
+const LspHoverResult = struct {
+    hover: LspHover,
+    owned_markdown: ?[]u8 = null,
+};
+
+fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "+")) return "`+` — add numbers.";
+    if (std.mem.eql(u8, name, "-")) return "`-` — subtract numbers.";
+    if (std.mem.eql(u8, name, "*")) return "`*` — multiply numbers.";
+    if (std.mem.eql(u8, name, "/")) return "`/` — divide numbers.";
+    if (std.mem.eql(u8, name, "=")) return "`=` — structural equality.";
+
+    if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
+    if (std.mem.eql(u8, name, "is")) return "`is` — assertion for tests.";
+
+    if (std.mem.eql(u8, name, "exec")) return "`exec` — run an external command.\n\nExample: `(exec {:shell true} \"echo hello\")`";
+    if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nExample: `(pipe [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
+
+    if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
+    if (std.mem.eql(u8, name, "if")) return "`if` — conditional evaluation.";
+    if (std.mem.eql(u8, name, "do")) return "`do` — evaluate forms in order and return the last value.";
+    if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.";
+    if (std.mem.eql(u8, name, "load")) return "`load` — evaluate a file.";
+    if (std.mem.eql(u8, name, "require")) return "`require` — load a file once (by canonical path).";
+    if (std.mem.eql(u8, name, "def!")) return "`def!` — define a var in the current namespace.";
+    if (std.mem.eql(u8, name, "let*")) return "`let*` — bind locals.";
+    if (std.mem.eql(u8, name, "fn*")) return "`fn*` — create a function.";
+    if (std.mem.eql(u8, name, "defmacro!")) return "`defmacro!` — define a macro.";
+    if (std.mem.eql(u8, name, "deftest")) return "`deftest` — define a test.";
+    if (std.mem.eql(u8, name, "macroexpand")) return "`macroexpand` — expand a macro without evaluating it.";
+    if (std.mem.eql(u8, name, "run-tests")) return "`run-tests` — run tests in the current environment.";
+
+    return null;
+}
+
+fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`.";
+    if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`.";
+    if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via `zsh -f -o pipefail -c`.";
+    if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
+    if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`.";
+    if (std.mem.eql(u8, name, "stdin-b64")) return "`:stdin-b64` — provide base64 stdin bytes to `exec`.";
+    if (std.mem.eql(u8, name, "max-output-bytes")) return "`:max-output-bytes` — capture limit for `exec` output.";
+    if (std.mem.eql(u8, name, "stdio")) return "`:stdio` — `:capture` (default), `:inherit`, or `:ignore`.";
+    if (std.mem.eql(u8, name, "stdout")) return "`:stdout` — configure stdout (capture or file redirect).";
+    if (std.mem.eql(u8, name, "stderr")) return "`:stderr` — configure stderr (capture or file redirect).";
+    if (std.mem.eql(u8, name, "file")) return "`:file` — file path for stdout/stderr redirection.";
+    if (std.mem.eql(u8, name, "append")) return "`:append` — append when redirecting stdout/stderr to a file.";
+    if (std.mem.eql(u8, name, "filter")) return "`:filter` — substring filter for `run-tests`.";
+
+    return null;
+}
+
+fn findTokenAtCursor(
+    forms: []const zsh_lisp.lisp.Value,
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    cursor: usize,
+) ?CursorToken {
+    for (forms) |form| {
+        if (findTokenAtCursorInValue(form, source_map, cursor)) |token| return token;
+    }
+    return null;
+}
+
+fn findTokenAtCursorInValue(
+    value: zsh_lisp.lisp.Value,
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    cursor: usize,
+) ?CursorToken {
+    switch (value) {
+        .symbol => |name| {
+            const span = spanForSlice(source_map, name) orelse return null;
+            if (!cursorInSpan(cursor, span)) return null;
+            return .{ .symbol = .{ .name = name, .span = span } };
+        },
+        .keyword => |name| {
+            const span = spanForSlice(source_map, name) orelse return null;
+            if (!cursorInSpan(cursor, span)) return null;
+            return .{ .keyword = .{ .name = name, .span = span } };
+        },
+        .list => |items| {
+            for (items) |item| {
+                if (findTokenAtCursorInValue(item, source_map, cursor)) |token| return token;
+            }
+            return null;
+        },
+        .vector => |items| {
+            for (items) |item| {
+                if (findTokenAtCursorInValue(item, source_map, cursor)) |token| return token;
+            }
+            return null;
+        },
+        .map => |entries| {
+            for (entries) |entry| {
+                if (findTokenAtCursorInValue(entry.key, source_map, cursor)) |token| return token;
+                if (findTokenAtCursorInValue(entry.value, source_map, cursor)) |token| return token;
+            }
+            return null;
+        },
+        .set => |items| {
+            for (items) |item| {
+                if (findTokenAtCursorInValue(item, source_map, cursor)) |token| return token;
+            }
+            return null;
+        },
+        .nil, .boolean, .integer, .float, .string, .builtin, .lambda, .macro => return null,
+    }
+}
+
+fn lspHoverAtCursorAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cursor_byte_index: usize,
+) std.mem.Allocator.Error!?LspHoverResult {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+    if (cursor_byte_index < base_offset) return null;
+
+    var source_map: zsh_lisp.lisp.SourceMap = .empty;
+    defer source_map.deinit(allocator);
+
+    var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(allocator);
+    defer {
+        for (forms.items) |*form| form.deinit(allocator);
+        forms.deinit();
+    }
+
+    var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+    while (true) {
+        const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
+        const next = maybe_next orelse break;
+        try forms.append(next);
+    }
+
+    const cursor = cursor_byte_index - base_offset;
+    const token = findTokenAtCursor(forms.items, &source_map, cursor) orelse return null;
+
+    const token_span = switch (token) {
+        .symbol => |s| s.span,
+        .keyword => |k| k.span,
+    };
+
+    const range: LspRange = .{
+        .start = lspPositionFromByteIndexUtf16(source, base_offset + token_span.start),
+        .end = lspPositionFromByteIndexUtf16(source, base_offset + token_span.end),
+    };
+
+    const token_name = switch (token) {
+        .symbol => |s| s.name,
+        .keyword => |k| k.name,
+    };
+
+    const doc = switch (token) {
+        .symbol => staticHoverMarkdownForSymbol(token_name),
+        .keyword => staticHoverMarkdownForKeyword(token_name),
+    };
+
+    if (doc) |text| {
+        return .{
+            .hover = .{
+                .contents = .{ .kind = "markdown", .value = text },
+                .range = range,
+            },
+            .owned_markdown = null,
+        };
+    }
+
+    const owned_markdown = switch (token) {
+        .keyword => try std.fmt.allocPrint(allocator, "`:{s}` — keyword.", .{token_name}),
+        .symbol => blk: {
+            const def_span = try findDefinitionSpanAtCursor(allocator, forms.items, &source_map, cursor);
+            if (def_span) |span| {
+                const def_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.start);
+                break :blk try std.fmt.allocPrint(
+                    allocator,
+                    "`{s}`\n\nDefined at line {d}, column {d}.",
+                    .{ token_name, def_pos.line + 1, def_pos.character + 1 },
+                );
+            }
+            break :blk try std.fmt.allocPrint(allocator, "`{s}` — symbol.", .{token_name});
+        },
+    };
+    errdefer allocator.free(owned_markdown);
+
+    return .{
+        .hover = .{
+            .contents = .{ .kind = "markdown", .value = owned_markdown },
+            .range = range,
+        },
+        .owned_markdown = owned_markdown,
+    };
 }
 
 fn completionCandidatesAdd(
@@ -3223,6 +3463,62 @@ test "LspCompletionItem JSON stringifies with label and kind" {
 
     try std.json.Stringify.value(items[0..], .{}, writer);
     try std.testing.expectEqualStrings("[{\"label\":\"abc\",\"kind\":1}]", out.written());
+}
+
+test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {
+    const allocator = std.testing.allocator;
+
+    {
+        const source = "(exec \"echo\" \"hi\")";
+        const cursor = std.mem.indexOfPos(u8, source, 0, "exec") orelse return error.TestExpectedEqual;
+        const result = try lspHoverAtCursorAlloc(allocator, source, cursor + 1) orelse return error.TestExpectedEqual;
+        defer if (result.owned_markdown) |buf| allocator.free(buf);
+        try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`exec`") != null);
+    }
+
+    {
+        const source = "(exec {:cwd \"/tmp\"} \"echo\" \"hi\")";
+        const cursor = std.mem.indexOfPos(u8, source, 0, ":cwd") orelse return error.TestExpectedEqual;
+        const result = try lspHoverAtCursorAlloc(allocator, source, cursor + 1) orelse return error.TestExpectedEqual;
+        defer if (result.owned_markdown) |buf| allocator.free(buf);
+        try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`:cwd`") != null);
+    }
+}
+
+test "lspHoverAtCursorAlloc shows definition location for user symbols" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(def! a 1)
+        \\(+ a 1)
+    ;
+
+    const usage = std.mem.indexOfPos(u8, source, 0, "(+ a 1)") orelse return error.TestExpectedEqual;
+    const cursor = usage + "(+ ".len;
+
+    const result = try lspHoverAtCursorAlloc(allocator, source, cursor) orelse return error.TestExpectedEqual;
+    defer if (result.owned_markdown) |buf| allocator.free(buf);
+
+    try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`a`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "Defined at line 1") != null);
+}
+
+test "lspHoverAtCursorAlloc does not apply keyword docs to same-named symbols" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(def! cwd 1)
+        \\(+ cwd 1)
+    ;
+
+    const usage = std.mem.indexOfPos(u8, source, 0, "(+ cwd 1)") orelse return error.TestExpectedEqual;
+    const cursor = usage + "(+ ".len;
+
+    const result = try lspHoverAtCursorAlloc(allocator, source, cursor) orelse return error.TestExpectedEqual;
+    defer if (result.owned_markdown) |buf| allocator.free(buf);
+
+    try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`cwd`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`:cwd`") == null);
 }
 
 test "collectCompletionCandidatesFromValue finds definitions and locals" {

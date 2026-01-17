@@ -44,4 +44,5 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.
 - Zig: `std.process.Child.StdIo` has no “redirect to file” option; implement output redirection via `.Pipe` + `std.Io.poll(...)` to drain stdout/stderr to files (and/or capture).
 - Reader nuance: `error.MapMissingValue` can mean **EOF** *or* “next char is `}`”; for REPL multi-line continuation, treat it as incomplete only when `reader.index >= input.len`.
+- Reader/values: keywords are stored without the leading `:` (`Value.keyword == "cwd"`), but `SourceMap` spans cover the full token including `:` and the printer re-adds `:`.
 - Progress log timestamps use UTC: `date -u '+%Y-%m-%d %H:%M'`
