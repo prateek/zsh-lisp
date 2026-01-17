@@ -363,10 +363,15 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    const forms = zsh_lisp.lisp.readAll(allocator, shebang.stripShebang(source)) catch |err| {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
+    defer parsed.source_map.deinit(allocator);
+    const forms = parsed.forms;
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
@@ -381,18 +386,56 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     if (diags.len == 0) return 0;
 
     for (diags) |diag| {
-        switch (diag.kind) {
-            .unbound_symbol => stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}) catch {},
-            .unused_local => stderr.print("Error: Unused local: {s}\n", .{diag.symbol}) catch {},
-            .unreachable_form => stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}) catch {},
-            .suspicious_exec => stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}) catch {},
-            .unsafe_shell_exec => stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}) catch {},
-            .unchecked_exit => stderr.writeAll("Error: Exit checks disabled (:check false)\n") catch {},
-        }
+        writeCheckDiagnostic(stderr, path, source, base_offset, &parsed.source_map, diag) catch {};
     }
     stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
     stderr.flush() catch {};
     return 1;
+}
+
+const CheckLineColumn = struct {
+    line: usize,
+    column: usize,
+};
+
+fn checkLineColumnFromByteIndex(text: []const u8, byte_index: usize) CheckLineColumn {
+    var line: usize = 1;
+    var column: usize = 1;
+
+    const limit = @min(byte_index, text.len);
+    for (text[0..limit]) |ch| {
+        if (ch == '\n') {
+            line += 1;
+            column = 1;
+            continue;
+        }
+        column += 1;
+    }
+
+    return .{ .line = line, .column = column };
+}
+
+fn writeCheckDiagnostic(
+    stderr: anytype,
+    path: []const u8,
+    source: []const u8,
+    base_offset: usize,
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    diag: zsh_lisp.lisp.Diagnostic,
+) anyerror!void {
+    if (spanForSlice(source_map, diag.symbol)) |token_span| {
+        const loc = checkLineColumnFromByteIndex(source, base_offset + token_span.start);
+        try stderr.print("{s}:{d}:{d}: ", .{ path, loc.line, loc.column });
+    }
+
+    switch (diag.kind) {
+        .unbound_symbol => try stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}),
+        .unused_local => try stderr.print("Error: Unused local: {s}\n", .{diag.symbol}),
+        .unreachable_form => try stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}),
+        .suspicious_exec => try stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}),
+        .unsafe_shell_exec => try stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}),
+        .unchecked_exit => try stderr.writeAll("Error: Exit checks disabled (:check false)\n"),
+    }
 }
 
 fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -3898,6 +3941,58 @@ test "formatSource preserves shebang line" {
     ;
     try formatSource(allocator, source, out.writer());
     try std.testing.expectEqualStrings("#!/usr/bin/env zsh-lisp\n(+ 1 2)\n", out.items);
+}
+
+test "writeCheckDiagnostic prefixes path:line:col when span exists" {
+    const allocator = std.testing.allocator;
+
+    const source = "(foo)\n";
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest);
+    defer parsed.source_map.deinit(allocator);
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+    }
+
+    const diags = try zsh_lisp.lisp.checkForms(allocator, parsed.forms);
+    defer allocator.free(diags);
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0]);
+    try std.testing.expectEqualStrings("tmp.zl:1:2: Error: Unbound symbol: foo\n", out.items);
+}
+
+test "writeCheckDiagnostic accounts for shebang base offset" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\#!/usr/bin/env zsh-lisp
+        \\(foo)
+    ;
+
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest);
+    defer parsed.source_map.deinit(allocator);
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+    }
+
+    const diags = try zsh_lisp.lisp.checkForms(allocator, parsed.forms);
+    defer allocator.free(diags);
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0]);
+    try std.testing.expectEqualStrings("tmp.zl:2:2: Error: Unbound symbol: foo\n", out.items);
 }
 
 test "lspDocEndPositionUtf16 counts utf16 code units" {

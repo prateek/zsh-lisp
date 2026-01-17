@@ -52,3 +52,4 @@
 2026-01-17 15:32 Add `(with-exec ...)` to scope `:cwd`/`:env` defaults for nested `exec`/`pipe` + tests
 2026-01-17 15:48 Add VS Code syntax highlighting (TextMate grammar extension under editors/vscode)
 2026-01-17 16:13 Add script args support to `zsh-lisp run` via `*args*` + tests
+2026-01-17 16:40 Make `zsh-lisp check` diagnostics include `path:line:col` spans + tests

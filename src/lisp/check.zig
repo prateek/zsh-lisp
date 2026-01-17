@@ -331,6 +331,11 @@ const Checker = struct {
     fn checkIf(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 2) return;
 
+        const if_symbol = switch (items[0]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
         const cond = items[1];
         try self.checkValue(scope, cond, realized);
 
@@ -343,13 +348,15 @@ const Checker = struct {
         if (truthy) {
             if (items.len >= 3) try self.checkValue(scope, items[2], realized);
             if (items.len >= 4) {
-                try self.diags.append(.{ .kind = .unreachable_form, .symbol = "if: else branch" });
+                const symbol = diagnosticSymbolForValue(items[3]) orelse if_symbol;
+                try self.diags.append(.{ .kind = .unreachable_form, .symbol = symbol });
             }
             return;
         }
 
         if (items.len >= 3) {
-            try self.diags.append(.{ .kind = .unreachable_form, .symbol = "if: then branch" });
+            const symbol = diagnosticSymbolForValue(items[2]) orelse if_symbol;
+            try self.diags.append(.{ .kind = .unreachable_form, .symbol = symbol });
         }
         if (items.len >= 4) try self.checkValue(scope, items[3], realized);
     }
@@ -904,9 +911,9 @@ test "checkForms flags unreachable if branches when condition is constant" {
 
     try std.testing.expectEqual(@as(usize, 2), diags.len);
     try std.testing.expectEqual(DiagnosticKind.unreachable_form, diags[0].kind);
-    try std.testing.expectEqualStrings("if: else branch", diags[0].symbol);
+    try std.testing.expectEqualStrings("foo", diags[0].symbol);
     try std.testing.expectEqual(DiagnosticKind.unreachable_form, diags[1].kind);
-    try std.testing.expectEqualStrings("if: then branch", diags[1].symbol);
+    try std.testing.expectEqualStrings("bar", diags[1].symbol);
 }
 
 test "checkForms flags suspicious exec commandlines without :shell" {
