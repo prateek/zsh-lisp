@@ -1,0 +1,379 @@
+const std = @import("std");
+const Value = @import("value.zig").Value;
+const readAll = @import("reader.zig").readAll;
+
+pub const DiagnosticKind = enum {
+    unbound_symbol,
+};
+
+pub const Diagnostic = struct {
+    kind: DiagnosticKind,
+    symbol: []const u8,
+};
+
+pub const CheckError = std.mem.Allocator.Error;
+
+pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError![]Diagnostic {
+    var diags = std.array_list.Managed(Diagnostic).init(allocator);
+    errdefer diags.deinit();
+
+    var promised = std.array_list.Managed([]const u8).init(allocator);
+    defer promised.deinit();
+
+    var scope = Scope.init(allocator, null);
+    defer scope.deinit();
+    try scope.defineCore();
+
+    var checker: Checker = .{
+        .allocator = allocator,
+        .diags = &diags,
+        .promised = &promised,
+    };
+
+    for (forms) |form| {
+        try checker.checkValue(&scope, form, 0);
+    }
+
+    return diags.toOwnedSlice();
+}
+
+const Checker = struct {
+    allocator: std.mem.Allocator,
+    diags: *std.array_list.Managed(Diagnostic),
+    promised: *std.array_list.Managed([]const u8),
+
+    fn pushPromised(self: *Checker, name: []const u8) CheckError!usize {
+        const previous_len = self.promised.items.len;
+        try self.promised.append(name);
+        return previous_len;
+    }
+
+    fn popPromised(self: *Checker, previous_len: usize) void {
+        self.promised.items = self.promised.items[0..previous_len];
+    }
+
+    fn checkValue(self: *Checker, scope: *Scope, value: Value, realized: usize) CheckError!void {
+        switch (value) {
+            .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
+            .symbol => |name| {
+                if (!scope.contains(name) and !self.isPromised(name, realized)) {
+                    try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
+                }
+            },
+            .list => |items| try self.checkList(scope, items, realized),
+            .vector => |items| {
+                for (items) |item| try self.checkValue(scope, item, realized);
+            },
+            .map => |entries| {
+                for (entries) |entry| {
+                    try self.checkValue(scope, entry.key, realized);
+                    try self.checkValue(scope, entry.value, realized);
+                }
+            },
+        }
+    }
+
+    fn checkList(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len == 0) return;
+
+        const head_sym = switch (items[0]) {
+            .symbol => |sym| sym,
+            else => null,
+        };
+
+        if (head_sym) |sym| {
+            if (std.mem.eql(u8, sym, "quote")) return;
+            if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
+            if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
+            if (std.mem.eql(u8, sym, "let*")) return self.checkLet(scope, items, realized);
+            if (std.mem.eql(u8, sym, "fn*")) return self.checkFn(scope, items, realized, .delayed);
+            if (std.mem.eql(u8, sym, "defmacro!")) return self.checkDefmacro(scope, items, realized);
+            if (std.mem.eql(u8, sym, "deftest")) return self.checkDeftest(scope, items, realized);
+            if (std.mem.eql(u8, sym, "macroexpand")) return self.checkMacroexpand(scope, items, realized);
+            if (std.mem.eql(u8, sym, "run-tests")) return;
+        }
+
+        const op = items[0];
+        if (fnLiteralList(op)) |fn_items| {
+            try self.checkFn(scope, fn_items, realized, .immediate_call);
+        } else {
+            try self.checkValue(scope, op, realized);
+        }
+
+        for (items[1..]) |arg| {
+            try self.checkValue(scope, arg, realized);
+        }
+    }
+
+    fn checkIf(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len >= 2) try self.checkValue(scope, items[1], realized);
+        if (items.len >= 3) try self.checkValue(scope, items[2], realized);
+        if (items.len >= 4) try self.checkValue(scope, items[3], realized);
+    }
+
+    fn checkDo(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        for (items[1..]) |form| try self.checkValue(scope, form, realized);
+    }
+
+    fn checkMacroexpand(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len < 2) return;
+        try self.checkValue(scope, items[1], realized);
+    }
+
+    fn checkDef(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len < 3) return;
+
+        const name = switch (items[1]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
+        const promised_len = try self.pushPromised(name);
+        defer self.popPromised(promised_len);
+
+        try self.checkValue(scope, items[2], realized);
+        try scope.define(name);
+    }
+
+    fn checkDefmacro(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len < 3) return;
+
+        const name = switch (items[1]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
+        const promised_len = try self.pushPromised(name);
+        defer self.popPromised(promised_len);
+
+        try self.checkValue(scope, items[2], realized);
+        try scope.define(name);
+    }
+
+    fn checkDeftest(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        _ = realized;
+        if (items.len < 3) return;
+
+        const name = switch (items[1]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
+        const promised_len = try self.pushPromised(name);
+        defer self.popPromised(promised_len);
+
+        var test_scope = Scope.init(self.allocator, scope);
+        defer test_scope.deinit();
+        try self.checkFnBody(&test_scope, items[2..], self.promised.items.len);
+
+        try scope.root().define(name);
+    }
+
+    const FnBodyMode = enum {
+        delayed,
+        immediate_call,
+    };
+
+    fn checkFn(self: *Checker, scope: *Scope, items: []const Value, realized: usize, mode: FnBodyMode) CheckError!void {
+        if (items.len < 3) return;
+
+        const params_vec = switch (items[1]) {
+            .vector => |vec| vec,
+            else => return,
+        };
+
+        var fn_scope = Scope.init(self.allocator, scope);
+        defer fn_scope.deinit();
+
+        for (params_vec) |param| {
+            const name = switch (param) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+            try fn_scope.define(name);
+        }
+
+        const body_realized = switch (mode) {
+            .delayed => self.promised.items.len,
+            .immediate_call => realized,
+        };
+
+        try self.checkFnBody(&fn_scope, items[2..], body_realized);
+    }
+
+    fn checkLet(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len < 3) return;
+
+        const bindings = switch (items[1]) {
+            .vector => |vec| vec,
+            else => return,
+        };
+
+        var child = Scope.init(self.allocator, scope);
+        defer child.deinit();
+
+        var i: usize = 0;
+        while (i + 1 < bindings.len) : (i += 2) {
+            const name = switch (bindings[i]) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+
+            const promised_len = try self.pushPromised(name);
+            defer self.popPromised(promised_len);
+
+            try self.checkValue(&child, bindings[i + 1], realized);
+            try child.define(name);
+        }
+
+        for (items[2..]) |form| try self.checkValue(&child, form, realized);
+    }
+
+    fn checkFnBody(self: *Checker, scope: *Scope, body: []const Value, realized: usize) CheckError!void {
+        for (body) |form| try self.checkValue(scope, form, realized);
+    }
+
+    fn isPromised(self: *Checker, name: []const u8, realized: usize) bool {
+        const limit = @min(realized, self.promised.items.len);
+        for (self.promised.items[0..limit]) |bound| {
+            if (std.mem.eql(u8, bound, name)) return true;
+        }
+        return false;
+    }
+};
+
+fn fnLiteralList(value: Value) ?[]const Value {
+    const items = switch (value) {
+        .list => |list_items| list_items,
+        else => return null,
+    };
+    if (items.len == 0) return null;
+    return switch (items[0]) {
+        .symbol => |sym| if (std.mem.eql(u8, sym, "fn*")) items else null,
+        else => null,
+    };
+}
+
+const Scope = struct {
+    allocator: std.mem.Allocator,
+    parent: ?*Scope,
+    bindings: std.StringHashMapUnmanaged(u8) = .empty,
+
+    fn init(allocator: std.mem.Allocator, parent: ?*Scope) Scope {
+        return .{
+            .allocator = allocator,
+            .parent = parent,
+            .bindings = .empty,
+        };
+    }
+
+    fn deinit(self: *Scope) void {
+        self.bindings.deinit(self.allocator);
+        self.bindings = .empty;
+    }
+
+    fn root(self: *Scope) *Scope {
+        var current: *Scope = self;
+        while (current.parent) |p| current = p;
+        return current;
+    }
+
+    fn contains(self: *Scope, name: []const u8) bool {
+        var current: ?*Scope = self;
+        while (current) |scope| {
+            if (scope.bindings.get(name) != null) return true;
+            current = scope.parent;
+        }
+        return false;
+    }
+
+    fn define(self: *Scope, name: []const u8) !void {
+        try self.bindings.put(self.allocator, name, 0);
+    }
+
+    fn defineCore(self: *Scope) !void {
+        const core = [_][]const u8{ "+", "-", "*", "/", "=", "is", "list" };
+        for (core) |name| try self.define(name);
+    }
+};
+
+test "checkForms reports unbound symbol" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(+ 1 2)\n(foo 1)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unbound_symbol, diags[0].kind);
+    try std.testing.expectEqualStrings("foo", diags[0].symbol);
+}
+
+test "checkForms ignores quoted forms" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(quote (foo bar))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands let* scoping and recursion" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(
+        allocator,
+        \\(let* [f (fn* [] (f))]
+        \\  (f))
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms flags self-reference in let* value expression" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(let* [x x] x)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqualStrings("x", diags[0].symbol);
+}
+
+test "checkForms treats fn* literal calls as immediate" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(def! f ((fn* [] (f))))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqualStrings("f", diags[0].symbol);
+}

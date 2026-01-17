@@ -140,6 +140,7 @@ Must:
   - pipeline error handling issues (e.g., ignored non-zero exit codes)
   - unsafe string interpolation when building command lines
 - CLI integration: `zsh-lisp check`.
+- Status (prototype, 2026-01-16): `zsh-lisp check <file>` reports unbound symbols without executing code.
 
 Should:
 - Auto-fixes where safe.
@@ -176,7 +177,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `fmt`, `run`, `test`, `repl`, and `--help`.
+  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `check`, `fmt`, `run`, `test`, `repl`, and `--help`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).

@@ -8,3 +8,4 @@
 2026-01-16 17:55 Add macros (`defmacro!`, `macroexpand`) + `list` builtin + tests
 2026-01-16 18:19 Add minimal test runner (`deftest`, `is`, `run-tests`) + `zsh-lisp test <file>`
 2026-01-16 18:36 Add `zsh-lisp fmt` (canonical printer-based formatter for file/stdin) + tests
+2026-01-16 19:00 Add `zsh-lisp check <file>` (unbound symbol linter) + tests

@@ -6,6 +6,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec -- <cmd> [args...]
+    \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
     \\  zsh-lisp test <file>
@@ -39,6 +40,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "exec")) {
         return runExec(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "check")) {
+        return runCheck(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "fmt")) {
@@ -198,6 +203,50 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    if (args_z.len != 3) {
+        writeHelp(std.fs.File.stderr()) catch {};
+        return 2;
+    }
+
+    const path = argSlice(args_z[2]);
+    const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(source);
+
+    const forms = zsh_lisp.lisp.readAll(allocator, stripShebang(source)) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = zsh_lisp.lisp.checkForms(allocator, forms) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(diags);
+
+    if (diags.len == 0) return 0;
+
+    for (diags) |diag| {
+        switch (diag.kind) {
+            .unbound_symbol => stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}) catch {},
+        }
+    }
+    stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
+    stderr.flush() catch {};
+    return 1;
 }
 
 fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
