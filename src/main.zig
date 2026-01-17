@@ -14,6 +14,7 @@ const help =
     \\  zsh-lisp run <file>
     \\  zsh-lisp test <file> [--filter <substring>]
     \\  zsh-lisp repl
+    \\  zsh-lisp init [<dir>]
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
@@ -22,6 +23,7 @@ const help =
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `fmt` prints formatted source to stdout.
+    \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`.
     \\
 ;
 
@@ -66,6 +68,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "repl")) {
         return runRepl(allocator);
+    }
+
+    if (std.mem.eql(u8, subcommand, "init")) {
+        return runInit(allocator, args_z);
     }
 
     writeHelp(std.fs.File.stderr()) catch {};
@@ -456,6 +462,127 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     stdout.print("PASS {d} tests\n", .{total}) catch return 1;
     stdout.flush() catch return 1;
     return 0;
+}
+
+const init_readme =
+    \\# zsh-lisp project
+    \\
+    \\## Quickstart
+    \\
+    \\Run the sample script:
+    \\  zsh-lisp run main.zl
+    \\
+    \\Format and lint:
+    \\  zsh-lisp fmt main.zl > main.zl.tmp && mv main.zl.tmp main.zl
+    \\  zsh-lisp check main.zl
+    \\
+    \\Run tests:
+    \\  zsh-lisp test tests/basic.zl
+    \\
+;
+
+const init_main =
+    \\#!/usr/bin/env -S zsh-lisp run
+    \\
+    \\(do
+    \\  (def! hello (exec "echo" "hello"))
+    \\  (def! piped (pipe ["echo" "hello"] ["sed" "s/hello/world/"]))
+    \\  {:hello hello :piped piped})
+    \\
+;
+
+const init_tests_basic =
+    \\(deftest arithmetic
+    \\  (is (= 3 (+ 1 2))))
+    \\
+;
+
+fn runInit(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    _ = allocator;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    const path = switch (args_z.len) {
+        2 => ".",
+        3 => argSlice(args_z[2]),
+        else => return usageError(),
+    };
+
+    var dir = openOrCreateDir(path) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer dir.close();
+
+    initProject(dir) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+
+    stdout.print("Initialized zsh-lisp project in {s}\n", .{path}) catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+fn openOrCreateDir(path: []const u8) !std.fs.Dir {
+    const cwd = std.fs.cwd();
+    return cwd.openDir(path, .{}) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            try cwd.makePath(path);
+            break :blk try cwd.openDir(path, .{});
+        },
+        else => return err,
+    };
+}
+
+fn initProject(dir: std.fs.Dir) !void {
+    try initProjectPreflight(dir);
+
+    try writeFileExclusive(dir, "README.md", init_readme);
+    try writeFileExclusive(dir, "main.zl", init_main);
+
+    try dir.makePath("tests");
+    var tests_dir = try dir.openDir("tests", .{ .no_follow = true });
+    defer tests_dir.close();
+    try writeFileExclusive(tests_dir, "basic.zl", init_tests_basic);
+}
+
+fn initProjectPreflight(dir: std.fs.Dir) !void {
+    try requirePathAbsent(dir, "README.md");
+    try requirePathAbsent(dir, "main.zl");
+
+    var tests_dir = dir.openDir("tests", .{ .no_follow = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.NotDir => return error.InitTargetExists,
+        error.SymLinkLoop => return error.InitTargetExists,
+        else => return err,
+    };
+    defer tests_dir.close();
+
+    try requirePathAbsent(tests_dir, "basic.zl");
+}
+
+fn requirePathAbsent(dir: std.fs.Dir, path: []const u8) !void {
+    _ = dir.statFile(path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    return error.InitTargetExists;
+}
+
+fn writeFileExclusive(dir: std.fs.Dir, path: []const u8, contents: []const u8) !void {
+    var file = dir.createFile(path, .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.InitTargetExists,
+        else => return err,
+    };
+    defer file.close();
+    try file.writeAll(contents);
 }
 
 fn makeRunTestsForm(allocator: std.mem.Allocator, filter: ?[]const u8) !zsh_lisp.lisp.Value {
@@ -1356,4 +1483,27 @@ test "repl history persists entries as json lines" {
         try std.testing.expectEqualStrings("(+ 1 2)", history.get(0).?);
         try std.testing.expectEqualStrings("(do\n  (+ 3 4))", history.get(1).?);
     }
+}
+
+test "initProject creates a minimal project scaffold" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try initProject(tmp.dir);
+
+    const readme = try tmp.dir.readFileAlloc(allocator, "README.md", 1024 * 1024);
+    defer allocator.free(readme);
+    try std.testing.expect(std.mem.indexOf(u8, readme, "zsh-lisp run main.zl") != null);
+
+    const main_source = try tmp.dir.readFileAlloc(allocator, "main.zl", 1024 * 1024);
+    defer allocator.free(main_source);
+    try std.testing.expect(std.mem.indexOf(u8, main_source, "(pipe") != null);
+
+    const tests_source = try tmp.dir.readFileAlloc(allocator, "tests/basic.zl", 1024 * 1024);
+    defer allocator.free(tests_source);
+    try std.testing.expect(std.mem.indexOf(u8, tests_source, "(deftest") != null);
+
+    try std.testing.expectError(error.InitTargetExists, initProject(tmp.dir));
 }

@@ -25,6 +25,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run a Lisp script: `zig build run -- run <file>` (shebang `#!...` line is ignored)
 - Run Lisp tests: `zig build run -- test <file>`
 - Focus Lisp tests: `zig build run -- test <file> --filter <substring>`
+- Formatter prints to stdout; for in-place formatting: `zsh-lisp fmt <file> > <file>.tmp && mv <file>.tmp <file>` (don’t redirect to the same file).
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
