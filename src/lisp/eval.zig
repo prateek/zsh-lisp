@@ -558,7 +558,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
     var check_exit = true;
-    const shell_prefix = [_][]const u8{ "zsh", "-f", "-c" };
+    const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
     var env_map: std.process.EnvMap = undefined;
@@ -1410,4 +1410,23 @@ test "exec supports :shell option via zsh" {
     try std.testing.expect(std.meta.activeTag(out) == .map);
     try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
     try std.testing.expectEqualStrings("world\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "exec :shell uses pipefail for pipelines" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell true :check false} \"false | true; status=$?; print -r -- ok; exit $status\")") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
 }

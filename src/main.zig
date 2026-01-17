@@ -16,7 +16,7 @@ const help =
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
-    \\  - `exec --shell` runs `zsh -f -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
+    \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `fmt` prints formatted source to stdout.
     \\
 ;
@@ -92,7 +92,7 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     var exec_options: zsh_lisp.ExecOptions = .{};
     var shell_mode = false;
-    const shell_prefix = [_][]const u8{ "zsh", "-f", "-c" };
+    const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
     var i: usize = 2;
