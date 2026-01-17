@@ -138,6 +138,7 @@ Must:
 - Status (prototype, 2026-01-17): GitHub Actions CI runs `zig fmt --check`, `zig build`, and `zig build test` (installs `zsh`).
 - Testable command execution with deterministic stubbing/mocking primitives.
 - CI-friendly output (JUnit/JSON) and great diffs.
+  - Status (prototype, 2026-01-17): `zsh-lisp test <file> --json` prints a machine-readable JSON summary (including failures).
 
 Should:
 - Property testing for core language semantics.

@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
-    \\  zsh-lisp test <file> [--filter <substring>]
+    \\  zsh-lisp test <file> [--filter <substring>] [--json]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
     \\  zsh-lisp init [<dir>]
@@ -388,12 +388,27 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    return runTestWithIo(allocator, args_z, stdout, stderr);
+}
+
+fn runTestWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
     var path: ?[]const u8 = null;
     var filter: ?[]const u8 = null;
+    var json_output = false;
 
     var i: usize = 2;
     while (i < args_z.len) {
         const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--json")) {
+            json_output = true;
+            i += 1;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--filter")) {
             i += 1;
             if (i >= args_z.len) return usageError();
@@ -463,6 +478,41 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         return 1;
     };
     const total = mapKeywordInt(summary, "total") orelse 0;
+    const passed = mapKeywordInt(summary, "passed") orelse 0;
+
+    if (json_output) {
+        const json_failures = allocJsonTestFailures(allocator, summary) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
+        defer allocator.free(json_failures);
+
+        const Payload = struct {
+            total: i64,
+            passed: i64,
+            failed: i64,
+            failures: []const JsonTestFailure,
+        };
+
+        const payload: Payload = .{
+            .total = total,
+            .passed = passed,
+            .failed = failed,
+            .failures = json_failures,
+        };
+
+        std.json.Stringify.value(payload, .{}, stdout) catch return 1;
+        stdout.writeByte('\n') catch return 1;
+        stdout.flush() catch return 1;
+
+        if (failed > 0) {
+            writeTestFailures(stderr, summary);
+            stderr.flush() catch {};
+            return 1;
+        }
+
+        return 0;
+    }
 
     if (failed > 0) {
         writeTestFailures(stderr, summary);
@@ -1239,6 +1289,43 @@ fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void 
 
         stderr.print("FAIL {s}: {s}\n", .{ name, err_name }) catch {};
     }
+}
+
+const JsonTestFailure = struct {
+    name: []const u8,
+    @"error": []const u8,
+};
+
+fn allocJsonTestFailures(allocator: std.mem.Allocator, summary: zsh_lisp.lisp.Value) ![]JsonTestFailure {
+    const failures_value = mapKeywordValue(summary, "failures") orelse return allocator.alloc(JsonTestFailure, 0);
+    const failures = switch (failures_value) {
+        .vector => |items| items,
+        else => return error.ExpectedVector,
+    };
+
+    const out = try allocator.alloc(JsonTestFailure, failures.len);
+    for (failures, 0..) |failure, idx| {
+        const name = if (mapKeywordValue(failure, "name")) |val|
+            switch (val) {
+                .symbol => |sym| sym,
+                .string => |s| s,
+                else => "<unknown>",
+            }
+        else
+            "<unknown>";
+
+        const err_name = if (mapKeywordValue(failure, "error")) |val|
+            switch (val) {
+                .string => |s| s,
+                .symbol => |sym| sym,
+                else => "<unknown>",
+            }
+        else
+            "<unknown>";
+
+        out[idx] = .{ .name = name, .@"error" = err_name };
+    }
+    return out;
 }
 
 fn replReadNeedsMoreInput(err: anytype, reader_index: usize, input: []const u8) bool {
@@ -2045,4 +2132,78 @@ test "initProject creates a minimal project scaffold" {
     try std.testing.expect(std.mem.indexOf(u8, tests_source, "(deftest") != null);
 
     try std.testing.expectError(error.InitTargetExists, initProject(tmp.dir));
+}
+
+test "test --json prints a JSON summary" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var file = try tmp.dir.createFile("basic.zl", .{});
+        defer file.close();
+        try file.writeAll("(deftest ok (is true))\n");
+    }
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "basic.zl" });
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "test");
+    defer allocator.free(arg1_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const json_z = try allocator.dupeZ(u8, "--json");
+    defer allocator.free(json_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z, json_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runTestWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("{\"total\":1,\"passed\":1,\"failed\":0,\"failures\":[]}\n", stdout_alloc.written());
+}
+
+test "test --json returns a non-zero exit code on failures" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var file = try tmp.dir.createFile("basic.zl", .{});
+        defer file.close();
+        try file.writeAll("(deftest bad (is (= 1 2)))\n");
+    }
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "basic.zl" });
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "test");
+    defer allocator.free(arg1_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const json_z = try allocator.dupeZ(u8, "--json");
+    defer allocator.free(json_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z, json_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runTestWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"failed\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"name\":\"bad\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"error\":\"AssertionFailed\"") != null);
 }
