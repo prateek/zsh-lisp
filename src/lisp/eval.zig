@@ -53,6 +53,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("get", .{ .builtin = builtinGet });
     try env.set("assoc", .{ .builtin = builtinAssoc });
     try env.set("dissoc", .{ .builtin = builtinDissoc });
+    try env.set("conj", .{ .builtin = builtinConj });
     try env.set("str", .{ .builtin = builtinStr });
     try env.set("pr-str", .{ .builtin = builtinPrStr });
     try env.set("slurp", .{ .builtin = builtinSlurp });
@@ -1711,6 +1712,98 @@ fn builtinDissoc(allocator: std.mem.Allocator, args: []const Value) anyerror!Val
     }
 
     return .{ .map = try out.toOwnedSlice() };
+}
+
+fn appendUniqueClones(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(Value),
+    items: []const Value,
+) anyerror!void {
+    for (items) |item| {
+        if (sliceContainsValue(out.items, item)) continue;
+
+        var cloned = try item.clone(allocator);
+        out.append(cloned) catch |err| {
+            cloned.deinit(allocator);
+            return err;
+        };
+    }
+}
+
+fn builtinConj(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len == 0) return errors.failExpectedArity("conj", 1, null, args.len);
+
+    const base = args[0];
+    const additions = args[1..];
+
+    if (additions.len == 0) return base.clone(allocator);
+
+    switch (base) {
+        .nil, .list => {
+            const base_items: []const Value = switch (base) {
+                .list => |items| items,
+                .nil => &[_]Value{},
+                else => unreachable,
+            };
+
+            const total_len: usize = base_items.len + additions.len;
+            const out = try allocator.alloc(Value, total_len);
+            var out_idx: usize = 0;
+            errdefer {
+                for (out[0..out_idx]) |*item| item.deinit(allocator);
+                allocator.free(out);
+            }
+
+            var idx = additions.len;
+            while (idx > 0) {
+                idx -= 1;
+                out[out_idx] = try additions[idx].clone(allocator);
+                out_idx += 1;
+            }
+
+            for (base_items) |item| {
+                out[out_idx] = try item.clone(allocator);
+                out_idx += 1;
+            }
+
+            return .{ .list = out };
+        },
+        .vector => |base_items| {
+            const total_len: usize = base_items.len + additions.len;
+            const out = try allocator.alloc(Value, total_len);
+            var out_idx: usize = 0;
+            errdefer {
+                for (out[0..out_idx]) |*item| item.deinit(allocator);
+                allocator.free(out);
+            }
+
+            for (base_items) |item| {
+                out[out_idx] = try item.clone(allocator);
+                out_idx += 1;
+            }
+
+            for (additions) |item| {
+                out[out_idx] = try item.clone(allocator);
+                out_idx += 1;
+            }
+
+            return .{ .vector = out };
+        },
+        .set => |base_items| {
+            var out = std.array_list.Managed(Value).init(allocator);
+            errdefer {
+                for (out.items) |*item| item.deinit(allocator);
+                out.deinit();
+            }
+
+            try out.ensureTotalCapacity(base_items.len + additions.len);
+            try appendUniqueClones(allocator, &out, base_items);
+            try appendUniqueClones(allocator, &out, additions);
+
+            return .{ .set = try out.toOwnedSlice() };
+        },
+        else => return error.ExpectedCollection,
+    }
 }
 
 fn builtinStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -4535,6 +4628,54 @@ test "collection builtins: count/first/rest/nth/get/assoc/dissoc" {
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
     }
+}
+
+test "collection builtins: conj" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(conj [1 2] 3 4)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 4), out.vector.len);
+        try std.testing.expectEqual(@as(i64, 1), out.vector[0].integer);
+        try std.testing.expectEqual(@as(i64, 2), out.vector[1].integer);
+        try std.testing.expectEqual(@as(i64, 3), out.vector[2].integer);
+        try std.testing.expectEqual(@as(i64, 4), out.vector[3].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(conj (list 1 2) 3 4)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 4), out.list.len);
+        try std.testing.expectEqual(@as(i64, 4), out.list[0].integer);
+        try std.testing.expectEqual(@as(i64, 3), out.list[1].integer);
+        try std.testing.expectEqual(@as(i64, 1), out.list[2].integer);
+        try std.testing.expectEqual(@as(i64, 2), out.list[3].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(conj nil 1 2)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 2), out.list.len);
+        try std.testing.expectEqual(@as(i64, 2), out.list[0].integer);
+        try std.testing.expectEqual(@as(i64, 1), out.list[1].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(conj #{1 2} 2 3)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .set);
+        try std.testing.expectEqual(@as(usize, 3), out.set.len);
+        var expected_items = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } };
+        try std.testing.expect(Value.eql(out, .{ .set = expected_items[0..] }));
+    }
+
+    try std.testing.expectError(error.ExpectedCollection, evalOne(allocator, env, "(conj 1 2)"));
 }
 
 test "slurp reads file contents" {
