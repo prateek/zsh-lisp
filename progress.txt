@@ -19,3 +19,4 @@
 2026-01-17 02:25 Add REPL history (TTY Up/Down + persistent history file + `:history`/`:!` recall) + tests
 2026-01-17 02:43 Add GitHub Actions CI (zig fmt/build/test)
 2026-01-17 02:52 Harden CI workflow (pin setup-zig + fmt build.zig.zon)
+2026-01-17 03:01 Extend `zsh-lisp check` to report unused locals (let* + fn* params) + tests

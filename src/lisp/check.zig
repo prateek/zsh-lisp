@@ -4,6 +4,7 @@ const readAll = @import("reader.zig").readAll;
 
 pub const DiagnosticKind = enum {
     unbound_symbol,
+    unused_local,
 };
 
 pub const Diagnostic = struct {
@@ -20,6 +21,9 @@ pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError
     var promised = std.array_list.Managed([]const u8).init(allocator);
     defer promised.deinit();
 
+    var promised_used = std.array_list.Managed(bool).init(allocator);
+    defer promised_used.deinit();
+
     var scope = Scope.init(allocator, null);
     defer scope.deinit();
     try scope.defineCore();
@@ -28,6 +32,7 @@ pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError
         .allocator = allocator,
         .diags = &diags,
         .promised = &promised,
+        .promised_used = &promised_used,
     };
 
     for (forms) |form| {
@@ -41,24 +46,60 @@ const Checker = struct {
     allocator: std.mem.Allocator,
     diags: *std.array_list.Managed(Diagnostic),
     promised: *std.array_list.Managed([]const u8),
+    promised_used: *std.array_list.Managed(bool),
 
     fn pushPromised(self: *Checker, name: []const u8) CheckError!usize {
         const previous_len = self.promised.items.len;
         try self.promised.append(name);
+        try self.promised_used.append(false);
         return previous_len;
     }
 
     fn popPromised(self: *Checker, previous_len: usize) void {
         self.promised.items = self.promised.items[0..previous_len];
+        self.promised_used.items = self.promised_used.items[0..previous_len];
+    }
+
+    fn promisedIndex(self: *Checker, name: []const u8, realized: usize) ?usize {
+        const limit = @min(realized, self.promised.items.len);
+        var idx: usize = limit;
+        while (idx > 0) {
+            idx -= 1;
+            if (std.mem.eql(u8, self.promised.items[idx], name)) return idx;
+        }
+        return null;
+    }
+
+    fn markPromisedUsed(self: *Checker, name: []const u8, realized: usize) bool {
+        const idx = self.promisedIndex(name, realized) orelse return false;
+        self.promised_used.items[idx] = true;
+        return true;
+    }
+
+    fn defineBinding(self: *Checker, scope: *Scope, name: []const u8, diagnose_unused: bool, promised_idx: ?usize) CheckError!void {
+        const used = if (promised_idx) |idx| self.promised_used.items[idx] else false;
+        try scope.define(name, .{ .used = used, .diagnose_unused = diagnose_unused });
+    }
+
+    fn reportUnusedLocals(self: *Checker, scope: *Scope) CheckError!void {
+        var it = scope.bindings.iterator();
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const binding = entry.value_ptr.*;
+            if (!binding.diagnose_unused) continue;
+            if (binding.used) continue;
+            if (ignoredUnusedName(name)) continue;
+            try self.diags.append(.{ .kind = .unused_local, .symbol = name });
+        }
     }
 
     fn checkValue(self: *Checker, scope: *Scope, value: Value, realized: usize) CheckError!void {
         switch (value) {
             .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
             .symbol => |name| {
-                if (!scope.contains(name) and !self.isPromised(name, realized)) {
-                    try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
-                }
+                if (self.markPromisedUsed(name, realized)) return;
+                if (scope.markUsed(name)) return;
+                try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
             },
             .list => |items| try self.checkList(scope, items, realized),
             .vector => |items| {
@@ -129,11 +170,11 @@ const Checker = struct {
             else => return,
         };
 
-        const promised_len = try self.pushPromised(name);
-        defer self.popPromised(promised_len);
+        const promised_idx = try self.pushPromised(name);
+        defer self.popPromised(promised_idx);
 
         try self.checkValue(scope, items[2], realized);
-        try scope.define(name);
+        try self.defineBinding(scope, name, false, promised_idx);
     }
 
     fn checkDefmacro(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -144,11 +185,11 @@ const Checker = struct {
             else => return,
         };
 
-        const promised_len = try self.pushPromised(name);
-        defer self.popPromised(promised_len);
+        const promised_idx = try self.pushPromised(name);
+        defer self.popPromised(promised_idx);
 
         try self.checkValue(scope, items[2], realized);
-        try scope.define(name);
+        try self.defineBinding(scope, name, false, promised_idx);
     }
 
     fn checkDeftest(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -160,14 +201,14 @@ const Checker = struct {
             else => return,
         };
 
-        const promised_len = try self.pushPromised(name);
-        defer self.popPromised(promised_len);
+        const promised_idx = try self.pushPromised(name);
+        defer self.popPromised(promised_idx);
 
         var test_scope = Scope.init(self.allocator, scope);
         defer test_scope.deinit();
         try self.checkFnBody(&test_scope, items[2..], self.promised.items.len);
 
-        try scope.root().define(name);
+        try self.defineBinding(scope.root(), name, false, promised_idx);
     }
 
     const FnBodyMode = enum {
@@ -191,7 +232,7 @@ const Checker = struct {
                 .symbol => |sym| sym,
                 else => continue,
             };
-            try fn_scope.define(name);
+            try self.defineBinding(&fn_scope, name, true, null);
         }
 
         const body_realized = switch (mode) {
@@ -200,6 +241,7 @@ const Checker = struct {
         };
 
         try self.checkFnBody(&fn_scope, items[2..], body_realized);
+        try self.reportUnusedLocals(&fn_scope);
     }
 
     fn checkLet(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -220,26 +262,19 @@ const Checker = struct {
                 else => continue,
             };
 
-            const promised_len = try self.pushPromised(name);
-            defer self.popPromised(promised_len);
+            const promised_idx = try self.pushPromised(name);
+            defer self.popPromised(promised_idx);
 
             try self.checkValue(&child, bindings[i + 1], realized);
-            try child.define(name);
+            try self.defineBinding(&child, name, true, promised_idx);
         }
 
         for (items[2..]) |form| try self.checkValue(&child, form, realized);
+        try self.reportUnusedLocals(&child);
     }
 
     fn checkFnBody(self: *Checker, scope: *Scope, body: []const Value, realized: usize) CheckError!void {
         for (body) |form| try self.checkValue(scope, form, realized);
-    }
-
-    fn isPromised(self: *Checker, name: []const u8, realized: usize) bool {
-        const limit = @min(realized, self.promised.items.len);
-        for (self.promised.items[0..limit]) |bound| {
-            if (std.mem.eql(u8, bound, name)) return true;
-        }
-        return false;
     }
 };
 
@@ -255,10 +290,19 @@ fn fnLiteralList(value: Value) ?[]const Value {
     };
 }
 
+fn ignoredUnusedName(name: []const u8) bool {
+    return name.len > 0 and name[0] == '_';
+}
+
+const Binding = struct {
+    used: bool = false,
+    diagnose_unused: bool = false,
+};
+
 const Scope = struct {
     allocator: std.mem.Allocator,
     parent: ?*Scope,
-    bindings: std.StringHashMapUnmanaged(u8) = .empty,
+    bindings: std.StringHashMapUnmanaged(Binding) = .empty,
 
     fn init(allocator: std.mem.Allocator, parent: ?*Scope) Scope {
         return .{
@@ -279,22 +323,25 @@ const Scope = struct {
         return current;
     }
 
-    fn contains(self: *Scope, name: []const u8) bool {
+    fn markUsed(self: *Scope, name: []const u8) bool {
         var current: ?*Scope = self;
         while (current) |scope| {
-            if (scope.bindings.get(name) != null) return true;
+            if (scope.bindings.getPtr(name)) |binding| {
+                binding.used = true;
+                return true;
+            }
             current = scope.parent;
         }
         return false;
     }
 
-    fn define(self: *Scope, name: []const u8) !void {
-        try self.bindings.put(self.allocator, name, 0);
+    fn define(self: *Scope, name: []const u8, binding: Binding) !void {
+        try self.bindings.put(self.allocator, name, binding);
     }
 
     fn defineCore(self: *Scope) !void {
         const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "is", "list" };
-        for (core) |name| try self.define(name);
+        for (core) |name| try self.define(name, .{});
     }
 };
 
@@ -375,4 +422,113 @@ test "checkForms treats fn* literal calls as immediate" {
 
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqualStrings("f", diags[0].symbol);
+}
+
+test "checkForms flags unused let* binding" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(let* [x 1] 2)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unused_local, diags[0].kind);
+    try std.testing.expectEqualStrings("x", diags[0].symbol);
+}
+
+test "checkForms flags unused fn* parameter" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(fn* [x] 1)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unused_local, diags[0].kind);
+    try std.testing.expectEqualStrings("x", diags[0].symbol);
+}
+
+test "checkForms does not flag unused names prefixed with underscore" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(let* [_x 1] 2)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms treats promised references as uses" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(let* [x (fn* [] x)]
+        \\  1)
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms treats promised uses as scoped to a single binding" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(let* [x (fn* [] x)]
+        \\  1)
+        \\(let* [x 1]
+        \\  2)
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unused_local, diags[0].kind);
+    try std.testing.expectEqualStrings("x", diags[0].symbol);
+}
+
+test "checkForms treats promised uses as shadowing outer bindings" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(let* [x 0]
+        \\  x
+        \\  (let* [x (fn* [] x)]
+        \\    1))
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
 }

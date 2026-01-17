@@ -151,6 +151,7 @@ Must:
   - unsafe string interpolation when building command lines
 - CLI integration: `zsh-lisp check`.
 - Status (prototype, 2026-01-16): `zsh-lisp check <file>` reports unbound symbols without executing code.
+- Status (prototype, 2026-01-17): `zsh-lisp check <file>` also reports unused locals (names starting with `_` are ignored).
 
 Should:
 - Auto-fixes where safe.
