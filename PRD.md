@@ -193,6 +193,7 @@ Must:
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
 - Status (prototype, 2026-01-17): Add `zsh-lisp bench` to run a minimal benchmark suite (startup/help + in-process eval) and print JSON results (budgets TBD).
 - A stable embedding API (host can run code, call functions, capture diagnostics).
+  - Status (prototype, 2026-01-17): Add `zsh_lisp.Runtime` embedding API (eval strings/files, call functions by name, and format errors for host diagnostics).
 
 Should:
 - Tiered execution: interpreter → baseline compiler → optimizing JIT for hot paths.

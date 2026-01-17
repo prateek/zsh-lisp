@@ -47,6 +47,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig 0.15 treats unused function parameters as an error; remove them or rename to `_`.
+- Zig 0.15: avoid `_ = param;` if you still use `param` later (errors with “pointless discard of function parameter”).
 - `Env.replaceOwned(name, value)` replaces a binding without cloning and returns the previous `Value` (caller must `deinit` it).
 - Zig: if you need `errdefer value.deinit(allocator)`, the value must be `var` (since `deinit` takes `*Value`).
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
