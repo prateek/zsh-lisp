@@ -7,6 +7,7 @@ pub const DiagnosticKind = enum {
     unused_local,
     unreachable_form,
     suspicious_exec,
+    unsafe_shell_exec,
 };
 
 pub const Diagnostic = struct {
@@ -197,6 +198,11 @@ const Checker = struct {
     fn checkExec(self: *Checker, items: []const Value) CheckError!void {
         if (items.len < 2) return;
 
+        const exec_symbol = switch (items[0]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
         var cmd_index: usize = 1;
         var shell_mode: ?bool = false;
 
@@ -222,10 +228,21 @@ const Checker = struct {
         }
 
         if (shell_mode == null) return;
-        if (shell_mode.? == true) return;
         if (cmd_index >= items.len) return;
 
-        const cmd_str = switch (items[cmd_index]) {
+        const cmd_value = items[cmd_index];
+        if (shell_mode.? == true) {
+            switch (cmd_value) {
+                .string => return,
+                else => {},
+            }
+
+            const symbol = diagnosticSymbolForValue(cmd_value) orelse exec_symbol;
+            try self.diags.append(.{ .kind = .unsafe_shell_exec, .symbol = symbol });
+            return;
+        }
+
+        const cmd_str = switch (cmd_value) {
             .string => |s| s,
             else => return,
         };
@@ -233,6 +250,40 @@ const Checker = struct {
         if (looksLikeShellCommandline(cmd_str)) {
             try self.diags.append(.{ .kind = .suspicious_exec, .symbol = cmd_str });
         }
+    }
+
+    fn diagnosticSymbolForValue(value: Value) ?[]const u8 {
+        return switch (value) {
+            .symbol => |sym| if (std.mem.eql(u8, sym, "quote")) null else sym,
+            .string => |s| s,
+            .keyword => |kw| kw,
+            .list => |items| {
+                for (items) |item| {
+                    if (diagnosticSymbolForValue(item)) |sym| return sym;
+                }
+                return null;
+            },
+            .vector => |items| {
+                for (items) |item| {
+                    if (diagnosticSymbolForValue(item)) |sym| return sym;
+                }
+                return null;
+            },
+            .set => |items| {
+                for (items) |item| {
+                    if (diagnosticSymbolForValue(item)) |sym| return sym;
+                }
+                return null;
+            },
+            .map => |entries| {
+                for (entries) |entry| {
+                    if (diagnosticSymbolForValue(entry.key)) |sym| return sym;
+                    if (diagnosticSymbolForValue(entry.value)) |sym| return sym;
+                }
+                return null;
+            },
+            else => null,
+        };
     }
 
     fn checkIf(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -857,4 +908,41 @@ test "checkForms flags suspicious exec even when args include slashes" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[0].kind);
     try std.testing.expectEqualStrings("git -C /tmp status", diags[0].symbol);
+}
+
+test "checkForms flags unsafe :shell exec when command is computed" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(def! mk (fn* [] "echo hi"))
+        \\(exec {:shell true} (mk))
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("mk", diags[0].symbol);
+}
+
+test "checkForms unsafe :shell exec diagnostic avoids synthetic quote symbol" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(exec {:shell true} '(mk))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("mk", diags[0].symbol);
 }

@@ -375,6 +375,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
             .unused_local => stderr.print("Error: Unused local: {s}\n", .{diag.symbol}) catch {},
             .unreachable_form => stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}) catch {},
             .suspicious_exec => stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}) catch {},
+            .unsafe_shell_exec => stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}) catch {},
         }
     }
     stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
@@ -1058,6 +1059,7 @@ const LspServer = struct {
                 .unused_local => 2,
                 .unreachable_form => 2,
                 .suspicious_exec => 1,
+                .unsafe_shell_exec => 1,
             };
 
             const msg = switch (diag.kind) {
@@ -1067,6 +1069,11 @@ const LspServer = struct {
                 .suspicious_exec => try std.fmt.allocPrint(
                     self.allocator,
                     "Suspicious exec commandline (missing :shell true?): {s}",
+                    .{diag.symbol},
+                ),
+                .unsafe_shell_exec => try std.fmt.allocPrint(
+                    self.allocator,
+                    "Unsafe :shell exec command (non-literal string): {s}",
                     .{diag.symbol},
                 ),
             };

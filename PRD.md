@@ -172,6 +172,7 @@ Must:
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` also reports unused locals (names starting with `_` are ignored).
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags unreachable `if` branches when the condition is a constant value.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags suspicious `(exec ...)` calls that look like shell commandlines without `:shell true`.
+- Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `:shell` exec calls where the command is computed (non-literal), to discourage unsafe command string interpolation.
 
 Should:
 - Auto-fixes where safe.
