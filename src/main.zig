@@ -23,7 +23,7 @@ const help =
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
-    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + diagnostics + go-to-definition).
+    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + diagnostics + go-to-definition).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -586,10 +586,20 @@ const LspLocation = struct {
     range: LspRange,
 };
 
+const LspCompletionOptions = struct {
+    resolveProvider: bool = false,
+};
+
+const LspCompletionItem = struct {
+    label: []const u8,
+    kind: u8,
+};
+
 const LspInitializeCapabilities = struct {
     textDocumentSync: u8 = 1,
     documentFormattingProvider: bool = true,
     definitionProvider: bool = true,
+    completionProvider: LspCompletionOptions = .{},
 };
 
 const LspInitializeResult = struct {
@@ -667,6 +677,11 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/formatting")) {
                 try self.handleFormatting(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/completion")) {
+                try self.handleCompletion(id, params);
                 return null;
             }
 
@@ -774,6 +789,90 @@ const LspServer = struct {
         };
         const edits: []const LspTextEdit = &[_]LspTextEdit{edit};
         try self.sendResponse(id, edits);
+    }
+
+    fn handleCompletion(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const empty_items: []const LspCompletionItem = &[_]LspCompletionItem{};
+
+        const p = params orelse return self.sendResponse(id, empty_items);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, empty_items);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, empty_items);
+
+        const pos_obj = jsonObjectField(p, "position") orelse return self.sendResponse(id, empty_items);
+        const line = jsonU32Field(pos_obj, "line") orelse return self.sendResponse(id, empty_items);
+        const character = jsonU32Field(pos_obj, "character") orelse return self.sendResponse(id, empty_items);
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, empty_items);
+
+        const cursor_pos: LspPosition = .{ .line = line, .character = character };
+        const cursor_byte_index = lspByteIndexFromPositionUtf16(source, cursor_pos) orelse return self.sendResponse(id, empty_items);
+
+        const parts = shebang.splitShebang(source);
+        const base_offset = @intFromPtr(parts.rest.ptr) - @intFromPtr(source.ptr);
+        if (cursor_byte_index < base_offset) return self.sendResponse(id, empty_items);
+
+        const prefix = lspCompletionPrefix(source, cursor_byte_index);
+
+        var candidates: std.StringHashMapUnmanaged(void) = .empty;
+
+        var owned_names = std.array_list.Managed([]u8).init(self.allocator);
+        defer {
+            for (owned_names.items) |buf| self.allocator.free(buf);
+            owned_names.deinit();
+        }
+
+        try addStaticCompletionCandidates(self.allocator, &candidates);
+
+        var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(self.allocator);
+        defer {
+            for (forms.items) |*form| form.deinit(self.allocator);
+            forms.deinit();
+        }
+
+        defer candidates.deinit(self.allocator);
+
+        var reader = zsh_lisp.lisp.Reader.init(parts.rest);
+        while (true) {
+            const maybe_next = reader.readNext(self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break,
+            };
+            const next = maybe_next orelse break;
+            try forms.append(next);
+        }
+
+        var current_ns: ?[]const u8 = null;
+        for (forms.items) |form| {
+            try collectCompletionCandidatesFromValue(self.allocator, &candidates, &owned_names, &current_ns, form);
+        }
+
+        var labels = std.array_list.Managed([]const u8).init(self.allocator);
+        defer labels.deinit();
+
+        var it = candidates.iterator();
+        while (it.next()) |entry| {
+            const label = entry.key_ptr.*;
+            if (prefix.len == 0 or std.mem.startsWith(u8, label, prefix)) {
+                try labels.append(label);
+            }
+        }
+
+        std.mem.sort([]const u8, labels.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+
+        var items = std.array_list.Managed(LspCompletionItem).init(self.allocator);
+        defer items.deinit();
+
+        for (labels.items) |label| {
+            const kind: u8 = if (label.len > 0 and label[0] == ':') 14 else 1;
+            try items.append(.{ .label = label, .kind = kind });
+        }
+
+        try self.sendResponse(id, items.items);
     }
 
     fn publishDiagnostics(self: *LspServer, uri: []const u8) !void {
@@ -1225,6 +1324,201 @@ fn lspByteIndexFromPositionUtf16(text: []const u8, pos: LspPosition) ?usize {
     }
 
     return i;
+}
+
+fn lspIsCompletionTokenByte(ch: u8) bool {
+    if (ch >= 0x80) return false;
+    if (std.ascii.isAlphanumeric(ch)) return true;
+    return switch (ch) {
+        '+', '-', '*', '/', '=', '<', '>', '!', '?', '_', '.', ':' => true,
+        else => false,
+    };
+}
+
+fn lspCompletionPrefix(source: []const u8, cursor_byte_index: usize) []const u8 {
+    const end = @min(cursor_byte_index, source.len);
+    var start = end;
+    while (start > 0) {
+        const prev = source[start - 1];
+        if (!lspIsCompletionTokenByte(prev)) break;
+        start -= 1;
+    }
+    return source[start..end];
+}
+
+fn completionCandidatesAdd(
+    allocator: std.mem.Allocator,
+    candidates: *std.StringHashMapUnmanaged(void),
+    name: []const u8,
+) std.mem.Allocator.Error!void {
+    if (candidates.contains(name)) return;
+    try candidates.put(allocator, name, {});
+}
+
+fn completionCandidatesAddOwned(
+    allocator: std.mem.Allocator,
+    candidates: *std.StringHashMapUnmanaged(void),
+    owned_names: *std.array_list.Managed([]u8),
+    name_owned: []u8,
+) std.mem.Allocator.Error!void {
+    if (candidates.contains(name_owned)) {
+        allocator.free(name_owned);
+        return;
+    }
+    try owned_names.append(name_owned);
+    errdefer {
+        _ = owned_names.pop();
+        allocator.free(name_owned);
+    }
+
+    try completionCandidatesAdd(allocator, candidates, name_owned);
+}
+
+fn addStaticCompletionCandidates(
+    allocator: std.mem.Allocator,
+    candidates: *std.StringHashMapUnmanaged(void),
+) std.mem.Allocator.Error!void {
+    const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list" };
+    for (core) |name| try completionCandidatesAdd(allocator, candidates, name);
+
+    const special = [_][]const u8{
+        "quote",
+        "if",
+        "do",
+        "ns",
+        "load",
+        "require",
+        "def!",
+        "let*",
+        "fn*",
+        "defmacro!",
+        "deftest",
+        "macroexpand",
+        "run-tests",
+    };
+    for (special) |name| try completionCandidatesAdd(allocator, candidates, name);
+
+    const keywords = [_][]const u8{
+        ":cwd",
+        ":env",
+        ":shell",
+        ":check",
+        ":stdin",
+        ":stdin-b64",
+        ":max-output-bytes",
+        ":stdio",
+        ":stdout",
+        ":stderr",
+        ":file",
+        ":append",
+        ":filter",
+    };
+    for (keywords) |name| try completionCandidatesAdd(allocator, candidates, name);
+}
+
+fn collectCompletionCandidatesFromValue(
+    allocator: std.mem.Allocator,
+    candidates: *std.StringHashMapUnmanaged(void),
+    owned_names: *std.array_list.Managed([]u8),
+    current_ns: *?[]const u8,
+    value: zsh_lisp.lisp.Value,
+) std.mem.Allocator.Error!void {
+    switch (value) {
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .symbol => {},
+        .list => |items| try collectCompletionCandidatesFromList(allocator, candidates, owned_names, current_ns, items),
+        .vector => |items| for (items) |item| try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, item),
+        .map => |entries| for (entries) |entry| {
+            try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, entry.key);
+            try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, entry.value);
+        },
+        .set => |items| for (items) |item| try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, item),
+    }
+}
+
+fn collectCompletionCandidatesFromList(
+    allocator: std.mem.Allocator,
+    candidates: *std.StringHashMapUnmanaged(void),
+    owned_names: *std.array_list.Managed([]u8),
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+) std.mem.Allocator.Error!void {
+    if (items.len == 0) return;
+
+    const head_sym = switch (items[0]) {
+        .symbol => |sym| sym,
+        else => null,
+    };
+
+    if (head_sym) |sym| {
+        if (std.mem.eql(u8, sym, "quote")) return;
+
+        if (std.mem.eql(u8, sym, "ns")) {
+            if (items.len >= 2) {
+                current_ns.* = switch (items[1]) {
+                    .symbol => |name| name,
+                    else => null,
+                };
+            }
+        }
+
+        if (std.mem.eql(u8, sym, "def!") or std.mem.eql(u8, sym, "defmacro!") or std.mem.eql(u8, sym, "deftest")) {
+            if (items.len >= 2) {
+                const raw_name = switch (items[1]) {
+                    .symbol => |name| name,
+                    else => null,
+                };
+                if (raw_name) |name| {
+                    try completionCandidatesAdd(allocator, candidates, name);
+
+                    if (current_ns.*) |ns| {
+                        if (std.mem.indexOfScalar(u8, name, '/') == null) {
+                            const qualified = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ns, name });
+                            try completionCandidatesAddOwned(allocator, candidates, owned_names, qualified);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (std.mem.eql(u8, sym, "let*") and items.len >= 2) {
+            const bindings = switch (items[1]) {
+                .vector => |vec| vec,
+                else => null,
+            };
+            if (bindings) |vec| {
+                var idx: usize = 0;
+                while (idx < vec.len) : (idx += 2) {
+                    const name = switch (vec[idx]) {
+                        .symbol => |s| s,
+                        else => null,
+                    };
+                    if (name) |sym_name| {
+                        try completionCandidatesAdd(allocator, candidates, sym_name);
+                    }
+                }
+            }
+        }
+
+        if (std.mem.eql(u8, sym, "fn*") and items.len >= 2) {
+            const params = switch (items[1]) {
+                .vector => |vec| vec,
+                else => null,
+            };
+            if (params) |vec| {
+                for (vec) |param| {
+                    const name = switch (param) {
+                        .symbol => |s| s,
+                        else => null,
+                    };
+                    if (name) |sym_name| {
+                        try completionCandidatesAdd(allocator, candidates, sym_name);
+                    }
+                }
+            }
+        }
+    }
+
+    for (items) |item| try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, item);
 }
 
 const DefinitionBinding = struct {
@@ -2886,6 +3180,117 @@ test "lspByteIndexFromPositionUtf16 reverses lspPositionFromByteIndexUtf16" {
         const clamped = lspByteIndexFromPositionUtf16("hi\n", pos) orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(usize, 2), clamped);
     }
+}
+
+test "lspCompletionPrefix returns the token before the cursor" {
+    {
+        const source = "(+ abc 1)";
+        const cursor = std.mem.indexOfPos(u8, source, 0, "abc") orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("a", lspCompletionPrefix(source, cursor + 1));
+        try std.testing.expectEqualStrings("ab", lspCompletionPrefix(source, cursor + 2));
+        try std.testing.expectEqualStrings("abc", lspCompletionPrefix(source, cursor + 3));
+    }
+
+    {
+        const source = "foo bar";
+        const cursor = std.mem.indexOfScalar(u8, source, 'b') orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("", lspCompletionPrefix(source, cursor));
+    }
+
+    {
+        const source = "(foo)";
+        try std.testing.expectEqualStrings("", lspCompletionPrefix(source, 1));
+    }
+
+    {
+        const source = "foo/a";
+        try std.testing.expectEqualStrings("foo/", lspCompletionPrefix(source, "foo/".len));
+    }
+
+    {
+        const source = ":cwd";
+        try std.testing.expectEqualStrings(":c", lspCompletionPrefix(source, 2));
+    }
+}
+
+test "LspCompletionItem JSON stringifies with label and kind" {
+    const allocator = std.testing.allocator;
+    const items = [_]LspCompletionItem{.{ .label = "abc", .kind = 1 }};
+
+    var out: std.io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const writer = &out.writer;
+
+    try std.json.Stringify.value(items[0..], .{}, writer);
+    try std.testing.expectEqualStrings("[{\"label\":\"abc\",\"kind\":1}]", out.written());
+}
+
+test "collectCompletionCandidatesFromValue finds definitions and locals" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\(ns foo)
+        \\(def! a 1)
+        \\(defmacro! m (fn* [x] x))
+        \\(deftest t
+        \\  (let* [y 1]
+        \\    y))
+    ;
+
+    const forms = try zsh_lisp.lisp.readAll(allocator, source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    var candidates: std.StringHashMapUnmanaged(void) = .empty;
+    defer candidates.deinit(allocator);
+
+    var owned_names = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (owned_names.items) |buf| allocator.free(buf);
+        owned_names.deinit();
+    }
+
+    try addStaticCompletionCandidates(allocator, &candidates);
+
+    var current_ns: ?[]const u8 = null;
+    for (forms) |form| try collectCompletionCandidatesFromValue(allocator, &candidates, &owned_names, &current_ns, form);
+
+    try std.testing.expect(candidates.contains("a"));
+    try std.testing.expect(candidates.contains("foo/a"));
+    try std.testing.expect(candidates.contains("m"));
+    try std.testing.expect(candidates.contains("foo/m"));
+    try std.testing.expect(candidates.contains("t"));
+    try std.testing.expect(candidates.contains("foo/t"));
+    try std.testing.expect(candidates.contains("x"));
+    try std.testing.expect(candidates.contains("y"));
+}
+
+test "collectCompletionCandidatesFromValue ignores quoted definitions" {
+    const allocator = std.testing.allocator;
+    const source = "'(def! nope 1)";
+
+    const forms = try zsh_lisp.lisp.readAll(allocator, source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    var candidates: std.StringHashMapUnmanaged(void) = .empty;
+    defer candidates.deinit(allocator);
+
+    var owned_names = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (owned_names.items) |buf| allocator.free(buf);
+        owned_names.deinit();
+    }
+
+    try addStaticCompletionCandidates(allocator, &candidates);
+
+    var current_ns: ?[]const u8 = null;
+    for (forms) |form| try collectCompletionCandidatesFromValue(allocator, &candidates, &owned_names, &current_ns, form);
+
+    try std.testing.expect(!candidates.contains("nope"));
 }
 
 test "findDefinitionSpanAtCursor resolves let* and def! bindings" {
