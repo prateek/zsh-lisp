@@ -556,6 +556,9 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (args.len == 0) return error.ExpectedArity;
 
     var cwd: ?[]const u8 = null;
+    var shell_mode = false;
+    const shell_prefix = [_][]const u8{ "zsh", "-f", "-c" };
+    const shell_arg0 = "zsh-lisp";
 
     var env_map: std.process.EnvMap = undefined;
     var has_env_map = false;
@@ -566,19 +569,38 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .map => |options| {
             cmd_args = args[1..];
             if (cmd_args.len == 0) return error.ExpectedArity;
-            try applyExecOptions(allocator, options, &cwd, &env_map, &has_env_map);
+            try applyExecOptions(allocator, options, &cwd, &shell_mode, &env_map, &has_env_map);
         },
         else => {},
     }
 
-    const argv = try allocator.alloc([]const u8, cmd_args.len);
+    const prefix_len: usize = if (shell_mode) shell_prefix.len else 0;
+    const argv_len = if (shell_mode) prefix_len + cmd_args.len + 1 else cmd_args.len;
+    const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
 
-    for (cmd_args, 0..) |arg, i| {
-        argv[i] = switch (arg) {
+    if (shell_mode) {
+        for (shell_prefix, 0..) |arg, idx| argv[idx] = arg;
+    }
+    if (shell_mode) {
+        argv[shell_prefix.len] = switch (cmd_args[0]) {
             .string => |s| s,
             else => return error.ExpectedString,
         };
+        argv[shell_prefix.len + 1] = shell_arg0;
+        for (cmd_args[1..], 0..) |arg, i| {
+            argv[shell_prefix.len + 2 + i] = switch (arg) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+        }
+    } else {
+        for (cmd_args, 0..) |arg, i| {
+            argv[i] = switch (arg) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+        }
     }
 
     var timer = try std.time.Timer.start();
@@ -676,6 +698,7 @@ fn applyExecOptions(
     allocator: std.mem.Allocator,
     options: []const MapEntry,
     cwd: *?[]const u8,
+    shell_mode: *bool,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
@@ -689,6 +712,14 @@ fn applyExecOptions(
             cwd.* = switch (entry.value) {
                 .string => |s| s,
                 else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "shell")) {
+            shell_mode.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
             };
             continue;
         }
@@ -1307,4 +1338,23 @@ test "exec supports :env option" {
     try std.testing.expect(std.meta.activeTag(out) == .map);
     const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout, 1, "ZSH_LISP_TEST_FOO=bar\n"));
+}
+
+test "exec supports :shell option via zsh" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell true} \"print -r -- $1 | { read -r x; print -r -- $x; }\" \"world\")") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("world\n", mapKeywordOptionalString(out.map, "out") orelse "");
 }

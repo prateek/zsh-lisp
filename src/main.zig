@@ -6,6 +6,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... -- <cmd> [args...]
+    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
@@ -15,6 +16,7 @@ const help =
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
+    \\  - `exec --shell` runs `zsh -f -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `fmt` prints formatted source to stdout.
     \\
 ;
@@ -89,6 +91,9 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     defer if (has_env_map) env_map.deinit();
 
     var exec_options: zsh_lisp.ExecOptions = .{};
+    var shell_mode = false;
+    const shell_prefix = [_][]const u8{ "zsh", "-f", "-c" };
+    const shell_arg0 = "zsh-lisp";
 
     var i: usize = 2;
     while (i < args_z.len) {
@@ -96,6 +101,11 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         if (std.mem.eql(u8, arg, "--")) {
             i += 1;
             break;
+        }
+        if (std.mem.eql(u8, arg, "--shell")) {
+            shell_mode = true;
+            i += 1;
+            continue;
         }
         if (std.mem.eql(u8, arg, "--cwd")) {
             i += 1;
@@ -142,13 +152,24 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const cmd_start = i;
     if (args_z.len <= cmd_start) return usageError();
 
-    const argv = allocator.alloc([]const u8, args_z.len - cmd_start) catch {
+    const argv_len: usize = if (shell_mode) shell_prefix.len + (args_z.len - cmd_start) + 1 else (args_z.len - cmd_start);
+
+    const argv = allocator.alloc([]const u8, argv_len) catch {
         writeJsonError(stdout, "OutOfMemory") catch {};
         return 1;
     };
     defer allocator.free(argv);
-    for (argv, 0..) |*slot, idx| {
-        slot.* = argSlice(args_z[cmd_start + idx]);
+    if (shell_mode) {
+        for (shell_prefix, 0..) |arg, idx| argv[idx] = arg;
+        argv[shell_prefix.len] = argSlice(args_z[cmd_start]);
+        argv[shell_prefix.len + 1] = shell_arg0;
+        for (argv[(shell_prefix.len + 2)..], 0..) |*slot, idx| {
+            slot.* = argSlice(args_z[cmd_start + 1 + idx]);
+        }
+    } else {
+        for (argv, 0..) |*slot, idx| {
+            slot.* = argSlice(args_z[cmd_start + idx]);
+        }
     }
 
     var result = zsh_lisp.exec(allocator, argv, exec_options) catch |err| {
