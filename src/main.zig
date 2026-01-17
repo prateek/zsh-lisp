@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
-    \\  zsh-lisp test <file> [--filter <substring>] [--json | --junit]
+    \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
     \\  zsh-lisp init [<dir>]
@@ -22,6 +22,7 @@ const help =
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `test --json` prints a machine-readable JSON summary; `test --junit` prints a JUnit XML report.
+    \\  - `test --update-snapshots` updates snapshot files for `(snapshot :key <expr>)` assertions.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
@@ -402,6 +403,7 @@ fn runTestWithIo(
     var filter: ?[]const u8 = null;
     var json_output = false;
     var junit_output = false;
+    var update_snapshots = false;
 
     var i: usize = 2;
     while (i < args_z.len) {
@@ -413,6 +415,11 @@ fn runTestWithIo(
         }
         if (std.mem.eql(u8, arg, "--junit")) {
             junit_output = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--update-snapshots")) {
+            update_snapshots = true;
             i += 1;
             continue;
         }
@@ -468,7 +475,13 @@ fn runTestWithIo(
         out.deinit(allocator);
     }
 
-    var run_ast = makeRunTestsForm(allocator, filter) catch |err| {
+    const snapshot_path = testSnapshotFilePathAlloc(allocator, path_slice) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(snapshot_path);
+
+    var run_ast = makeRunTestsForm(allocator, filter, snapshot_path, update_snapshots) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -1536,6 +1549,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "defmacro!")) return "`defmacro!` — define a macro.";
     if (std.mem.eql(u8, name, "deftest")) return "`deftest` — define a test.";
     if (std.mem.eql(u8, name, "use-fixtures")) return "`use-fixtures` — register test fixtures for `run-tests`.";
+    if (std.mem.eql(u8, name, "snapshot")) return "`snapshot` — snapshot assertion for tests.";
     if (std.mem.eql(u8, name, "macroexpand")) return "`macroexpand` — expand a macro without evaluating it.";
     if (std.mem.eql(u8, name, "run-tests")) return "`run-tests` — run tests in the current environment.";
 
@@ -1558,6 +1572,8 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "before-each")) return "`:before-each` — run before each test (fixture).";
     if (std.mem.eql(u8, name, "after-each")) return "`:after-each` — run after each test (fixture).";
     if (std.mem.eql(u8, name, "filter")) return "`:filter` — substring filter for `run-tests`.";
+    if (std.mem.eql(u8, name, "snapshot-file")) return "`:snapshot-file` — snapshot file path for `run-tests`.";
+    if (std.mem.eql(u8, name, "update-snapshots")) return "`:update-snapshots` — update snapshot files during `run-tests`.";
 
     return null;
 }
@@ -1955,6 +1971,7 @@ fn addStaticCompletionCandidates(
         "defmacro!",
         "deftest",
         "use-fixtures",
+        "snapshot",
         "macroexpand",
         "run-tests",
     };
@@ -1976,6 +1993,8 @@ fn addStaticCompletionCandidates(
         ":before-each",
         ":after-each",
         ":filter",
+        ":snapshot-file",
+        ":update-snapshots",
     };
     for (keywords) |name| try completionCandidatesAdd(allocator, candidates, name);
 }
@@ -2824,47 +2843,84 @@ fn writeFileExclusive(dir: std.fs.Dir, path: []const u8, contents: []const u8) !
     try file.writeAll(contents);
 }
 
-fn makeRunTestsForm(allocator: std.mem.Allocator, filter: ?[]const u8) !zsh_lisp.lisp.Value {
+fn testSnapshotFilePathAlloc(allocator: std.mem.Allocator, test_path: []const u8) ![]u8 {
+    const dir = std.fs.path.dirname(test_path) orelse ".";
+    const base = std.fs.path.basename(test_path);
+    const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |idx| base[0..idx] else base;
+
+    const filename = try std.fmt.allocPrint(allocator, "{s}.snap.zl", .{stem});
+    defer allocator.free(filename);
+
+    return try std.fs.path.join(allocator, &.{ dir, "__snapshots__", filename });
+}
+
+fn makeRunTestsForm(
+    allocator: std.mem.Allocator,
+    filter: ?[]const u8,
+    snapshot_path: []const u8,
+    update_snapshots: bool,
+) !zsh_lisp.lisp.Value {
     var symbol_value: zsh_lisp.lisp.Value = .{ .symbol = try allocator.dupe(u8, "run-tests") };
     errdefer symbol_value.deinit(allocator);
 
+    const has_filter = filter != null;
+    const entry_count: usize = if (has_filter) 3 else 2;
+
+    var key_snapshot: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "snapshot-file") };
+    errdefer key_snapshot.deinit(allocator);
+    var value_snapshot: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, snapshot_path) };
+    errdefer value_snapshot.deinit(allocator);
+
+    var key_update: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "update-snapshots") };
+    errdefer key_update.deinit(allocator);
+    const value_update: zsh_lisp.lisp.Value = .{ .boolean = update_snapshots };
+
+    var key_filter: zsh_lisp.lisp.Value = .nil;
+    var value_filter: zsh_lisp.lisp.Value = .nil;
     if (filter) |filter_slice| {
-        var key_value: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "filter") };
-        errdefer key_value.deinit(allocator);
-
-        var value_value: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, filter_slice) };
-        errdefer value_value.deinit(allocator);
-
-        const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 1);
-        entries[0] = .{ .key = .nil, .value = .nil };
-        var map_value: zsh_lisp.lisp.Value = .{ .map = entries };
-        errdefer map_value.deinit(allocator);
-
-        entries[0] = .{ .key = key_value, .value = value_value };
-        key_value = .nil;
-        value_value = .nil;
-
-        const items = try allocator.alloc(zsh_lisp.lisp.Value, 2);
-        var i: usize = 0;
-        errdefer {
-            for (items[0..i]) |*item| item.deinit(allocator);
-            allocator.free(items);
-        }
-
-        items[i] = symbol_value;
-        i += 1;
-        symbol_value = .nil;
-
-        items[i] = map_value;
-        i += 1;
-        map_value = .nil;
-
-        return .{ .list = items };
+        key_filter = .{ .keyword = try allocator.dupe(u8, "filter") };
+        errdefer key_filter.deinit(allocator);
+        value_filter = .{ .string = try allocator.dupe(u8, filter_slice) };
+        errdefer value_filter.deinit(allocator);
     }
 
-    const items = try allocator.alloc(zsh_lisp.lisp.Value, 1);
-    items[0] = symbol_value;
+    const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, entry_count);
+    for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+    var map_value: zsh_lisp.lisp.Value = .{ .map = entries };
+    errdefer map_value.deinit(allocator);
+
+    var entry_idx: usize = 0;
+    entries[entry_idx] = .{ .key = key_snapshot, .value = value_snapshot };
+    key_snapshot = .nil;
+    value_snapshot = .nil;
+    entry_idx += 1;
+
+    entries[entry_idx] = .{ .key = key_update, .value = value_update };
+    key_update = .nil;
+    entry_idx += 1;
+
+    if (has_filter) {
+        entries[entry_idx] = .{ .key = key_filter, .value = value_filter };
+        key_filter = .nil;
+        value_filter = .nil;
+        entry_idx += 1;
+    }
+
+    const items = try allocator.alloc(zsh_lisp.lisp.Value, 2);
+    var i: usize = 0;
+    errdefer {
+        for (items[0..i]) |*item| item.deinit(allocator);
+        allocator.free(items);
+    }
+
+    items[i] = symbol_value;
+    i += 1;
     symbol_value = .nil;
+
+    items[i] = map_value;
+    i += 1;
+    map_value = .nil;
+
     return .{ .list = items };
 }
 
@@ -2953,6 +3009,18 @@ fn mapKeywordInt(value: zsh_lisp.lisp.Value, key: []const u8) ?i64 {
     };
 }
 
+fn writeIndentedLines(stderr: *std.io.Writer, prefix: []const u8, message: []const u8) void {
+    var start: usize = 0;
+    while (start < message.len) {
+        const end = std.mem.indexOfScalarPos(u8, message, start, '\n') orelse message.len;
+        stderr.writeAll(prefix) catch {};
+        stderr.writeAll(message[start..end]) catch {};
+        stderr.writeByte('\n') catch {};
+        if (end >= message.len) break;
+        start = end + 1;
+    }
+}
+
 fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void {
     const failures = switch (mapKeywordValue(summary, "failures") orelse return) {
         .vector => |items| items,
@@ -2978,6 +3046,14 @@ fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void 
             "<unknown>";
 
         stderr.print("FAIL {s}: {s}\n", .{ name, err_name }) catch {};
+
+        if (mapKeywordValue(failure, "message")) |val| {
+            const message = switch (val) {
+                .string => |s| s,
+                else => null,
+            };
+            if (message) |msg| writeIndentedLines(stderr, "  ", msg);
+        }
     }
 }
 
@@ -4449,4 +4525,43 @@ test "test --junit prints a JUnit XML report" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<testcase name=\"ok\"/>") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<testcase name=\"bad\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<failure message=\"AssertionFailed\"") != null);
+}
+
+test "test --update-snapshots writes snapshot files" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var file = try tmp.dir.createFile("basic.zl", .{});
+        defer file.close();
+        try file.writeAll("(deftest snap (snapshot :answer 42))\n");
+    }
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "basic.zl" });
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "test");
+    defer allocator.free(arg1_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const update_z = try allocator.dupeZ(u8, "--update-snapshots");
+    defer allocator.free(update_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z, update_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runTestWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    const snapshot_contents = try tmp.dir.readFileAlloc(allocator, "__snapshots__/basic.snap.zl", 1024 * 1024);
+    defer allocator.free(snapshot_contents);
+    try std.testing.expectEqualStrings("{\n  :answer 42\n}\n", snapshot_contents);
 }

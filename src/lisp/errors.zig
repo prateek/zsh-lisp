@@ -11,6 +11,7 @@ const Payload = union(enum) {
     expected_arity: ExpectedArity,
     exec_term: ExecTerm,
     stream_too_long: StreamTooLong,
+    snapshot: SnapshotError,
 };
 
 const ExpectedArity = struct {
@@ -28,6 +29,19 @@ const ExecTerm = struct {
 const StreamTooLong = struct {
     stream: Stream,
     max_output_bytes: usize,
+};
+
+const SnapshotError = struct {
+    kind: SnapshotKind,
+    key: ShortString = .{},
+    path: ShortString = .{},
+    expected: ShortString = .{},
+    actual: ShortString = .{},
+};
+
+const SnapshotKind = enum {
+    missing,
+    mismatch,
 };
 
 pub const Stream = enum {
@@ -120,6 +134,55 @@ pub fn failStdoutStreamTooLong(max_output_bytes: usize) anyerror {
 pub fn failStderrStreamTooLong(max_output_bytes: usize) anyerror {
     setStreamTooLong(.stderr, max_output_bytes, error.StderrStreamTooLong);
     return error.StderrStreamTooLong;
+}
+
+pub fn failSnapshotMissing(key: []const u8, path: []const u8, actual: []const u8) anyerror {
+    var key_buf: ShortString = .{};
+    key_buf.set(key);
+    var path_buf: ShortString = .{};
+    path_buf.set(path);
+    var actual_buf: ShortString = .{};
+    actual_buf.set(actual);
+
+    last_context = .{
+        .err = error.SnapshotMissing,
+        .payload = .{
+            .snapshot = .{
+                .kind = .missing,
+                .key = key_buf,
+                .path = path_buf,
+                .actual = actual_buf,
+            },
+        },
+    };
+
+    return error.SnapshotMissing;
+}
+
+pub fn failSnapshotMismatch(key: []const u8, path: []const u8, expected: []const u8, actual: []const u8) anyerror {
+    var key_buf: ShortString = .{};
+    key_buf.set(key);
+    var path_buf: ShortString = .{};
+    path_buf.set(path);
+    var expected_buf: ShortString = .{};
+    expected_buf.set(expected);
+    var actual_buf: ShortString = .{};
+    actual_buf.set(actual);
+
+    last_context = .{
+        .err = error.SnapshotMismatch,
+        .payload = .{
+            .snapshot = .{
+                .kind = .mismatch,
+                .key = key_buf,
+                .path = path_buf,
+                .expected = expected_buf,
+                .actual = actual_buf,
+            },
+        },
+    };
+
+    return error.SnapshotMismatch;
 }
 
 fn setStreamTooLong(stream: Stream, max_output_bytes: usize, err: anyerror) void {
@@ -215,6 +278,31 @@ pub fn writeError(writer: anytype, err: anytype) !void {
                     .stderr => "stderr",
                 };
                 try writer.print("Error: {s} exceeded max-output-bytes ({d})\n", .{ stream_name, details.max_output_bytes });
+            } else {
+                try writer.print("Error: {s}\n", .{@errorName(err_any)});
+            }
+        },
+        error.SnapshotMissing, error.SnapshotMismatch => {
+            const ctx = switch (last_context.payload) {
+                .snapshot => |value| value,
+                else => null,
+            };
+
+            if (ctx) |snap| {
+                try writer.print("Error: Snapshot {s}: :{s}\n", .{
+                    if (snap.kind == .missing) "missing" else "mismatch",
+                    snap.key.slice(),
+                });
+                if (snap.expected.len > 0) {
+                    try writer.print("Expected: {s}\n", .{snap.expected.slice()});
+                }
+                if (snap.actual.len > 0) {
+                    try writer.print("Actual:   {s}\n", .{snap.actual.slice()});
+                }
+                if (snap.path.len > 0) {
+                    try writer.print("Snapshot file: {s}\n", .{snap.path.slice()});
+                }
+                try writer.writeAll("Hint: Run `zsh-lisp test <file> --update-snapshots` to write snapshots.\n");
             } else {
                 try writer.print("Error: {s}\n", .{@errorName(err_any)});
             }

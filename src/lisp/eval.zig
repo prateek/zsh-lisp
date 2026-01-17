@@ -2,6 +2,7 @@ const builtin_mod = @import("builtin");
 const std = @import("std");
 const shebang = @import("../shebang.zig");
 const errors = @import("errors.zig");
+const printer = @import("printer.zig");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
 const Lambda = @import("value.zig").Lambda;
@@ -12,6 +13,10 @@ const fixtures_binding_name = "__zsh_lisp_fixtures__";
 const namespace_binding_name = "__zsh_lisp_ns__";
 const load_dir_binding_name = "__zsh_lisp_load_dir__";
 const require_set_binding_name = "__zsh_lisp_required__";
+const snapshot_file_binding_name = "__zsh_lisp_snapshot_file__";
+const snapshots_binding_name = "__zsh_lisp_snapshots__";
+const update_snapshots_binding_name = "__zsh_lisp_update_snapshots__";
+const snapshots_used_binding_name = "__zsh_lisp_snapshots_used__";
 const max_load_bytes = 16 * 1024 * 1024;
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
@@ -76,6 +81,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
+    if (isSymbol(items[0], "snapshot")) return evalSnapshot(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
     if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
@@ -393,6 +399,67 @@ fn evalUseFixtures(allocator: std.mem.Allocator, env: *Env, items: []const Value
     fixtures_value = .nil;
 
     return .nil;
+}
+
+fn evalSnapshot(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 3) return errors.failExpectedArity("snapshot", 2, 2, items.len - 1);
+
+    var key_value = try eval(allocator, env, items[1]);
+    defer key_value.deinit(allocator);
+
+    const key_name = switch (key_value) {
+        .keyword => |kw| kw,
+        else => return error.ExpectedKeyword,
+    };
+
+    var actual_value = try eval(allocator, env, items[2]);
+    defer actual_value.deinit(allocator);
+
+    if (!snapshotValueSupported(actual_value)) return error.SnapshotUnsupportedValue;
+
+    const root = rootEnv(env);
+
+    const snapshot_file_value = root.get(snapshot_file_binding_name) orelse return error.SnapshotNotConfigured;
+    const snapshot_file = switch (snapshot_file_value) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const update_value = root.get(update_snapshots_binding_name);
+    const update_snapshots = if (update_value) |v| switch (v) {
+        .boolean => |b| b,
+        .nil => false,
+        else => return error.ExpectedBoolean,
+    } else false;
+
+    const snapshots_value = root.get(snapshots_binding_name) orelse return error.SnapshotNotConfigured;
+    const snapshot_entries: []const MapEntry = switch (snapshots_value) {
+        .map => |entries| entries,
+        else => return error.ExpectedMap,
+    };
+
+    try root.set(snapshots_used_binding_name, .{ .boolean = true });
+
+    if (findEntryIndex(snapshot_entries, key_value)) |idx| {
+        const expected_value = snapshot_entries[idx].value;
+        if (Value.eql(expected_value, actual_value)) return .{ .boolean = true };
+
+        if (!update_snapshots) {
+            const actual_str = try printer.valueToStringAlloc(allocator, actual_value);
+            defer allocator.free(actual_str);
+            const expected_str = try printer.valueToStringAlloc(allocator, expected_value);
+            defer allocator.free(expected_str);
+            return errors.failSnapshotMismatch(key_name, snapshot_file, expected_str, actual_str);
+        }
+    } else if (!update_snapshots) {
+        const actual_str = try printer.valueToStringAlloc(allocator, actual_value);
+        defer allocator.free(actual_str);
+        return errors.failSnapshotMissing(key_name, snapshot_file, actual_str);
+    }
+
+    const updated = try snapshotMapUpsertAlloc(allocator, snapshot_entries, key_value, actual_value);
+    try root.setOwned(snapshots_binding_name, updated);
+    return .{ .boolean = true };
 }
 
 fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -849,11 +916,225 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "require") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
+        isSymbol(value, "snapshot") or
         isSymbol(value, "defmacro!") or
         isSymbol(value, "let*") or
         isSymbol(value, "fn*") or
         isSymbol(value, "macroexpand") or
         isSymbol(value, "run-tests");
+}
+
+fn snapshotValueSupported(value: Value) bool {
+    return switch (value) {
+        .builtin, .lambda, .macro => false,
+        .nil, .boolean, .integer, .float, .string, .symbol, .keyword => true,
+        .list => |items| blk: {
+            for (items) |item| {
+                if (!snapshotValueSupported(item)) break :blk false;
+            }
+            break :blk true;
+        },
+        .vector => |items| blk: {
+            for (items) |item| {
+                if (!snapshotValueSupported(item)) break :blk false;
+            }
+            break :blk true;
+        },
+        .set => |items| blk: {
+            for (items) |item| {
+                if (!snapshotValueSupported(item)) break :blk false;
+            }
+            break :blk true;
+        },
+        .map => |entries| blk: {
+            for (entries) |entry| {
+                if (!snapshotValueSupported(entry.key)) break :blk false;
+                if (!snapshotValueSupported(entry.value)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn snapshotMapUpsertAlloc(
+    allocator: std.mem.Allocator,
+    prev_entries: []const MapEntry,
+    key: Value,
+    value: Value,
+) anyerror!Value {
+    const existing_idx = findEntryIndex(prev_entries, key);
+    const out_len: usize = if (existing_idx != null) prev_entries.len else prev_entries.len + 1;
+
+    const out = try allocator.alloc(MapEntry, out_len);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(out);
+    }
+
+    for (prev_entries, 0..) |entry, idx| {
+        if (existing_idx != null and idx == existing_idx.?) {
+            out[i] = .{
+                .key = try key.clone(allocator),
+                .value = try value.clone(allocator),
+            };
+        } else {
+            out[i] = .{
+                .key = try entry.key.clone(allocator),
+                .value = try entry.value.clone(allocator),
+            };
+        }
+        i += 1;
+    }
+
+    if (existing_idx == null) {
+        out[i] = .{
+            .key = try key.clone(allocator),
+            .value = try value.clone(allocator),
+        };
+        i += 1;
+    }
+
+    return .{ .map = out };
+}
+
+fn loadSnapshotMapAlloc(allocator: std.mem.Allocator, path: []const u8) anyerror!Value {
+    const source = std.fs.cwd().readFileAlloc(allocator, path, max_load_bytes) catch |err| switch (err) {
+        error.FileNotFound => return .{ .map = try allocator.alloc(MapEntry, 0) },
+        else => return err,
+    };
+    defer allocator.free(source);
+
+    const forms = try @import("reader.zig").readAll(allocator, source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    if (forms.len == 0) return .{ .map = try allocator.alloc(MapEntry, 0) };
+    if (forms.len != 1) return error.ExpectedMap;
+
+    const parsed = forms[0];
+    const entries = switch (parsed) {
+        .map => |map_entries| map_entries,
+        else => return error.ExpectedMap,
+    };
+
+    var out = std.array_list.Managed(MapEntry).init(allocator);
+    errdefer {
+        for (out.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        out.deinit();
+    }
+
+    for (entries) |entry| {
+        if (std.meta.activeTag(entry.key) != .keyword) return error.ExpectedKeyword;
+
+        const idx = findEntryIndex(out.items, entry.key);
+        if (idx) |existing| {
+            out.items[existing].value.deinit(allocator);
+            out.items[existing].value = try entry.value.clone(allocator);
+            continue;
+        }
+
+        var key_clone = try entry.key.clone(allocator);
+        errdefer key_clone.deinit(allocator);
+        var value_clone = try entry.value.clone(allocator);
+        errdefer value_clone.deinit(allocator);
+        try out.append(.{ .key = key_clone, .value = value_clone });
+        key_clone = .nil;
+        value_clone = .nil;
+    }
+
+    return .{ .map = try out.toOwnedSlice() };
+}
+
+fn snapshotEntryKeyLessThan(a: MapEntry, b: MapEntry) bool {
+    const a_key = switch (a.key) {
+        .keyword => |kw| kw,
+        else => "",
+    };
+    const b_key = switch (b.key) {
+        .keyword => |kw| kw,
+        else => "",
+    };
+    return std.mem.lessThan(u8, a_key, b_key);
+}
+
+fn snapshotEntriesSortedAlloc(allocator: std.mem.Allocator, entries: []const MapEntry) anyerror![]MapEntry {
+    const out = try allocator.alloc(MapEntry, entries.len);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(out);
+    }
+
+    for (entries) |entry| {
+        if (std.meta.activeTag(entry.key) != .keyword) return error.ExpectedKeyword;
+        out[i] = .{
+            .key = try entry.key.clone(allocator),
+            .value = try entry.value.clone(allocator),
+        };
+        i += 1;
+    }
+
+    // Insertion sort keeps output stable and avoids relying on std.sort APIs.
+    var idx: usize = 1;
+    while (idx < out.len) : (idx += 1) {
+        var j: usize = idx;
+        while (j > 0) : (j -= 1) {
+            if (!snapshotEntryKeyLessThan(out[j], out[j - 1])) break;
+            const tmp = out[j - 1];
+            out[j - 1] = out[j];
+            out[j] = tmp;
+        }
+    }
+
+    return out;
+}
+
+fn writeSnapshotFile(allocator: std.mem.Allocator, path: []const u8, entries: []const MapEntry) anyerror!void {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    try std.fs.cwd().makePath(dir_path);
+
+    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer file.close();
+
+    var buf: [4096]u8 = undefined;
+    var file_writer = file.writerStreaming(&buf);
+    const writer = &file_writer.interface;
+
+    const sorted = try snapshotEntriesSortedAlloc(allocator, entries);
+    defer {
+        for (sorted) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(sorted);
+    }
+
+    try writer.writeByte('{');
+    if (sorted.len > 0) try writer.writeByte('\n');
+
+    for (sorted) |entry| {
+        try writer.writeAll("  ");
+        try printer.writeValue(writer, entry.key);
+        try writer.writeByte(' ');
+        try printer.writeValue(writer, entry.value);
+        try writer.writeByte('\n');
+    }
+
+    try writer.writeByte('}');
+    try writer.writeByte('\n');
+    try writer.flush();
 }
 
 fn builtinAdd(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -2501,6 +2782,8 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
     defer options_value.deinit(allocator);
 
     var filter: ?[]const u8 = null;
+    var snapshot_file: ?[]const u8 = null;
+    var update_snapshots = false;
     if (items.len == 2) {
         options_value = try eval(allocator, env, items[1]);
 
@@ -2523,11 +2806,41 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
                 continue;
             }
 
+            if (std.mem.eql(u8, key, "snapshot-file")) {
+                snapshot_file = switch (entry.value) {
+                    .string => |s| s,
+                    else => return error.ExpectedString,
+                };
+                continue;
+            }
+
+            if (std.mem.eql(u8, key, "update-snapshots")) {
+                update_snapshots = switch (entry.value) {
+                    .boolean => |b| b,
+                    else => return error.ExpectedBoolean,
+                };
+                continue;
+            }
+
             return error.UnknownOption;
         }
     }
 
     const root = rootEnv(env);
+
+    if (snapshot_file) |snapshot_path| {
+        var loaded = try loadSnapshotMapAlloc(allocator, snapshot_path);
+        errdefer loaded.deinit(allocator);
+        try root.setOwned(snapshots_binding_name, loaded);
+        loaded = .nil;
+
+        var snapshot_path_owned: ?[]u8 = try allocator.dupe(u8, snapshot_path);
+        errdefer if (snapshot_path_owned) |buf| allocator.free(buf);
+        try root.setOwned(snapshot_file_binding_name, .{ .string = snapshot_path_owned.? });
+        snapshot_path_owned = null;
+        try root.set(update_snapshots_binding_name, .{ .boolean = update_snapshots });
+        try root.set(snapshots_used_binding_name, .{ .boolean = false });
+    }
 
     var fixtures = try ownedTestFixtures(allocator, root);
     defer fixtures.deinit(allocator);
@@ -2582,16 +2895,16 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             .symbol => |sym| sym,
             else => {
                 failed += 1;
-                try appendTestResult(allocator, &results, "<invalid-test>", "InvalidTestName");
-                try appendFailure(allocator, &failures, "<invalid-test>", "InvalidTestName");
+                try appendTestResult(allocator, &results, "<invalid-test>", "InvalidTestName", null);
+                try appendFailure(allocator, &failures, "<invalid-test>", "InvalidTestName", null);
                 continue;
             },
         };
 
         const bound = root.get(sym_name) orelse {
             failed += 1;
-            try appendTestResult(allocator, &results, sym_name, "UnboundTest");
-            try appendFailure(allocator, &failures, sym_name, "UnboundTest");
+            try appendTestResult(allocator, &results, sym_name, "UnboundTest", null);
+            try appendFailure(allocator, &failures, sym_name, "UnboundTest", null);
             continue;
         };
 
@@ -2599,23 +2912,27 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             .lambda => |ptr| ptr,
             else => {
                 failed += 1;
-                try appendTestResult(allocator, &results, sym_name, "NotCallable");
-                try appendFailure(allocator, &failures, sym_name, "NotCallable");
+                try appendTestResult(allocator, &results, sym_name, "NotCallable", null);
+                try appendFailure(allocator, &failures, sym_name, "NotCallable", null);
                 continue;
             },
         };
 
         var test_err: ?anyerror = null;
+        var test_err_message: ?[]u8 = null;
+        defer if (test_err_message) |buf| allocator.free(buf);
 
         if (fixtures.before_each) |callable| {
             callCallable0Discard(allocator, callable) catch |err| {
                 test_err = err;
+                test_err_message = errorMessageAlloc(allocator, err);
             };
         }
 
         if (test_err == null) {
             var out = callLambda(allocator, func, &.{}) catch |err| blk: {
                 test_err = err;
+                test_err_message = errorMessageAlloc(allocator, err);
                 break :blk .nil;
             };
             out.deinit(allocator);
@@ -2623,17 +2940,39 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
         if (fixtures.after_each) |callable| {
             callCallable0Discard(allocator, callable) catch |err| {
-                if (test_err == null) test_err = err;
+                if (test_err == null) {
+                    test_err = err;
+                    test_err_message = errorMessageAlloc(allocator, err);
+                }
             };
         }
 
         if (test_err) |err| {
             failed += 1;
-            try appendTestResult(allocator, &results, sym_name, @errorName(err));
-            try appendFailure(allocator, &failures, sym_name, @errorName(err));
+            try appendTestResult(allocator, &results, sym_name, @errorName(err), null);
+            try appendFailure(allocator, &failures, sym_name, @errorName(err), test_err_message);
+            test_err_message = null;
         } else {
             passed += 1;
-            try appendTestResult(allocator, &results, sym_name, null);
+            try appendTestResult(allocator, &results, sym_name, null, null);
+        }
+    }
+
+    if (update_snapshots) {
+        if (snapshot_file) |snapshot_path| {
+            const used = if (root.get(snapshots_used_binding_name)) |used_value| switch (used_value) {
+                .boolean => |b| b,
+                else => false,
+            } else false;
+
+            if (used) {
+                const snapshots_value = root.get(snapshots_binding_name) orelse return error.SnapshotNotConfigured;
+                const snapshot_entries = switch (snapshots_value) {
+                    .map => |entries| entries,
+                    else => return error.ExpectedMap,
+                };
+                try writeSnapshotFile(allocator, snapshot_path, snapshot_entries);
+            }
         }
     }
 
@@ -2712,12 +3051,22 @@ fn appendFailure(
     failures: *std.array_list.Managed(Value),
     name: []const u8,
     err_name: []const u8,
+    message_owned: ?[]u8,
 ) anyerror!void {
-    try appendTestResult(allocator, failures, name, err_name);
+    try appendTestResult(allocator, failures, name, err_name, message_owned);
 }
 
-fn makeTestResultMap(allocator: std.mem.Allocator, name: []const u8, err_name: ?[]const u8) anyerror!Value {
-    const entries = try allocator.alloc(MapEntry, 2);
+fn makeTestResultMap(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    err_name: ?[]const u8,
+    message_owned: ?[]u8,
+) anyerror!Value {
+    var message = message_owned;
+    errdefer if (message) |buf| allocator.free(buf);
+
+    const entries_len: usize = if (message != null) 3 else 2;
+    const entries = try allocator.alloc(MapEntry, entries_len);
     var i: usize = 0;
     errdefer {
         for (entries[0..i]) |*entry| {
@@ -2739,6 +3088,15 @@ fn makeTestResultMap(allocator: std.mem.Allocator, name: []const u8, err_name: ?
     };
     i += 1;
 
+    if (message) |buf| {
+        entries[i] = .{
+            .key = try keywordValue(allocator, "message"),
+            .value = .{ .string = buf },
+        };
+        message = null;
+        i += 1;
+    }
+
     return .{ .map = entries };
 }
 
@@ -2747,10 +3105,20 @@ fn appendTestResult(
     results: *std.array_list.Managed(Value),
     name: []const u8,
     err_name: ?[]const u8,
+    message_owned: ?[]u8,
 ) anyerror!void {
-    var result = try makeTestResultMap(allocator, name, err_name);
+    var result = try makeTestResultMap(allocator, name, err_name, message_owned);
     errdefer result.deinit(allocator);
     try results.append(result);
+}
+
+fn errorMessageAlloc(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    errors.writeError(out.writer(), err) catch return null;
+
+    return out.toOwnedSlice() catch return null;
 }
 
 fn keywordValue(allocator: std.mem.Allocator, name: []const u8) anyerror!Value {

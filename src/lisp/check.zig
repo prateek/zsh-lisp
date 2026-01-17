@@ -174,6 +174,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "defmacro!")) return self.checkDefmacro(scope, items, realized);
             if (std.mem.eql(u8, sym, "deftest")) return self.checkDeftest(scope, items, realized);
             if (std.mem.eql(u8, sym, "use-fixtures")) return self.checkUseFixtures(scope, items, realized);
+            if (std.mem.eql(u8, sym, "snapshot")) return self.checkSnapshot(scope, items, realized);
             if (std.mem.eql(u8, sym, "macroexpand")) return self.checkMacroexpand(scope, items, realized);
             if (std.mem.eql(u8, sym, "run-tests")) return;
         }
@@ -238,6 +239,10 @@ const Checker = struct {
     fn checkUseFixtures(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 2) return;
         try self.checkValue(scope, items[1], realized);
+    }
+
+    fn checkSnapshot(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        for (items[1..]) |arg| try self.checkValue(scope, arg, realized);
     }
 
     fn checkDef(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -501,6 +506,20 @@ test "checkForms understands load/require special forms" {
 test "checkForms understands use-fixtures special form" {
     const allocator = std.testing.allocator;
     const forms = try readAll(allocator, "(do (use-fixtures {:before-each (fn* [] 1)}) (deftest t (is true)))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands snapshot special form" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(do (deftest t (snapshot :answer 42)) (run-tests))");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
