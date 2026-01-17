@@ -19,6 +19,8 @@ const update_snapshots_binding_name = "__zsh_lisp_update_snapshots__";
 const snapshots_used_binding_name = "__zsh_lisp_snapshots_used__";
 const max_load_bytes = 16 * 1024 * 1024;
 
+threadlocal var active_exec_stub: ?[]const MapEntry = null;
+
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
     errdefer env.deinit();
@@ -78,6 +80,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "ns")) return evalNs(allocator, env, items);
     if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
     if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
+    if (isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
@@ -264,6 +267,23 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
 
     return .nil;
+}
+
+fn evalWithExecStub(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return errors.failExpectedArity("with-exec-stub", 2, null, items.len - 1);
+
+    var stubs_value = try eval(allocator, env, items[1]);
+    defer stubs_value.deinit(allocator);
+
+    const prev_stub = active_exec_stub;
+    active_exec_stub = switch (stubs_value) {
+        .map => |entries| entries,
+        .nil => null,
+        else => return error.ExpectedMap,
+    };
+    defer active_exec_stub = prev_stub;
+
+    return evalForms(allocator, env, items[2..]);
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -914,6 +934,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "ns") or
         isSymbol(value, "load") or
         isSymbol(value, "require") or
+        isSymbol(value, "with-exec-stub") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
         isSymbol(value, "snapshot") or
@@ -1492,6 +1513,20 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         else => {},
     }
 
+    if (active_exec_stub) |stubs| {
+        if (execStubValueFor(stubs, shell_mode, cmd_args)) |stub_value| {
+            return execFromStub(
+                allocator,
+                stub_value,
+                check_exit,
+                stdout_stream,
+                stderr_stream,
+                max_output_bytes,
+                cwd,
+            );
+        }
+    }
+
     const argv_len: usize = if (shell_mode) shell_prefix.len + cmd_args.len + 1 else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
@@ -1795,6 +1830,253 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (stderr_bytes) |buf| {
         if (stderr_str == null) allocator.free(buf);
     }
+
+    return .{ .map = entries };
+}
+
+fn execStubValueFor(stubs: []const MapEntry, shell_mode: bool, cmd_args: []const Value) ?Value {
+    var i = stubs.len;
+    while (i > 0) {
+        i -= 1;
+        if (execStubKeyMatches(shell_mode, cmd_args, stubs[i].key)) return stubs[i].value;
+    }
+    return null;
+}
+
+fn execStubKeyMatches(shell_mode: bool, cmd_args: []const Value, key: Value) bool {
+    const items = switch (key) {
+        .vector => |vec| vec,
+        .list => |list_items| list_items,
+        else => return false,
+    };
+
+    if (shell_mode) {
+        if (items.len != cmd_args.len + 1) return false;
+        switch (items[0]) {
+            .keyword => |kw| if (!std.mem.eql(u8, kw, "shell")) return false,
+            else => return false,
+        }
+        for (cmd_args, 0..) |arg, idx| {
+            const want = switch (arg) {
+                .string => |s| s,
+                else => return false,
+            };
+            const got = switch (items[idx + 1]) {
+                .string => |s| s,
+                else => return false,
+            };
+            if (!std.mem.eql(u8, got, want)) return false;
+        }
+        return true;
+    }
+
+    if (items.len != cmd_args.len) return false;
+    for (cmd_args, 0..) |arg, idx| {
+        const want = switch (arg) {
+            .string => |s| s,
+            else => return false,
+        };
+        const got = switch (items[idx]) {
+            .string => |s| s,
+            else => return false,
+        };
+        if (!std.mem.eql(u8, got, want)) return false;
+    }
+    return true;
+}
+
+fn stubOutputBytes(
+    allocator: std.mem.Allocator,
+    stub_entries: []const MapEntry,
+    text_key: []const u8,
+    b64_key: []const u8,
+    owned: *?[]u8,
+) anyerror![]const u8 {
+    if (mapKeywordOptionalString(stub_entries, b64_key)) |encoded| {
+        const decoded = base64DecodeAlloc(allocator, encoded) catch |err| switch (err) {
+            error.InvalidCharacter, error.InvalidPadding => return error.InvalidOptionValue,
+            else => return err,
+        };
+        owned.* = decoded;
+        return decoded;
+    }
+
+    if (mapKeywordOptionalString(stub_entries, text_key)) |s| return s;
+    return "";
+}
+
+fn appendExecStreamEntries(
+    allocator: std.mem.Allocator,
+    entries: []MapEntry,
+    count: *usize,
+    stream: ExecStream,
+    bytes: []const u8,
+    text_key: []const u8,
+    b64_key: []const u8,
+) anyerror!void {
+    if (stream == .capture) {
+        var key_text: Value = try keywordValue(allocator, text_key);
+        errdefer key_text.deinit(allocator);
+
+        var value_text: Value = .nil;
+        errdefer value_text.deinit(allocator);
+        if (std.unicode.utf8ValidateSlice(bytes)) {
+            value_text = .{ .string = try allocator.dupe(u8, bytes) };
+        }
+
+        entries[count.*] = .{ .key = key_text, .value = value_text };
+        key_text = .nil;
+        value_text = .nil;
+        count.* += 1;
+
+        var key_b64: Value = try keywordValue(allocator, b64_key);
+        errdefer key_b64.deinit(allocator);
+
+        var value_b64: Value = .{ .string = try base64Alloc(allocator, bytes) };
+        errdefer value_b64.deinit(allocator);
+
+        entries[count.*] = .{ .key = key_b64, .value = value_b64 };
+        key_b64 = .nil;
+        value_b64 = .nil;
+        count.* += 1;
+        return;
+    }
+
+    entries[count.*] = .{
+        .key = try keywordValue(allocator, text_key),
+        .value = .nil,
+    };
+    count.* += 1;
+
+    entries[count.*] = .{
+        .key = try keywordValue(allocator, b64_key),
+        .value = .nil,
+    };
+    count.* += 1;
+}
+
+fn execFromStub(
+    allocator: std.mem.Allocator,
+    stub_value: Value,
+    check_exit: bool,
+    stdout_stream: ExecStream,
+    stderr_stream: ExecStream,
+    max_output_bytes: usize,
+    cwd: ?[]const u8,
+) anyerror!Value {
+    const stub_entries = switch (stub_value) {
+        .map => |entries| entries,
+        else => return error.ExpectedMap,
+    };
+
+    const exit_i64 = mapKeywordOptionalInt(stub_entries, "exit") orelse 0;
+    if (exit_i64 < 0 or exit_i64 > 255) return error.InvalidOptionValue;
+    const exit_code: u8 = @intCast(exit_i64);
+
+    const signal_i64 = mapKeywordOptionalInt(stub_entries, "signal");
+    const signal_code: ?u32 = if (signal_i64) |sig| blk: {
+        if (sig < 0) return error.InvalidOptionValue;
+        break :blk std.math.cast(u32, sig) orelse return error.InvalidOptionValue;
+    } else null;
+
+    const duration_i64 = mapKeywordOptionalInt(stub_entries, "duration-ms") orelse 0;
+    if (duration_i64 < 0) return error.InvalidOptionValue;
+
+    var stdout_bytes_owned: ?[]u8 = null;
+    defer if (stdout_bytes_owned) |buf| allocator.free(buf);
+    const stdout_bytes = try stubOutputBytes(allocator, stub_entries, "out", "out-b64", &stdout_bytes_owned);
+
+    var stderr_bytes_owned: ?[]u8 = null;
+    defer if (stderr_bytes_owned) |buf| allocator.free(buf);
+    const stderr_bytes = try stubOutputBytes(allocator, stub_entries, "err", "err-b64", &stderr_bytes_owned);
+
+    const term: std.process.Child.Term = if (signal_code) |sig| .{ .Signal = @intCast(sig) } else .{ .Exited = exit_code };
+
+    if (check_exit) {
+        switch (term) {
+            .Exited => |code| if (code != 0) return errors.failExecNonZeroExit(term),
+            .Signal, .Stopped => return errors.failExecSignaled(term),
+            else => return errors.failExecFailed(term),
+        }
+    }
+
+    var stdout_file: std.fs.File = undefined;
+    var has_stdout_file = false;
+    defer if (has_stdout_file) stdout_file.close();
+
+    var stderr_file: std.fs.File = undefined;
+    var has_stderr_file = false;
+    defer if (has_stderr_file) stderr_file.close();
+
+    var stdout_redirect: ?ExecFileRedirect = null;
+    var stderr_redirect: ?ExecFileRedirect = null;
+
+    switch (stdout_stream) {
+        .file => |redirect| stdout_redirect = redirect,
+        else => {},
+    }
+    switch (stderr_stream) {
+        .file => |redirect| stderr_redirect = redirect,
+        else => {},
+    }
+
+    var shared_redirect_file = false;
+    if (stdout_redirect) |stdout_r| {
+        if (stderr_redirect) |stderr_r| {
+            shared_redirect_file = try redirectsShareFile(allocator, cwd, stdout_r, stderr_r);
+        }
+    }
+
+    if (stdout_redirect) |redirect| {
+        stdout_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+        has_stdout_file = true;
+        try stdout_file.writeAll(stdout_bytes);
+    }
+
+    if (stderr_redirect) |redirect| {
+        const file: *std.fs.File = if (shared_redirect_file) &stdout_file else &stderr_file;
+        if (!shared_redirect_file) {
+            stderr_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+            has_stderr_file = true;
+        }
+        try file.writeAll(stderr_bytes);
+    }
+
+    if (stdout_stream == .capture and stdout_bytes.len > max_output_bytes)
+        return errors.failStdoutStreamTooLong(max_output_bytes);
+    if (stderr_stream == .capture and stderr_bytes.len > max_output_bytes)
+        return errors.failStderrStreamTooLong(max_output_bytes);
+
+    const entries = try allocator.alloc(MapEntry, 7);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = execExitValue(term),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = execSignalValue(term),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "duration-ms"),
+        .value = .{ .integer = duration_i64 },
+    };
+    count += 1;
+
+    try appendExecStreamEntries(allocator, entries, &count, stdout_stream, stdout_bytes, "out", "out-b64");
+    try appendExecStreamEntries(allocator, entries, &count, stderr_stream, stderr_bytes, "err", "err-b64");
 
     return .{ .map = entries };
 }
@@ -3606,6 +3888,179 @@ test "exec supports :stdin option" {
     try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
     try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "out") orelse "");
     try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "with-exec-stub stubs exec by argv and restores after" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"ok\\n\"}} (exec \"/does/not/exist\"))",
+        );
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+        try std.testing.expect(mapKeywordOptionalInt(out.map, "signal") == null);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "duration-ms") orelse -1);
+        try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+        try std.testing.expectEqualStrings("b2sK", mapKeywordString(out.map, "out-b64") orelse "");
+    }
+
+    _ = evalOne(allocator, env, "(exec \"/does/not/exist\")") catch |err| {
+        try std.testing.expect(err == error.FileNotFound);
+        return;
+    };
+    try std.testing.expect(false);
+}
+
+test "with-exec-stub stubs exec :shell calls" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[:shell \"echo hi\"] {:exit 0 :out \"hi\\n\"}} (exec {:shell true} \"echo hi\"))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("hi\n", mapKeywordOptionalString(out.map, "out") orelse "");
+    try std.testing.expectEqualStrings("aGkK", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "with-exec-stub respects :check semantics" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    _ = evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 1}} (exec \"/does/not/exist\"))",
+    ) catch |err| {
+        try std.testing.expect(err == error.ExecNonZeroExit);
+        return;
+    };
+    try std.testing.expect(false);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 1}} (exec {:check false} \"/does/not/exist\"))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
+}
+
+test "with-exec-stub enforces :max-output-bytes only when capturing" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    _ = evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"hello\"}} (exec {:max-output-bytes 2} \"/does/not/exist\"))",
+    ) catch |err| {
+        try std.testing.expect(err == error.StdoutStreamTooLong);
+        return;
+    };
+    try std.testing.expect(false);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"hello\"}} (exec {:stdio :ignore :max-output-bytes 2} \"/does/not/exist\"))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+}
+
+test "with-exec-stub supports :stdout/:stderr file redirects" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const out_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "out.txt" });
+    defer allocator.free(out_path);
+    const both_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "both.txt" });
+    defer allocator.free(both_path);
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec-stub {{[\"/does/not/exist\"] {{:exit 0 :out \"hello\\n\"}}}} (exec {{:stdout {{:file \"{s}\"}}}} \"/does/not/exist\"))",
+            .{out_path},
+        );
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+        try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+        try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+        try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+
+        const contents = try tmp.dir.readFileAlloc(allocator, "out.txt", 16 * 1024);
+        defer allocator.free(contents);
+        try std.testing.expectEqualStrings("hello\n", contents);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec-stub {{[\"/does/not/exist\"] {{:exit 0 :out \"OUT\" :err \"ERR\"}}}} (exec {{:stdout {{:file \"{s}\"}} :stderr {{:file \"{s}\"}}}} \"/does/not/exist\"))",
+            .{ both_path, both_path },
+        );
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+        try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+
+        const contents = try tmp.dir.readFileAlloc(allocator, "both.txt", 16 * 1024);
+        defer allocator.free(contents);
+        try std.testing.expectEqualStrings("OUTERR", contents);
+    }
 }
 
 test "exec errors on non-zero exit by default" {

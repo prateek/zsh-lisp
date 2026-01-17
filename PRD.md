@@ -139,6 +139,7 @@ Must:
 - Status (prototype, 2026-01-17): Snapshot/golden tests supported via `(snapshot :key <expr>)` + `zsh-lisp test <file> --update-snapshots` (writes `__snapshots__/*.snap.zl`).
 - Status (prototype, 2026-01-17): GitHub Actions CI runs `zig fmt --check`, `zig build`, and `zig build test` (installs `zsh`).
 - Testable command execution with deterministic stubbing/mocking primitives.
+  - Status (prototype, 2026-01-17): Add `(with-exec-stub <map> ...)` to stub `(exec ...)` deterministically (supports `[:shell ...]` keys for `:shell true`; respects `:check`, `:max-output-bytes`, and stdout/stderr file redirects).
 - CI-friendly output (JUnit/JSON) and great diffs.
   - Status (prototype, 2026-01-17): `zsh-lisp test <file> --json` prints a machine-readable JSON summary (including failures).
   - Status (prototype, 2026-01-17): `zsh-lisp test <file> --junit` prints a JUnit XML report (including failures).
