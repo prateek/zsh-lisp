@@ -1,8 +1,12 @@
 const std = @import("std");
+const reader = @import("reader.zig");
+
+const SourceMap = reader.SourceMap;
 
 pub const ErrorContext = struct {
     err: ?anyerror = null,
     payload: Payload = .none,
+    trace: Trace = .{},
 };
 
 const Payload = union(enum) {
@@ -12,6 +16,28 @@ const Payload = union(enum) {
     exec_term: ExecTerm,
     stream_too_long: StreamTooLong,
     snapshot: SnapshotError,
+};
+
+const max_trace_frames = 32;
+
+const TraceFrame = struct {
+    label: ShortString = .{},
+    path: ShortString = .{},
+    line: usize = 0,
+    column: usize = 0,
+};
+
+const Trace = struct {
+    frames: [max_trace_frames]TraceFrame = [_]TraceFrame{.{}} ** max_trace_frames,
+    len: usize = 0,
+    truncated: bool = false,
+};
+
+pub const SourceContext = struct {
+    source_path: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    base_offset: usize = 0,
+    source_map: ?*SourceMap = null,
 };
 
 const ExpectedArity = struct {
@@ -64,9 +90,68 @@ const ShortString = struct {
 };
 
 threadlocal var last_context: ErrorContext = .{};
+threadlocal var active_source_context: SourceContext = .{};
+threadlocal var trace_stack: Trace = .{};
+
+pub fn setSourceContext(ctx: SourceContext) SourceContext {
+    const prev = active_source_context;
+    active_source_context = ctx;
+    return prev;
+}
 
 pub fn clearContext() void {
     last_context = .{};
+}
+
+pub fn pushTraceFrame(label: []const u8, token_for_span: ?[]const u8) bool {
+    if (trace_stack.len >= trace_stack.frames.len) {
+        trace_stack.truncated = true;
+        return false;
+    }
+
+    var frame = &trace_stack.frames[trace_stack.len];
+    frame.* = .{};
+    frame.label.set(label);
+
+    if (active_source_context.source_path) |path| frame.path.set(path);
+
+    if (token_for_span) |token| {
+        if (active_source_context.source_map) |source_map| {
+            if (source_map.get(.{ .ptr = @intFromPtr(token.ptr), .len = token.len })) |span| {
+                if (active_source_context.source) |source| {
+                    const loc = lineColumnFromByteIndex(source, active_source_context.base_offset + span.start);
+                    frame.line = loc.line;
+                    frame.column = loc.column;
+                }
+            }
+        }
+    }
+
+    trace_stack.len += 1;
+    return true;
+}
+
+pub fn propagateSpanForClone(allocator: std.mem.Allocator, original: []const u8, cloned: []const u8) void {
+    const source_map = active_source_context.source_map orelse return;
+    const span = source_map.get(.{ .ptr = @intFromPtr(original.ptr), .len = original.len }) orelse return;
+    source_map.put(allocator, .{ .ptr = @intFromPtr(cloned.ptr), .len = cloned.len }, span) catch {};
+}
+
+pub fn popTraceFrame() void {
+    if (trace_stack.len == 0) return;
+    trace_stack.len -= 1;
+    if (trace_stack.len == 0) trace_stack.truncated = false;
+}
+
+pub fn captureTraceIfEmpty() void {
+    if (last_context.trace.len != 0) return;
+    if (trace_stack.len == 0) return;
+
+    last_context.trace.truncated = trace_stack.truncated;
+    last_context.trace.len = trace_stack.len;
+    for (trace_stack.frames[0..trace_stack.len], 0..) |frame, i| {
+        last_context.trace.frames[i] = frame;
+    }
 }
 
 pub fn failUnboundSymbol(name: []const u8) anyerror {
@@ -199,9 +284,13 @@ fn setStreamTooLong(stream: Stream, max_output_bytes: usize, err: anyerror) void
 
 pub fn writeError(writer: anytype, err: anytype) !void {
     const err_any: anyerror = err;
-    defer if (last_context.err) |ctx_err| {
-        if (ctx_err == err_any) clearContext();
-    };
+    defer {
+        if (last_context.err) |ctx_err| {
+            if (ctx_err == err_any) clearContext();
+        } else if (last_context.trace.len > 0) {
+            clearContext();
+        }
+    }
 
     switch (err_any) {
         error.UnboundSymbol => {
@@ -322,6 +411,53 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         error.MacroExpansionLimit => try writer.writeAll("Error: Macro expansion limit exceeded\n"),
         else => try writer.print("Error: {s}\n", .{@errorName(err_any)}),
     }
+
+    if (last_context.trace.len > 0) {
+        try writer.writeAll("Stack trace:\n");
+        var idx = last_context.trace.len;
+        while (idx > 0) {
+            idx -= 1;
+            const frame = last_context.trace.frames[idx];
+            const label = frame.label.slice();
+            const has_path = frame.path.len > 0;
+            const has_loc = frame.line != 0 and frame.column != 0;
+            if (label.len == 0) continue;
+
+            if (has_path and has_loc) {
+                try writer.print("  at {s} ({s}:{d}:{d})\n", .{ label, frame.path.slice(), frame.line, frame.column });
+            } else if (has_loc) {
+                try writer.print("  at {s} (line {d}, column {d})\n", .{ label, frame.line, frame.column });
+            } else {
+                try writer.print("  at {s}\n", .{label});
+            }
+        }
+
+        if (last_context.trace.truncated) {
+            try writer.writeAll("  ... (truncated)\n");
+        }
+    }
+}
+
+const LineColumn = struct {
+    line: usize,
+    column: usize,
+};
+
+fn lineColumnFromByteIndex(text: []const u8, byte_index: usize) LineColumn {
+    var line: usize = 1;
+    var column: usize = 1;
+
+    const limit = @min(byte_index, text.len);
+    for (text[0..limit]) |ch| {
+        if (ch == '\n') {
+            line += 1;
+            column = 1;
+            continue;
+        }
+        column += 1;
+    }
+
+    return .{ .line = line, .column = column };
 }
 
 test "writeError includes unbound symbol name" {

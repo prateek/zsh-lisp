@@ -1,4 +1,5 @@
 const std = @import("std");
+const errors = @import("errors.zig");
 
 pub const MapEntry = struct {
     key: Value,
@@ -143,9 +144,21 @@ pub const Value = union(enum) {
             .boolean => |v| .{ .boolean = v },
             .integer => |v| .{ .integer = v },
             .float => |v| .{ .float = v },
-            .string => |buf| .{ .string = try allocator.dupe(u8, buf) },
-            .symbol => |buf| .{ .symbol = try allocator.dupe(u8, buf) },
-            .keyword => |buf| .{ .keyword = try allocator.dupe(u8, buf) },
+            .string => |buf| blk: {
+                const owned = try allocator.dupe(u8, buf);
+                errors.propagateSpanForClone(allocator, buf, owned);
+                break :blk .{ .string = owned };
+            },
+            .symbol => |buf| blk: {
+                const owned = try allocator.dupe(u8, buf);
+                errors.propagateSpanForClone(allocator, buf, owned);
+                break :blk .{ .symbol = owned };
+            },
+            .keyword => |buf| blk: {
+                const owned = try allocator.dupe(u8, buf);
+                errors.propagateSpanForClone(allocator, buf, owned);
+                break :blk .{ .keyword = owned };
+            },
             .list => |items| .{ .list = try cloneValues(allocator, items) },
             .vector => |items| .{ .vector = try cloneValues(allocator, items) },
             .map => |entries| .{ .map = try cloneEntries(allocator, entries) },

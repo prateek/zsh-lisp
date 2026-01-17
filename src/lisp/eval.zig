@@ -72,7 +72,12 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
-            const bound = try resolveSymbol(allocator, env, name) orelse return errors.failUnboundSymbol(name);
+            const bound = try resolveSymbol(allocator, env, name) orelse {
+                const pushed = errors.pushTraceFrame(name, name);
+                defer if (pushed) errors.popTraceFrame();
+                errdefer errors.captureTraceIfEmpty();
+                return errors.failUnboundSymbol(name);
+            };
             return try bound.clone(allocator);
         },
         .list => |items| try evalList(allocator, env, items),
@@ -84,6 +89,15 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
 
 fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len == 0) return .{ .list = try allocator.alloc(Value, 0) };
+
+    const head_token: ?[]const u8 = switch (items[0]) {
+        .symbol => |sym| sym,
+        else => null,
+    };
+    const head_label = head_token orelse "<call>";
+    const pushed = errors.pushTraceFrame(head_label, head_token);
+    defer if (pushed) errors.popTraceFrame();
+    errdefer errors.captureTraceIfEmpty();
 
     if (isSymbol(items[0], "quote")) return evalQuote(allocator, items);
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
@@ -194,7 +208,20 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
     defer allocator.free(source);
 
-    const forms = try @import("reader.zig").readAll(allocator, shebang.stripShebang(source));
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = try @import("reader.zig").readAllWithSourceMap(allocator, parts.rest);
+    defer parsed.source_map.deinit(allocator);
+    const prev_ctx = errors.setSourceContext(.{
+        .source_path = resolved_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = errors.setSourceContext(prev_ctx);
+
+    const forms = parsed.forms;
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
@@ -266,7 +293,20 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
     defer allocator.free(source);
 
-    const forms = try @import("reader.zig").readAll(allocator, shebang.stripShebang(source));
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = try @import("reader.zig").readAllWithSourceMap(allocator, parts.rest);
+    defer parsed.source_map.deinit(allocator);
+    const prev_ctx = errors.setSourceContext(.{
+        .source_path = resolved_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = errors.setSourceContext(prev_ctx);
+
+    const forms = parsed.forms;
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

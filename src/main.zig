@@ -338,7 +338,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    runProgram(allocator, shebang.stripShebang(source), path, script_args, stdout) catch |err| {
+    runProgram(allocator, source, path, script_args, stdout) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -515,10 +515,24 @@ fn runTestWithIo(
         return 1;
     };
 
-    const forms = zsh_lisp.lisp.readAll(allocator, shebang.stripShebang(source)) catch |err| {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
+    defer parsed.source_map.deinit(allocator);
+
+    const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = path_slice,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
+
+    const forms = parsed.forms;
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
@@ -3027,7 +3041,21 @@ fn runProgram(
         args_value = .nil;
     }
 
-    const forms = try zsh_lisp.lisp.readAll(allocator, source);
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest);
+    defer parsed.source_map.deinit(allocator);
+
+    const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = source_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
+
+    const forms = parsed.forms;
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
@@ -3813,7 +3841,18 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
 
             process: {
                 const input = buffer.items[buffer_consumed..];
-                var reader = zsh_lisp.lisp.Reader.init(input);
+                var source_map: zsh_lisp.lisp.SourceMap = .empty;
+                defer source_map.deinit(allocator);
+
+                const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+                    .source_path = null,
+                    .source = input,
+                    .base_offset = 0,
+                    .source_map = &source_map,
+                });
+                defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
+
+                var reader = zsh_lisp.lisp.Reader.initWithSourceMap(input, &source_map);
                 while (true) {
                     const form_start = reader.index;
                     const maybe_form = reader.readNext(allocator) catch |err| {
@@ -3917,6 +3956,26 @@ test "runProgram exposes script args via *args*" {
 
     try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, out.writer());
     try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", out.items);
+}
+
+test "runtime errors include stack trace with locations" {
+    const allocator = std.testing.allocator;
+
+    var stdout_out = std.array_list.Managed(u8).init(allocator);
+    defer stdout_out.deinit();
+
+    var err_out = std.array_list.Managed(u8).init(allocator);
+    defer err_out.deinit();
+
+    runProgram(allocator, "(do (foo))", null, &[_][]const u8{}, stdout_out.writer()) catch |err| {
+        try zsh_lisp.lisp.writeError(err_out.writer(), err);
+        try std.testing.expect(std.mem.indexOf(u8, err_out.items, "Stack trace:\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_out.items, "at do (line 1, column 2)\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_out.items, "at foo (line 1, column 6)\n") != null);
+        return;
+    };
+
+    try std.testing.expect(false);
 }
 
 test "formatSource prints canonical formatting" {
