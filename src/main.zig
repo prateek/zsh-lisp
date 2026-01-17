@@ -27,6 +27,7 @@ const help =
     \\  - `test --update-snapshots` updates snapshot files for `(snapshot :key <expr>)` assertions.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
+    \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
@@ -3762,6 +3763,92 @@ fn replCompactBuffer(buffer: *std.array_list.Managed(u8), consumed: *usize) void
     consumed.* = 0;
 }
 
+fn replInitInspectBindings(env: *zsh_lisp.lisp.Env) !void {
+    const names = [_][]const u8{ "*1*", "*2*", "*3*", "*e*" };
+    for (names) |name| {
+        try env.setOwned(name, .nil);
+    }
+}
+
+fn replRememberValue(allocator: std.mem.Allocator, env: *zsh_lisp.lisp.Env, value: zsh_lisp.lisp.Value) void {
+    var v1 = value;
+    const old1 = env.replaceOwned("*1*", v1) catch {
+        v1.deinit(allocator);
+        return;
+    };
+
+    var v2 = old1;
+    const old2 = env.replaceOwned("*2*", v2) catch {
+        v2.deinit(allocator);
+        return;
+    };
+
+    var v3 = old2;
+    const old3 = env.replaceOwned("*3*", v3) catch {
+        v3.deinit(allocator);
+        return;
+    };
+
+    var dropped = old3;
+    dropped.deinit(allocator);
+}
+
+fn replErrorMessageOwned(allocator: std.mem.Allocator, err: anytype) ![]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    const writer = out.writer();
+    zsh_lisp.lisp.writeError(writer, err) catch try writer.print("Error: {s}\n", .{@errorName(err)});
+
+    return out.toOwnedSlice();
+}
+
+fn replErrorValueOwned(allocator: std.mem.Allocator, err_name: []const u8, message: []u8) !zsh_lisp.lisp.Value {
+    var owned_message: ?[]u8 = message;
+    errdefer if (owned_message) |buf| allocator.free(buf);
+
+    var entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 2);
+    errdefer {
+        for (entries) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+    for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+
+    entries[0].key = .{ .keyword = try allocator.dupe(u8, "error") };
+    entries[0].value = .{ .string = try allocator.dupe(u8, err_name) };
+    entries[1].key = .{ .keyword = try allocator.dupe(u8, "message") };
+    entries[1].value = .{ .string = owned_message.? };
+    owned_message = null;
+
+    return .{ .map = entries };
+}
+
+fn replRememberError(allocator: std.mem.Allocator, env: *zsh_lisp.lisp.Env, stderr: *std.io.Writer, err: anytype) void {
+    const err_name = @errorName(err);
+
+    const message = replErrorMessageOwned(allocator, err) catch {
+        stderr.print("Error: {s}\n", .{err_name}) catch {};
+        stderr.flush() catch {};
+        return;
+    };
+
+    stderr.writeAll(message) catch {};
+    stderr.flush() catch {};
+
+    const err_value = replErrorValueOwned(allocator, err_name, message) catch return;
+    const old = env.replaceOwned("*e*", err_value) catch {
+        var tmp = err_value;
+        tmp.deinit(allocator);
+        return;
+    };
+
+    var dropped = old;
+    dropped.deinit(allocator);
+}
+
 const ReplLine = union(enum) {
     eof,
     interrupt,
@@ -4174,6 +4261,8 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
 
+    replInitInspectBindings(env) catch return 1;
+
     const stdin = std.fs.File.stdin();
     const is_tty = stdin.isTty();
 
@@ -4291,7 +4380,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
                             break :process;
                         }
 
-                        writeReplError(stderr, err);
+                        replRememberError(allocator, env, stderr, err);
                         replResetBuffer(&buffer, &buffer_consumed);
                         break :process;
                     };
@@ -4306,7 +4395,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
                     defer form.deinit(allocator);
 
                     var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
-                        writeReplError(stderr, err);
+                        replRememberError(allocator, env, stderr, err);
                         continue;
                     };
                     defer out.deinit(allocator);
@@ -4314,6 +4403,9 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
                     zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
                     stdout.writeByte('\n') catch return 1;
                     stdout.flush() catch return 1;
+
+                    replRememberValue(allocator, env, out);
+                    out = .nil;
                 }
             }
         }
@@ -4941,6 +5033,81 @@ test "stripShebang removes the first line when present" {
     ;
     const stripped = shebang.stripShebang(source);
     try std.testing.expectEqualStrings("(+ 1 2)", stripped);
+}
+
+test "repl remembers last values and last error" {
+    const allocator = std.testing.allocator;
+
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    try replInitInspectBindings(env);
+
+    replRememberValue(allocator, env, .{ .integer = 1 });
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*1*") orelse return error.TestExpectedEqual, .{ .integer = 1 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*2*") orelse return error.TestExpectedEqual, .nil));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*3*") orelse return error.TestExpectedEqual, .nil));
+
+    replRememberValue(allocator, env, .{ .integer = 2 });
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*1*") orelse return error.TestExpectedEqual, .{ .integer = 2 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*2*") orelse return error.TestExpectedEqual, .{ .integer = 1 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*3*") orelse return error.TestExpectedEqual, .nil));
+
+    replRememberValue(allocator, env, .{ .integer = 3 });
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*1*") orelse return error.TestExpectedEqual, .{ .integer = 3 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*2*") orelse return error.TestExpectedEqual, .{ .integer = 2 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*3*") orelse return error.TestExpectedEqual, .{ .integer = 1 }));
+
+    replRememberValue(allocator, env, .{ .integer = 4 });
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*1*") orelse return error.TestExpectedEqual, .{ .integer = 4 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*2*") orelse return error.TestExpectedEqual, .{ .integer = 3 }));
+    try std.testing.expect(zsh_lisp.lisp.Value.eql(env.get("*3*") orelse return error.TestExpectedEqual, .{ .integer = 2 }));
+
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const symbol_name = try allocator.dupe(u8, "nope");
+    var form: zsh_lisp.lisp.Value = .{ .symbol = symbol_name };
+    defer form.deinit(allocator);
+
+    _ = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
+        replRememberError(allocator, env, &stderr_alloc.writer, err);
+        const e_value = env.get("*e*") orelse return error.TestExpectedEqual;
+
+        const map_entries = switch (e_value) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+
+        var err_name: ?[]const u8 = null;
+        var message: ?[]const u8 = null;
+
+        for (map_entries) |entry| {
+            const key = switch (entry.key) {
+                .keyword => |k| k,
+                else => continue,
+            };
+            if (std.mem.eql(u8, key, "error")) {
+                err_name = switch (entry.value) {
+                    .string => |s| s,
+                    else => null,
+                };
+            } else if (std.mem.eql(u8, key, "message")) {
+                message = switch (entry.value) {
+                    .string => |s| s,
+                    else => null,
+                };
+            }
+        }
+
+        try std.testing.expectEqualStrings("UnboundSymbol", err_name orelse return error.TestExpectedEqual);
+        const msg = message orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "Unbound symbol") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Unbound symbol") != null);
+        return;
+    };
+
+    return error.TestExpectedEqual;
 }
 
 test "replReadNeedsMoreInput treats incomplete forms as continuations" {

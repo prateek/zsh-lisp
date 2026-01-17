@@ -79,6 +79,23 @@ pub const Env = struct {
         try self.bindings.put(self.allocator, key, value);
     }
 
+    /// Like `setOwned`, but returns the previous value (caller owns it and must `deinit` it with this Env's allocator).
+    pub fn replaceOwned(self: *Env, name: []const u8, value: Value) !Value {
+        if (self.bindings.getEntry(name)) |entry| {
+            const old = entry.value_ptr.*;
+            entry.value_ptr.* = value;
+            return old;
+        }
+
+        var owned = value;
+        errdefer owned.deinit(self.allocator);
+
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try self.bindings.put(self.allocator, key, owned);
+        return .nil;
+    }
+
     fn clearBindings(self: *Env) void {
         var it = self.bindings.iterator();
         while (it.next()) |entry| {

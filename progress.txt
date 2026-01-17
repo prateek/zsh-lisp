@@ -59,3 +59,4 @@
 2026-01-17 18:40 Add `:shell-rc` / `--shell-rc` to `exec` shell mode to optionally load zsh startup files + tests
 2026-01-17 19:03 Add `:shell-bin` / `--shell-bin` to override the shell executable for `exec {:shell true}` / `exec --shell` + tests
 2026-01-17 19:26 Add `ShellBackend` + `ZshBackend` abstraction; centralize shell-mode `exec` argv construction (CLI + Lisp) + tests
+2026-01-17 19:49 REPL remembers `*1*`/`*2*`/`*3*` last values and `*e*` last error (inspectable) + tests

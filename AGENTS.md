@@ -44,6 +44,8 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Formatter prints to stdout; for in-place formatting: `zsh-lisp fmt <file> > <file>.tmp && mv <file>.tmp <file>` (don’t redirect to the same file).
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
+- Zig 0.15 treats unused function parameters as an error; remove them or rename to `_`.
+- `Env.replaceOwned(name, value)` replaces a binding without cloning and returns the previous `Value` (caller must `deinit` it).
 - Zig: if you need `errdefer value.deinit(allocator)`, the value must be `var` (since `deinit` takes `*Value`).
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
 - Zig 0.15: if you hit `comptime-only type 'comptime_int' depends on runtime control flow`, cast `if` branches to a runtime int type (e.g. `const n: usize = if (cond) 2 else 0`).
