@@ -23,6 +23,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.
 - LSP diagnostics locate spans via `SourceMap` using the token slice pointer/len; set `diag.symbol` to an existing token slice (not a constant string) so it can be mapped.
 - When adding a new special form: update `evalList` + `isSpecialFormHead` (`src/lisp/eval.zig`) and teach the checker (`src/lisp/check.zig`) so `check`/LSP don’t flag it as unbound.
+- When adding a new special form: also update LSP completion/hover lists in `src/main.zig` (`addStaticCompletionCandidates`, `staticHoverMarkdownForSymbol`) so editors can discover it.
 - Zsh: `status` is a read-only special parameter; avoid `status=...` in `--shell` snippets/tests (use `st`/`code` instead).
 - Lisp can run zsh commandlines: `(exec {:shell true} "echo hello | sed 's/hello/world/'")`
 - `exec` capture is capped by default; override with `zig build run -- exec --max-output-bytes 2000000 -- <cmd> ...` or `(exec {:max-output-bytes 2000000} <cmd> ...)`.

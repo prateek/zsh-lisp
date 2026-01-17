@@ -19,6 +19,13 @@ const update_snapshots_binding_name = "__zsh_lisp_update_snapshots__";
 const snapshots_used_binding_name = "__zsh_lisp_snapshots_used__";
 const max_load_bytes = 16 * 1024 * 1024;
 
+const ExecContext = struct {
+    cwd: ?[]const u8 = null,
+    env_entries: ?[]const MapEntry = null,
+    prev: ?*const ExecContext = null,
+};
+
+threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
@@ -81,6 +88,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
     if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
     if (isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
+    if (isSymbol(items[0], "with-exec")) return evalWithExec(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
@@ -282,6 +290,51 @@ fn evalWithExecStub(allocator: std.mem.Allocator, env: *Env, items: []const Valu
         else => return error.ExpectedMap,
     };
     defer active_exec_stub = prev_stub;
+
+    return evalForms(allocator, env, items[2..]);
+}
+
+fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return errors.failExpectedArity("with-exec", 2, null, items.len - 1);
+
+    var opts_value = try eval(allocator, env, items[1]);
+    defer opts_value.deinit(allocator);
+
+    const opts_entries = switch (opts_value) {
+        .map => |entries| entries,
+        .nil => &[_]MapEntry{},
+        else => return error.ExpectedMap,
+    };
+
+    const prev = active_exec_context;
+    var ctx: ExecContext = .{ .prev = prev };
+    for (opts_entries) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => return error.ExpectedKeyword,
+        };
+
+        if (std.mem.eql(u8, key, "cwd")) {
+            ctx.cwd = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "env")) {
+            ctx.env_entries = switch (entry.value) {
+                .map => |entries| entries,
+                else => return error.ExpectedMap,
+            };
+            continue;
+        }
+
+        return error.UnknownOption;
+    }
+
+    active_exec_context = &ctx;
+    defer active_exec_context = prev;
 
     return evalForms(allocator, env, items[2..]);
 }
@@ -935,6 +988,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "load") or
         isSymbol(value, "require") or
         isSymbol(value, "with-exec-stub") or
+        isSymbol(value, "with-exec") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
         isSymbol(value, "snapshot") or
@@ -1471,10 +1525,44 @@ fn redirectsShareFile(
     return std.mem.eql(u8, stdout_path, stderr_path);
 }
 
+fn activeExecCwd() ?[]const u8 {
+    var ctx = active_exec_context;
+    while (ctx) |node| {
+        if (node.cwd) |cwd| return cwd;
+        ctx = node.prev;
+    }
+    return null;
+}
+
+fn applyExecContextEnv(
+    allocator: std.mem.Allocator,
+    ctx: ?*const ExecContext,
+    env_map: *std.process.EnvMap,
+    has_env_map: *bool,
+) anyerror!void {
+    const node = ctx orelse return;
+    try applyExecContextEnv(allocator, node.prev, env_map, has_env_map);
+
+    const entries = node.env_entries orelse return;
+    if (!has_env_map.*) {
+        env_map.* = try std.process.getEnvMap(allocator);
+        has_env_map.* = true;
+    }
+
+    for (entries) |entry| {
+        const env_key = try envKeySlice(entry.key);
+        const env_value = switch (entry.value) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+        try env_map.put(env_key, env_value);
+    }
+}
+
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (args.len == 0) return errors.failExpectedArity("exec", 1, null, args.len);
 
-    var cwd: ?[]const u8 = null;
+    var cwd: ?[]const u8 = activeExecCwd();
     var shell_mode = false;
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
@@ -1489,6 +1577,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var env_map: std.process.EnvMap = undefined;
     var has_env_map = false;
     defer if (has_env_map) env_map.deinit();
+    try applyExecContextEnv(allocator, active_exec_context, &env_map, &has_env_map);
 
     var cmd_args: []const Value = args;
     switch (args[0]) {
@@ -2281,7 +2370,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (builtin_mod.single_threaded) return error.PipelineUnsupported;
     if (args.len < 2) return errors.failExpectedArity("pipe", 2, null, args.len);
 
-    var cwd: ?[]const u8 = null;
+    var cwd: ?[]const u8 = activeExecCwd();
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
@@ -2293,6 +2382,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var env_map: std.process.EnvMap = undefined;
     var has_env_map = false;
     defer if (has_env_map) env_map.deinit();
+    try applyExecContextEnv(allocator, active_exec_context, &env_map, &has_env_map);
 
     var cmd_args: []const Value = args;
     switch (args[0]) {
@@ -4153,6 +4243,63 @@ test "exec supports :cwd option" {
 
     try std.testing.expect(std.meta.activeTag(out) == .map);
     try std.testing.expectEqualStrings(expected, mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "with-exec scopes :cwd and :env for exec and pipe" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+
+    const expected_exec_out = try std.fmt.allocPrint(allocator, "{s}\nbar\n", .{cwd_abs});
+    defer allocator.free(expected_exec_out);
+
+    const exec_input = try std.fmt.allocPrint(
+        allocator,
+        "(with-exec {{:cwd \"{s}\" :env {{:ZSH_LISP_TEST_FOO \"bar\"}}}} (exec \"/bin/sh\" \"-c\" \"pwd; echo \\\"$ZSH_LISP_TEST_FOO\\\"\"))",
+        .{cwd_abs},
+    );
+    defer allocator.free(exec_input);
+
+    var exec_out = try evalOne(allocator, env, exec_input);
+    defer exec_out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(exec_out) == .map);
+    try std.testing.expectEqualStrings(expected_exec_out, mapKeywordOptionalString(exec_out.map, "out") orelse "");
+
+    const pipe_input = try std.fmt.allocPrint(
+        allocator,
+        "(with-exec {{:cwd \"{s}\"}} (pipe [\"/bin/pwd\"] [\"/bin/cat\"]))",
+        .{cwd_abs},
+    );
+    defer allocator.free(pipe_input);
+
+    var pipe_out = try evalOne(allocator, env, pipe_input);
+    defer pipe_out.deinit(allocator);
+
+    const expected_pipe_out = try std.fmt.allocPrint(allocator, "{s}\n", .{cwd_abs});
+    defer allocator.free(expected_pipe_out);
+
+    try std.testing.expect(std.meta.activeTag(pipe_out) == .map);
+    try std.testing.expectEqualStrings(expected_pipe_out, mapKeywordOptionalString(pipe_out.map, "out") orelse "");
+
+    var override_out = try evalOne(
+        allocator,
+        env,
+        "(with-exec {:env {:ZSH_LISP_TEST_FOO \"bar\"}} (exec {:env {:ZSH_LISP_TEST_FOO \"baz\"}} \"/bin/sh\" \"-c\" \"echo \\\"$ZSH_LISP_TEST_FOO\\\"\"))",
+    );
+    defer override_out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(override_out) == .map);
+    try std.testing.expectEqualStrings("baz\n", mapKeywordOptionalString(override_out.map, "out") orelse "");
 }
 
 test "exec supports :env option" {

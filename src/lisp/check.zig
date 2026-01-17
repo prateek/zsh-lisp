@@ -174,6 +174,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "load")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "require")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec-stub")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "with-exec")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
             if (std.mem.eql(u8, sym, "let*")) return self.checkLet(scope, items, realized);
             if (std.mem.eql(u8, sym, "fn*")) return self.checkFn(scope, items, realized, .delayed);
@@ -656,6 +657,20 @@ test "checkForms understands with-exec-stub special form" {
         allocator,
         "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"ok\\n\"}} (exec \"/does/not/exist\"))",
     );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands with-exec special form" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(with-exec {:cwd \"/tmp\"} (exec \"/bin/echo\" \"hi\"))");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

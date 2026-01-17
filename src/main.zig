@@ -1560,6 +1560,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.";
     if (std.mem.eql(u8, name, "load")) return "`load` — evaluate a file.";
     if (std.mem.eql(u8, name, "require")) return "`require` — load a file once (by canonical path).";
+    if (std.mem.eql(u8, name, "with-exec")) return "`with-exec` — scope default `:cwd`/`:env` for nested `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "def!")) return "`def!` — define a var in the current namespace.";
     if (std.mem.eql(u8, name, "let*")) return "`let*` — bind locals.";
     if (std.mem.eql(u8, name, "fn*")) return "`fn*` — create a function.";
@@ -1574,8 +1575,8 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 }
 
 fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`.";
-    if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`.";
+    if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`/`pipe` (or default via `with-exec`).";
+    if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`).";
     if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via `zsh -f -o pipefail -c`.";
     if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
     if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`.";
@@ -1982,6 +1983,7 @@ fn addStaticCompletionCandidates(
         "ns",
         "load",
         "require",
+        "with-exec",
         "def!",
         "let*",
         "fn*",
