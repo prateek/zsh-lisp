@@ -15,6 +15,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Toolchain: Zig >= 0.15.2 (see `.minimum_zig_version` in `build.zig.zon`)
 - Build: `zig build` (outputs `zig-out/bin/zsh-lisp`)
 - Test: `zig build test`
+- Dist (release artifacts): `zig build dist` (writes `zig-out/dist/<target>/zsh-lisp[.exe]`)
 - CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
@@ -55,6 +56,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig JSON: `std.json.Stringify.value(...)` expects a `*std.Io.Writer`; for test capture use `var out = std.io.Writer.Allocating.init(allocator); defer out.deinit();` then pass `&out.writer` and assert on `out.written()`.
 - LSP JSON: when a response needs runtime/dynamic object keys (e.g. `WorkspaceEdit.changes` mapping `uri` → edits), implement `jsonStringify` and call `jws.objectField(uri)` instead of building `std.json.Value`.
 - Zig modules: if you see `file exists in modules 'root' and 'zsh_lisp'`, you’re importing the same file by path from both `src/main.zig` and the `zsh_lisp` module; export shared helpers from `src/root.zig` and reference them via `zsh_lisp.<helper>` in `src/main.zig`.
+- Windows cross-compilation: `std.posix.Sigaction` is `void`; gate `std.posix.*` usage with `if (builtin.os.tag != .windows)`.
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).

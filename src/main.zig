@@ -4278,23 +4278,25 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     if (is_tty) raw_mode = TerminalRawMode.enable(stdin.handle) catch null;
     defer if (raw_mode) |mode| mode.disable();
 
-    var old_sigint: ?std.posix.Sigaction = null;
-    if (raw_mode != null) {
-        const sigint: u8 = @intCast(std.posix.SIG.INT);
-        var act: std.posix.Sigaction = .{
-            .handler = .{ .handler = sigintHandler },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
+    if (builtin.os.tag != .windows) {
+        var old_sigint: ?std.posix.Sigaction = null;
+        if (raw_mode != null) {
+            const sigint: u8 = @intCast(std.posix.SIG.INT);
+            var act: std.posix.Sigaction = .{
+                .handler = .{ .handler = sigintHandler },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            var old: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sigint, &act, &old);
+            old_sigint = old;
+        }
+        defer if (old_sigint) |old| {
+            const sigint: u8 = @intCast(std.posix.SIG.INT);
+            var restore = old;
+            std.posix.sigaction(sigint, &restore, null);
         };
-        var old: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sigint, &act, &old);
-        old_sigint = old;
     }
-    defer if (old_sigint) |old| {
-        const sigint: u8 = @intCast(std.posix.SIG.INT);
-        var restore = old;
-        std.posix.sigaction(sigint, &restore, null);
-    };
 
     var history = if (is_tty) History.init(allocator) else History.initDisabled(allocator);
     defer history.deinit();
