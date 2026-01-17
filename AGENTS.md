@@ -27,10 +27,12 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Focus Lisp tests: `zig build run -- test <file> --filter <substring>`
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
+- Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).
+- When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.
 - Reader nuance: `error.MapMissingValue` can mean **EOF** *or* “next char is `}`”; for REPL multi-line continuation, treat it as incomplete only when `reader.index >= input.len`.
 - Progress log timestamps use UTC: `date -u '+%Y-%m-%d %H:%M'`

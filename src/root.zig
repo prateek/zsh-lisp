@@ -8,6 +8,7 @@ pub const ExecOptions = struct {
     max_output_bytes: usize = 1024 * 1024,
     cwd: ?[]const u8 = null,
     env_map: ?*const std.process.EnvMap = null,
+    stdin: ?[]const u8 = null,
 };
 
 pub const ExecResult = struct {
@@ -41,21 +42,90 @@ pub fn exec(allocator: std.mem.Allocator, argv: []const []const u8, options: Exe
     if (argv.len == 0) return error.EmptyArgv;
 
     var timer = try std.time.Timer.start();
-    const run_result = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = argv,
-        .cwd = options.cwd,
-        .env_map = options.env_map,
-        .max_output_bytes = options.max_output_bytes,
-    });
+    if (options.stdin == null) {
+        const run_result = try std.process.Child.run(.{
+            .allocator = allocator,
+            .argv = argv,
+            .cwd = options.cwd,
+            .env_map = options.env_map,
+            .max_output_bytes = options.max_output_bytes,
+        });
+
+        return .{
+            .term = run_result.term,
+            .stdout = run_result.stdout,
+            .stderr = run_result.stderr,
+            .duration_ms = timer.read() / std.time.ns_per_ms,
+        };
+    }
+
+    if (builtin.single_threaded) return error.StdinUnsupported;
+
+    var stdout: std.ArrayList(u8) = .empty;
+    defer stdout.deinit(allocator);
+
+    var stderr: std.ArrayList(u8) = .empty;
+    defer stderr.deinit(allocator);
+
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    child.cwd = options.cwd;
+    child.env_map = options.env_map;
+
+    try child.spawn();
+
+    var stdin_thread_joined = false;
+    var has_stdin_thread = false;
+    var stdin_thread: std.Thread = undefined;
+    var stdin_writer: StdinWriter = undefined;
+
+    errdefer {
+        _ = child.kill() catch {};
+        if (has_stdin_thread and !stdin_thread_joined) stdin_thread.join();
+        _ = child.wait() catch {};
+    }
+
+    var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
+    child.stdin = null;
+    errdefer stdin_file.close();
+
+    stdin_writer = .{
+        .file = stdin_file,
+        .bytes = options.stdin.?,
+    };
+
+    stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+    has_stdin_thread = true;
+
+    try child.collectOutput(allocator, &stdout, &stderr, options.max_output_bytes);
+
+    stdin_thread.join();
+    stdin_thread_joined = true;
+
+    if (stdin_writer.err) |err| return err;
 
     return .{
-        .term = run_result.term,
-        .stdout = run_result.stdout,
-        .stderr = run_result.stderr,
+        .term = try child.wait(),
+        .stdout = try stdout.toOwnedSlice(allocator),
+        .stderr = try stderr.toOwnedSlice(allocator),
         .duration_ms = timer.read() / std.time.ns_per_ms,
     };
 }
+
+const StdinWriter = struct {
+    file: std.fs.File,
+    bytes: []const u8,
+    err: ?anyerror = null,
+
+    fn threadMain(self: *StdinWriter) void {
+        self.file.writeAll(self.bytes) catch |err| {
+            if (err != error.BrokenPipe) self.err = err;
+        };
+        self.file.close();
+    }
+};
 
 test "exec captures stdout and exit status" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -72,6 +142,25 @@ test "exec captures stdout and exit status" {
     try std.testing.expect(result.signal() == null);
     try std.testing.expect(std.mem.eql(u8, result.stdout, "hello\n"));
     try std.testing.expectEqualSlices(u8, "", result.stderr);
+}
+
+test "exec writes stdin when provided" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var result = try exec(
+        allocator,
+        &[_][]const u8{"/bin/cat"},
+        .{
+            .max_output_bytes = 16 * 1024,
+            .stdin = "hello\n",
+        },
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?u8, 0), result.exitCode());
+    try std.testing.expectEqualStrings("hello\n", result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
 }
 
 test "exec errors when stdout exceeds max_output_bytes" {

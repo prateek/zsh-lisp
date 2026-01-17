@@ -6,8 +6,8 @@ const help =
     \\zsh-lisp (prototype)
     \\
     \\Usage:
-    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] -- <cmd> [args...]
-    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] -- <cmdline> [args...]
+    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmd> [args...]
+    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
@@ -98,6 +98,9 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
+    var stdin_owned: ?[]u8 = null;
+    defer if (stdin_owned) |buf| allocator.free(buf);
+
     var i: usize = 2;
     while (i < args_z.len) {
         const arg = argSlice(args_z[i]);
@@ -115,6 +118,29 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
             if (i >= args_z.len) return usageError();
             exec_options.max_output_bytes = std.fmt.parseInt(usize, argSlice(args_z[i]), 10) catch return usageError();
             if (exec_options.max_output_bytes == 0) return usageError();
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stdin")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            if (exec_options.stdin != null) return usageError();
+            exec_options.stdin = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stdin-b64")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            if (exec_options.stdin != null) return usageError();
+            stdin_owned = base64DecodeAlloc(allocator, argSlice(args_z[i])) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    writeJsonError(stdout, "OutOfMemory") catch {};
+                    return 1;
+                },
+                else => return usageError(),
+            };
+            exec_options.stdin = stdin_owned.?;
             i += 1;
             continue;
         }
@@ -1189,6 +1215,15 @@ fn base64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const size = encoder.calcSize(bytes.len);
     const buf = try allocator.alloc(u8, size);
     _ = encoder.encode(buf, bytes);
+    return buf;
+}
+
+fn base64DecodeAlloc(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const decoded_size = try decoder.calcSizeForSlice(encoded);
+    const buf = try allocator.alloc(u8, decoded_size);
+    errdefer allocator.free(buf);
+    try decoder.decode(buf, encoded);
     return buf;
 }
 

@@ -1,3 +1,4 @@
+const builtin_mod = @import("builtin");
 const std = @import("std");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
@@ -574,6 +575,9 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var check_exit = true;
     var stdio: ExecStdio = .capture;
     var max_output_bytes: usize = 1024 * 1024;
+    var stdin_bytes: ?[]const u8 = null;
+    var stdin_owned: ?[]u8 = null;
+    defer if (stdin_owned) |buf| allocator.free(buf);
     const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
@@ -586,7 +590,19 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .map => |options| {
             cmd_args = args[1..];
             if (cmd_args.len == 0) return error.ExpectedArity;
-            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &stdio, &max_output_bytes, &env_map, &has_env_map);
+            try applyExecOptions(
+                allocator,
+                options,
+                &cwd,
+                &shell_mode,
+                &check_exit,
+                &stdio,
+                &max_output_bytes,
+                &stdin_bytes,
+                &stdin_owned,
+                &env_map,
+                &has_env_map,
+            );
         },
         else => {},
     }
@@ -621,14 +637,31 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     if (stdio != .capture) {
         var child = std.process.Child.init(argv, allocator);
-        const stream_behavior: std.process.Child.StdIo = if (stdio == .inherit) .Inherit else .Ignore;
+        const stdio_behavior: std.process.Child.StdIo = if (stdio == .inherit) .Inherit else .Ignore;
+        const stdin_behavior: std.process.Child.StdIo = if (stdin_bytes != null) .Pipe else stdio_behavior;
         child.cwd = cwd;
         child.env_map = if (has_env_map) &env_map else null;
-        child.stdin_behavior = stream_behavior;
-        child.stdout_behavior = stream_behavior;
-        child.stderr_behavior = stream_behavior;
+        child.stdin_behavior = stdin_behavior;
+        child.stdout_behavior = stdio_behavior;
+        child.stderr_behavior = stdio_behavior;
 
-        const term = try child.spawnAndWait();
+        try child.spawn();
+        errdefer {
+            _ = child.kill() catch {};
+            _ = child.wait() catch {};
+        }
+
+        if (stdin_bytes) |bytes| {
+            if (child.stdin) |*stdin_file| {
+                stdin_file.writeAll(bytes) catch |err| {
+                    if (err != error.BrokenPipe) return err;
+                };
+                stdin_file.close();
+                child.stdin = null;
+            }
+        }
+
+        const term = try child.wait();
         const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
         if (check_exit) {
@@ -696,21 +729,63 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         return .{ .map = entries };
     }
 
-    const run_result = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = argv,
-        .cwd = cwd,
-        .env_map = if (has_env_map) &env_map else null,
-        .max_output_bytes = max_output_bytes,
-    });
+    var stdout: std.ArrayList(u8) = .empty;
+    defer stdout.deinit(allocator);
+    var stderr: std.ArrayList(u8) = .empty;
+    defer stderr.deinit(allocator);
 
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = if (stdin_bytes != null) .Pipe else .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    child.cwd = cwd;
+    child.env_map = if (has_env_map) &env_map else null;
+
+    try child.spawn();
+
+    var has_stdin_thread = false;
+    var stdin_thread_joined = false;
+    var stdin_thread: std.Thread = undefined;
+    var stdin_writer: StdinWriter = undefined;
+
+    errdefer {
+        _ = child.kill() catch {};
+        if (has_stdin_thread and !stdin_thread_joined) stdin_thread.join();
+        _ = child.wait() catch {};
+    }
+
+    if (stdin_bytes) |bytes| {
+        if (builtin_mod.single_threaded) return error.StdinUnsupported;
+
+        var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
+        child.stdin = null;
+        errdefer stdin_file.close();
+
+        stdin_writer = .{
+            .file = stdin_file,
+            .bytes = bytes,
+        };
+
+        stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+        has_stdin_thread = true;
+    }
+
+    try child.collectOutput(allocator, &stdout, &stderr, max_output_bytes);
+
+    if (has_stdin_thread) {
+        stdin_thread.join();
+        stdin_thread_joined = true;
+        if (stdin_writer.err) |err| return err;
+    }
+
+    const term = try child.wait();
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
-    const stdout_bytes = run_result.stdout;
-    const stderr_bytes = run_result.stderr;
+    const stdout_bytes = try stdout.toOwnedSlice(allocator);
+    const stderr_bytes = try stderr.toOwnedSlice(allocator);
 
     if (check_exit) {
-        const exec_err: ?anyerror = switch (run_result.term) {
+        const exec_err: ?anyerror = switch (term) {
             .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
             .Signal, .Stopped => error.ExecSignaled,
             else => error.ExecFailed,
@@ -748,13 +823,13 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     entries[count] = .{
         .key = try keywordValue(allocator, "exit"),
-        .value = execExitValue(run_result.term),
+        .value = execExitValue(term),
     };
     count += 1;
 
     entries[count] = .{
         .key = try keywordValue(allocator, "signal"),
-        .value = execSignalValue(run_result.term),
+        .value = execSignalValue(term),
     };
     count += 1;
 
@@ -808,6 +883,8 @@ fn applyExecOptions(
     check_exit: *bool,
     stdio: *ExecStdio,
     max_output_bytes: *usize,
+    stdin_bytes: *?[]const u8,
+    stdin_owned: *?[]u8,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
@@ -857,6 +934,37 @@ fn applyExecOptions(
             continue;
         }
 
+        if (std.mem.eql(u8, key, "stdin")) {
+            if (stdin_owned.*) |buf| {
+                allocator.free(buf);
+                stdin_owned.* = null;
+            }
+
+            stdin_bytes.* = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdin-b64")) {
+            if (stdin_owned.*) |buf| allocator.free(buf);
+            stdin_owned.* = null;
+
+            const encoded = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+
+            const decoded = base64DecodeAlloc(allocator, encoded) catch |err| switch (err) {
+                error.InvalidCharacter, error.InvalidPadding => return error.InvalidOptionValue,
+                else => return err,
+            };
+            stdin_owned.* = decoded;
+            stdin_bytes.* = decoded;
+            continue;
+        }
+
         if (std.mem.eql(u8, key, "env")) {
             const env_entries = switch (entry.value) {
                 .map => |entries| entries,
@@ -892,6 +1000,19 @@ fn envKeySlice(value: Value) anyerror![]const u8 {
         else => error.ExpectedString,
     };
 }
+
+const StdinWriter = struct {
+    file: std.fs.File,
+    bytes: []const u8,
+    err: ?anyerror = null,
+
+    fn threadMain(self: *StdinWriter) void {
+        self.file.writeAll(self.bytes) catch |err| {
+            if (err != error.BrokenPipe) self.err = err;
+        };
+        self.file.close();
+    }
+};
 
 fn execExitValue(term: std.process.Child.Term) Value {
     return switch (term) {
@@ -1141,6 +1262,15 @@ fn base64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const size = encoder.calcSize(bytes.len);
     const buf = try allocator.alloc(u8, size);
     _ = encoder.encode(buf, bytes);
+    return buf;
+}
+
+fn base64DecodeAlloc(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const decoded_size = try decoder.calcSizeForSlice(encoded);
+    const buf = try allocator.alloc(u8, decoded_size);
+    errdefer allocator.free(buf);
+    try decoder.decode(buf, encoded);
     return buf;
 }
 
@@ -1498,6 +1628,23 @@ test "exec runs a command and returns a structured result" {
     try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
 }
 
+test "exec supports :stdin option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:stdin \"hello\\n\"} \"/bin/cat\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "out") orelse "");
+    try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
 test "exec errors on non-zero exit by default" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -1543,6 +1690,22 @@ test "exec returns base64 for non-utf8 stdout" {
 
     try std.testing.expect(std.meta.activeTag(out) == .map);
 
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expectEqualStrings("/w==", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "exec supports :stdin-b64 option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:stdin-b64 \"/w==\"} \"/bin/cat\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
     try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
     try std.testing.expectEqualStrings("/w==", mapKeywordString(out.map, "out-b64") orelse "");
 }
