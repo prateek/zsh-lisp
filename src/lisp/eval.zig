@@ -2534,7 +2534,8 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
     const tests_value = root.get(test_registry_name) orelse {
         const empty_failures = try allocator.alloc(Value, 0);
-        return makeTestSummary(allocator, 0, 0, 0, empty_failures);
+        const empty_results = try allocator.alloc(Value, 0);
+        return makeTestSummary(allocator, 0, 0, 0, empty_failures, empty_results);
     };
     const tests = switch (tests_value) {
         .vector => |vec| vec,
@@ -2567,6 +2568,12 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
         failures.deinit();
     }
 
+    var results = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (results.items) |*result| result.deinit(allocator);
+        results.deinit();
+    }
+
     var passed: i64 = 0;
     var failed: i64 = 0;
 
@@ -2575,6 +2582,7 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             .symbol => |sym| sym,
             else => {
                 failed += 1;
+                try appendTestResult(allocator, &results, "<invalid-test>", "InvalidTestName");
                 try appendFailure(allocator, &failures, "<invalid-test>", "InvalidTestName");
                 continue;
             },
@@ -2582,6 +2590,7 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
         const bound = root.get(sym_name) orelse {
             failed += 1;
+            try appendTestResult(allocator, &results, sym_name, "UnboundTest");
             try appendFailure(allocator, &failures, sym_name, "UnboundTest");
             continue;
         };
@@ -2590,6 +2599,7 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             .lambda => |ptr| ptr,
             else => {
                 failed += 1;
+                try appendTestResult(allocator, &results, sym_name, "NotCallable");
                 try appendFailure(allocator, &failures, sym_name, "NotCallable");
                 continue;
             },
@@ -2619,14 +2629,17 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
         if (test_err) |err| {
             failed += 1;
+            try appendTestResult(allocator, &results, sym_name, @errorName(err));
             try appendFailure(allocator, &failures, sym_name, @errorName(err));
         } else {
             passed += 1;
+            try appendTestResult(allocator, &results, sym_name, null);
         }
     }
 
     const failures_slice = try failures.toOwnedSlice();
-    return makeTestSummary(allocator, @intCast(snapshot_len), passed, failed, failures_slice);
+    const results_slice = try results.toOwnedSlice();
+    return makeTestSummary(allocator, @intCast(snapshot_len), passed, failed, failures_slice, results_slice);
 }
 
 fn makeTestSummary(
@@ -2635,13 +2648,21 @@ fn makeTestSummary(
     passed: i64,
     failed: i64,
     failures: []Value,
+    results: []Value,
 ) anyerror!Value {
-    errdefer {
-        for (failures) |*failure| failure.deinit(allocator);
-        allocator.free(failures);
-    }
+    var failures_owned: ?[]Value = failures;
+    errdefer if (failures_owned) |slice| {
+        for (slice) |*failure| failure.deinit(allocator);
+        allocator.free(slice);
+    };
 
-    const entries = try allocator.alloc(MapEntry, 4);
+    var results_owned: ?[]Value = results;
+    errdefer if (results_owned) |slice| {
+        for (slice) |*result| result.deinit(allocator);
+        allocator.free(slice);
+    };
+
+    const entries = try allocator.alloc(MapEntry, 5);
     var i: usize = 0;
     errdefer {
         for (entries[0..i]) |*entry| {
@@ -2671,14 +2692,31 @@ fn makeTestSummary(
 
     entries[i] = .{
         .key = try keywordValue(allocator, "failures"),
-        .value = .{ .vector = failures },
+        .value = .{ .vector = failures_owned.? },
     };
+    failures_owned = null;
+    i += 1;
+
+    entries[i] = .{
+        .key = try keywordValue(allocator, "results"),
+        .value = .{ .vector = results_owned.? },
+    };
+    results_owned = null;
     i += 1;
 
     return .{ .map = entries };
 }
 
-fn makeFailureMap(allocator: std.mem.Allocator, name: []const u8, err_name: []const u8) anyerror!Value {
+fn appendFailure(
+    allocator: std.mem.Allocator,
+    failures: *std.array_list.Managed(Value),
+    name: []const u8,
+    err_name: []const u8,
+) anyerror!void {
+    try appendTestResult(allocator, failures, name, err_name);
+}
+
+fn makeTestResultMap(allocator: std.mem.Allocator, name: []const u8, err_name: ?[]const u8) anyerror!Value {
     const entries = try allocator.alloc(MapEntry, 2);
     var i: usize = 0;
     errdefer {
@@ -2697,22 +2735,22 @@ fn makeFailureMap(allocator: std.mem.Allocator, name: []const u8, err_name: []co
 
     entries[i] = .{
         .key = try keywordValue(allocator, "error"),
-        .value = try stringValue(allocator, err_name),
+        .value = if (err_name) |err| try stringValue(allocator, err) else .nil,
     };
     i += 1;
 
     return .{ .map = entries };
 }
 
-fn appendFailure(
+fn appendTestResult(
     allocator: std.mem.Allocator,
-    failures: *std.array_list.Managed(Value),
+    results: *std.array_list.Managed(Value),
     name: []const u8,
-    err_name: []const u8,
+    err_name: ?[]const u8,
 ) anyerror!void {
-    var failure = try makeFailureMap(allocator, name, err_name);
-    errdefer failure.deinit(allocator);
-    try failures.append(failure);
+    var result = try makeTestResultMap(allocator, name, err_name);
+    errdefer result.deinit(allocator);
+    try results.append(result);
 }
 
 fn keywordValue(allocator: std.mem.Allocator, name: []const u8) anyerror!Value {

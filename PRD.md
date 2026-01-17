@@ -140,6 +140,7 @@ Must:
 - Testable command execution with deterministic stubbing/mocking primitives.
 - CI-friendly output (JUnit/JSON) and great diffs.
   - Status (prototype, 2026-01-17): `zsh-lisp test <file> --json` prints a machine-readable JSON summary (including failures).
+  - Status (prototype, 2026-01-17): `zsh-lisp test <file> --junit` prints a JUnit XML report (including failures).
 
 Should:
 - Property testing for core language semantics.

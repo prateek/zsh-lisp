@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
-    \\  zsh-lisp test <file> [--filter <substring>] [--json]
+    \\  zsh-lisp test <file> [--filter <substring>] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
     \\  zsh-lisp init [<dir>]
@@ -21,6 +21,7 @@ const help =
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
+    \\  - `test --json` prints a machine-readable JSON summary; `test --junit` prints a JUnit XML report.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
@@ -400,12 +401,18 @@ fn runTestWithIo(
     var path: ?[]const u8 = null;
     var filter: ?[]const u8 = null;
     var json_output = false;
+    var junit_output = false;
 
     var i: usize = 2;
     while (i < args_z.len) {
         const arg = argSlice(args_z[i]);
         if (std.mem.eql(u8, arg, "--json")) {
             json_output = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--junit")) {
+            junit_output = true;
             i += 1;
             continue;
         }
@@ -425,6 +432,8 @@ fn runTestWithIo(
 
         return usageError();
     }
+
+    if (json_output and junit_output) return usageError();
 
     const path_slice = path orelse return usageError();
 
@@ -503,6 +512,28 @@ fn runTestWithIo(
 
         std.json.Stringify.value(payload, .{}, stdout) catch return 1;
         stdout.writeByte('\n') catch return 1;
+        stdout.flush() catch return 1;
+
+        if (failed > 0) {
+            writeTestFailures(stderr, summary);
+            stderr.flush() catch {};
+            return 1;
+        }
+
+        return 0;
+    }
+
+    if (junit_output) {
+        const results = allocTestResults(allocator, summary) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
+        defer allocator.free(results);
+
+        writeJUnitXml(stdout, path_slice, total, failed, results) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
         stdout.flush() catch return 1;
 
         if (failed > 0) {
@@ -2955,6 +2986,11 @@ const JsonTestFailure = struct {
     @"error": []const u8,
 };
 
+const TestResult = struct {
+    name: []const u8,
+    @"error": ?[]const u8,
+};
+
 fn allocJsonTestFailures(allocator: std.mem.Allocator, summary: zsh_lisp.lisp.Value) ![]JsonTestFailure {
     const failures_value = mapKeywordValue(summary, "failures") orelse return allocator.alloc(JsonTestFailure, 0);
     const failures = switch (failures_value) {
@@ -2985,6 +3021,86 @@ fn allocJsonTestFailures(allocator: std.mem.Allocator, summary: zsh_lisp.lisp.Va
         out[idx] = .{ .name = name, .@"error" = err_name };
     }
     return out;
+}
+
+fn allocTestResults(allocator: std.mem.Allocator, summary: zsh_lisp.lisp.Value) ![]TestResult {
+    const results_value = mapKeywordValue(summary, "results") orelse return allocator.alloc(TestResult, 0);
+    const results = switch (results_value) {
+        .vector => |items| items,
+        else => return error.ExpectedVector,
+    };
+
+    const out = try allocator.alloc(TestResult, results.len);
+    for (results, 0..) |result, idx| {
+        const name = if (mapKeywordValue(result, "name")) |val|
+            switch (val) {
+                .symbol => |sym| sym,
+                .string => |s| s,
+                else => "<unknown>",
+            }
+        else
+            "<unknown>";
+
+        const err_name: ?[]const u8 = if (mapKeywordValue(result, "error")) |val|
+            switch (val) {
+                .string => |s| s,
+                .symbol => |sym| sym,
+                .nil => null,
+                else => null,
+            }
+        else
+            null;
+
+        out[idx] = .{ .name = name, .@"error" = err_name };
+    }
+    return out;
+}
+
+fn writeXmlEscaped(writer: *std.io.Writer, text: []const u8) !void {
+    for (text) |ch| {
+        if (ch < 0x20 and ch != '\n' and ch != '\r' and ch != '\t') {
+            try writer.writeByte('?');
+            continue;
+        }
+        switch (ch) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&apos;"),
+            else => try writer.writeByte(ch),
+        }
+    }
+}
+
+fn writeJUnitXml(
+    stdout: *std.io.Writer,
+    suite_name: []const u8,
+    total: i64,
+    failed: i64,
+    results: []const TestResult,
+) !void {
+    try stdout.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    try stdout.print("<testsuites tests=\"{d}\" failures=\"{d}\" errors=\"0\">\n", .{ total, failed });
+    try stdout.writeAll("  <testsuite name=\"");
+    try writeXmlEscaped(stdout, suite_name);
+    try stdout.print("\" tests=\"{d}\" failures=\"{d}\" errors=\"0\">\n", .{ total, failed });
+
+    for (results) |result| {
+        try stdout.writeAll("    <testcase name=\"");
+        try writeXmlEscaped(stdout, result.name);
+        if (result.@"error") |err_name| {
+            try stdout.writeAll("\">\n      <failure message=\"");
+            try writeXmlEscaped(stdout, err_name);
+            try stdout.writeAll("\" type=\"");
+            try writeXmlEscaped(stdout, err_name);
+            try stdout.writeAll("\"/>\n    </testcase>\n");
+        } else {
+            try stdout.writeAll("\"/>\n");
+        }
+    }
+
+    try stdout.writeAll("  </testsuite>\n</testsuites>\n");
 }
 
 fn replReadNeedsMoreInput(err: anytype, reader_index: usize, input: []const u8) bool {
@@ -4290,4 +4406,47 @@ test "test --json returns a non-zero exit code on failures" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"failed\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"name\":\"bad\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"error\":\"AssertionFailed\"") != null);
+}
+
+test "test --junit prints a JUnit XML report" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var file = try tmp.dir.createFile("basic.zl", .{});
+        defer file.close();
+        try file.writeAll(
+            \\(deftest ok (is true))
+            \\(deftest bad (is (= 1 2)))
+            \\
+        );
+    }
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "basic.zl" });
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "test");
+    defer allocator.free(arg1_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const junit_z = try allocator.dupeZ(u8, "--junit");
+    defer allocator.free(junit_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z, junit_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runTestWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<testsuites") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<testcase name=\"ok\"/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<testcase name=\"bad\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "<failure message=\"AssertionFailed\"") != null);
 }
