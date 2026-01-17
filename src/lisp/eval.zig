@@ -929,7 +929,37 @@ fn builtinList(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 }
 
 fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 1) return error.ExpectedArity;
+    if (items.len != 1 and items.len != 2) return error.ExpectedArity;
+
+    var options_value: Value = .nil;
+    defer options_value.deinit(allocator);
+
+    var filter: ?[]const u8 = null;
+    if (items.len == 2) {
+        options_value = try eval(allocator, env, items[1]);
+
+        const entries = switch (options_value) {
+            .map => |map_entries| map_entries,
+            else => return error.ExpectedMap,
+        };
+
+        for (entries) |entry| {
+            const key = switch (entry.key) {
+                .keyword => |kw| kw,
+                else => return error.ExpectedKeyword,
+            };
+
+            if (std.mem.eql(u8, key, "filter")) {
+                filter = switch (entry.value) {
+                    .string => |s| s,
+                    else => return error.ExpectedString,
+                };
+                continue;
+            }
+
+            return error.UnknownOption;
+        }
+    }
 
     const root = rootEnv(env);
     const tests_value = root.get(test_registry_name) orelse {
@@ -949,6 +979,14 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
     }
 
     for (tests) |test_name| {
+        if (filter) |needle| {
+            const sym_name = switch (test_name) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+            if (std.mem.indexOf(u8, sym_name, needle) == null) continue;
+        }
+
         snapshot[snapshot_len] = try test_name.clone(allocator);
         snapshot_len += 1;
     }
@@ -997,7 +1035,7 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
     }
 
     const failures_slice = try failures.toOwnedSlice();
-    return makeTestSummary(allocator, @intCast(tests.len), passed, failed, failures_slice);
+    return makeTestSummary(allocator, @intCast(snapshot_len), passed, failed, failures_slice);
 }
 
 fn makeTestSummary(
@@ -1401,6 +1439,40 @@ test "deftest registers tests and run-tests reports failures" {
         try std.testing.expectEqual(@as(i64, 2), total);
         try std.testing.expectEqual(@as(i64, 1), passed);
         try std.testing.expectEqual(@as(i64, 1), failed);
+    }
+}
+
+test "run-tests supports :filter option" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(do (deftest keep-one (is true)) (deftest drop-one (is (= 1 2))) (run-tests {:filter \"keep\"}))",
+        );
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqual(@as(i64, 1), mapKeywordInt(out.map, "total") orelse -1);
+        try std.testing.expectEqual(@as(i64, 1), mapKeywordInt(out.map, "passed") orelse -1);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "failed") orelse -1);
+    }
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(do (deftest alpha (is true)) (run-tests {:filter \"zzz\"}))",
+        );
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "total") orelse -1);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "passed") orelse -1);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "failed") orelse -1);
     }
 }
 

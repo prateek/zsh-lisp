@@ -11,7 +11,7 @@ const help =
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
-    \\  zsh-lisp test <file>
+    \\  zsh-lisp test <file> [--filter <substring>]
     \\  zsh-lisp repl
     \\
     \\Notes:
@@ -348,13 +348,32 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    if (args_z.len != 3) {
-        writeHelp(std.fs.File.stderr()) catch {};
-        return 2;
+    var path: ?[]const u8 = null;
+    var filter: ?[]const u8 = null;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--filter")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            filter = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+
+        if (path == null) {
+            path = arg;
+            i += 1;
+            continue;
+        }
+
+        return usageError();
     }
 
-    const path = argSlice(args_z[2]);
-    const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
+    const path_slice = path orelse return usageError();
+
+    const source = std.fs.cwd().readFileAlloc(allocator, path_slice, 16 * 1024 * 1024) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -380,7 +399,7 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         out.deinit(allocator);
     }
 
-    var run_ast = zsh_lisp.lisp.readOne(allocator, "(run-tests)") catch |err| {
+    var run_ast = makeRunTestsForm(allocator, filter) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -410,6 +429,50 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     stdout.print("PASS {d} tests\n", .{total}) catch return 1;
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn makeRunTestsForm(allocator: std.mem.Allocator, filter: ?[]const u8) !zsh_lisp.lisp.Value {
+    var symbol_value: zsh_lisp.lisp.Value = .{ .symbol = try allocator.dupe(u8, "run-tests") };
+    errdefer symbol_value.deinit(allocator);
+
+    if (filter) |filter_slice| {
+        var key_value: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "filter") };
+        errdefer key_value.deinit(allocator);
+
+        var value_value: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, filter_slice) };
+        errdefer value_value.deinit(allocator);
+
+        const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 1);
+        entries[0] = .{ .key = .nil, .value = .nil };
+        var map_value: zsh_lisp.lisp.Value = .{ .map = entries };
+        errdefer map_value.deinit(allocator);
+
+        entries[0] = .{ .key = key_value, .value = value_value };
+        key_value = .nil;
+        value_value = .nil;
+
+        const items = try allocator.alloc(zsh_lisp.lisp.Value, 2);
+        var i: usize = 0;
+        errdefer {
+            for (items[0..i]) |*item| item.deinit(allocator);
+            allocator.free(items);
+        }
+
+        items[i] = symbol_value;
+        i += 1;
+        symbol_value = .nil;
+
+        items[i] = map_value;
+        i += 1;
+        map_value = .nil;
+
+        return .{ .list = items };
+    }
+
+    const items = try allocator.alloc(zsh_lisp.lisp.Value, 1);
+    items[0] = symbol_value;
+    symbol_value = .nil;
+    return .{ .list = items };
 }
 
 fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
