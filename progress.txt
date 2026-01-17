@@ -42,3 +42,4 @@
 2026-01-17 11:20 Add LSP completion (`textDocument/completion`) for symbols/keywords (best-effort parsing) + tests
 2026-01-17 11:49 Add LSP hover (`textDocument/hover`) for builtins/keywords + definition locations + tests
 2026-01-17 12:14 Add LSP rename (`textDocument/rename` + `textDocument/prepareRename`) + tests
+2026-01-17 12:43 Add `use-fixtures` with `:before-each` / `:after-each` hooks applied by `run-tests` + tests

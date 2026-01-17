@@ -1504,6 +1504,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "fn*")) return "`fn*` — create a function.";
     if (std.mem.eql(u8, name, "defmacro!")) return "`defmacro!` — define a macro.";
     if (std.mem.eql(u8, name, "deftest")) return "`deftest` — define a test.";
+    if (std.mem.eql(u8, name, "use-fixtures")) return "`use-fixtures` — register test fixtures for `run-tests`.";
     if (std.mem.eql(u8, name, "macroexpand")) return "`macroexpand` — expand a macro without evaluating it.";
     if (std.mem.eql(u8, name, "run-tests")) return "`run-tests` — run tests in the current environment.";
 
@@ -1523,6 +1524,8 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "stderr")) return "`:stderr` — configure stderr (capture or file redirect).";
     if (std.mem.eql(u8, name, "file")) return "`:file` — file path for stdout/stderr redirection.";
     if (std.mem.eql(u8, name, "append")) return "`:append` — append when redirecting stdout/stderr to a file.";
+    if (std.mem.eql(u8, name, "before-each")) return "`:before-each` — run before each test (fixture).";
+    if (std.mem.eql(u8, name, "after-each")) return "`:after-each` — run after each test (fixture).";
     if (std.mem.eql(u8, name, "filter")) return "`:filter` — substring filter for `run-tests`.";
 
     return null;
@@ -1920,6 +1923,7 @@ fn addStaticCompletionCandidates(
         "fn*",
         "defmacro!",
         "deftest",
+        "use-fixtures",
         "macroexpand",
         "run-tests",
     };
@@ -1938,6 +1942,8 @@ fn addStaticCompletionCandidates(
         ":stderr",
         ":file",
         ":append",
+        ":before-each",
+        ":after-each",
         ":filter",
     };
     for (keywords) |name| try completionCandidatesAdd(allocator, candidates, name);

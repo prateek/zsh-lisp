@@ -135,6 +135,7 @@ Must:
   - `deftest`, assertions (`is`), fixtures, focused runs, snapshot/golden support.
 - Status (prototype, 2026-01-16): Minimal test framework exists with `deftest`, `is`, and `run-tests`, plus `zsh-lisp test <file>`.
 - Status (prototype, 2026-01-17): Focused runs supported via `(run-tests {:filter "<substring>"})` and `zsh-lisp test <file> --filter <substring>`.
+- Status (prototype, 2026-01-17): Add `use-fixtures` to register `:before-each` / `:after-each` test fixtures applied by `run-tests`.
 - Status (prototype, 2026-01-17): GitHub Actions CI runs `zig fmt --check`, `zig build`, and `zig build test` (installs `zsh`).
 - Testable command execution with deterministic stubbing/mocking primitives.
 - CI-friendly output (JUnit/JSON) and great diffs.

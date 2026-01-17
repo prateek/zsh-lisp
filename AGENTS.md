@@ -28,6 +28,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - File-relative loading: `load`/`require` resolve relative paths against the current script/test file’s directory (and nested `load`/`require` update it while evaluating the loaded file).
 - Run Lisp tests: `zig build run -- test <file>`
 - Focus Lisp tests: `zig build run -- test <file> --filter <substring>`
+- Language: `def!` inside `fn*` defines in the call env (no `set!` yet), so it won’t mutate an outer/global var; for fixture bookkeeping in tests, prefer external side effects (e.g. `exec` writing to a temp file).
 - Formatter prints to stdout; for in-place formatting: `zsh-lisp fmt <file> > <file>.tmp && mv <file>.tmp <file>` (don’t redirect to the same file).
 - Lisp unit tests (run directly): `zig test src/lisp/reader.zig`, `zig test src/lisp/eval.zig`, `zig test src/lisp/printer.zig`
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.

@@ -8,6 +8,7 @@ const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
 const test_registry_name = "__zsh_lisp_tests__";
+const fixtures_binding_name = "__zsh_lisp_fixtures__";
 const namespace_binding_name = "__zsh_lisp_ns__";
 const load_dir_binding_name = "__zsh_lisp_load_dir__";
 const require_set_binding_name = "__zsh_lisp_required__";
@@ -74,6 +75,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
+    if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
     if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
@@ -276,6 +278,83 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     return value;
 }
 
+const TestFixtures = struct {
+    before_each: ?Value = null,
+    after_each: ?Value = null,
+};
+
+const OwnedTestFixtures = struct {
+    before_each: ?Value = null,
+    after_each: ?Value = null,
+
+    fn deinit(self: *OwnedTestFixtures, allocator: std.mem.Allocator) void {
+        if (self.before_each) |*callable| callable.deinit(allocator);
+        if (self.after_each) |*callable| callable.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+fn parseTestFixtures(value: Value) anyerror!TestFixtures {
+    if (value == .nil) return .{};
+
+    const entries = switch (value) {
+        .map => |map_entries| map_entries,
+        else => return error.ExpectedMap,
+    };
+
+    var fixtures: TestFixtures = .{};
+    for (entries) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => return error.ExpectedKeyword,
+        };
+
+        const fixture_value: ?Value = switch (entry.value) {
+            .nil => null,
+            .lambda, .builtin => entry.value,
+            else => return error.NotCallable,
+        };
+
+        if (std.mem.eql(u8, key, "before-each")) {
+            fixtures.before_each = fixture_value;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "after-each")) {
+            fixtures.after_each = fixture_value;
+            continue;
+        }
+
+        return error.UnknownOption;
+    }
+
+    return fixtures;
+}
+
+fn ownedTestFixtures(allocator: std.mem.Allocator, root: *Env) anyerror!OwnedTestFixtures {
+    const fixtures = try parseTestFixtures(root.get(fixtures_binding_name) orelse .nil);
+
+    var owned: OwnedTestFixtures = .{};
+    errdefer owned.deinit(allocator);
+
+    if (fixtures.before_each) |callable| {
+        owned.before_each = try callable.clone(allocator);
+    }
+    if (fixtures.after_each) |callable| {
+        owned.after_each = try callable.clone(allocator);
+    }
+
+    return owned;
+}
+
+fn callCallable0Discard(allocator: std.mem.Allocator, callable: Value) anyerror!void {
+    var out = switch (callable) {
+        .lambda => |func| try callLambda(allocator, func, &.{}),
+        .builtin => |func| try func(allocator, &.{}),
+        else => return error.NotCallable,
+    };
+    out.deinit(allocator);
+}
+
 fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len < 3) return errors.failExpectedArity("deftest", 2, null, items.len - 1);
 
@@ -299,6 +378,21 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     try registerTest(allocator, root, qualified_name);
 
     return fn_value;
+}
+
+fn evalUseFixtures(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 2) return errors.failExpectedArity("use-fixtures", 1, 1, items.len - 1);
+
+    var fixtures_value = try eval(allocator, env, items[1]);
+    errdefer fixtures_value.deinit(allocator);
+
+    _ = try parseTestFixtures(fixtures_value);
+
+    const root = rootEnv(env);
+    try root.setOwned(fixtures_binding_name, fixtures_value);
+    fixtures_value = .nil;
+
+    return .nil;
 }
 
 fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -2434,6 +2528,10 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
     }
 
     const root = rootEnv(env);
+
+    var fixtures = try ownedTestFixtures(allocator, root);
+    defer fixtures.deinit(allocator);
+
     const tests_value = root.get(test_registry_name) orelse {
         const empty_failures = try allocator.alloc(Value, 0);
         return makeTestSummary(allocator, 0, 0, 0, empty_failures);
@@ -2497,13 +2595,34 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             },
         };
 
-        var out = callLambda(allocator, func, &.{}) catch |err| {
+        var test_err: ?anyerror = null;
+
+        if (fixtures.before_each) |callable| {
+            callCallable0Discard(allocator, callable) catch |err| {
+                test_err = err;
+            };
+        }
+
+        if (test_err == null) {
+            var out = callLambda(allocator, func, &.{}) catch |err| blk: {
+                test_err = err;
+                break :blk .nil;
+            };
+            out.deinit(allocator);
+        }
+
+        if (fixtures.after_each) |callable| {
+            callCallable0Discard(allocator, callable) catch |err| {
+                if (test_err == null) test_err = err;
+            };
+        }
+
+        if (test_err) |err| {
             failed += 1;
             try appendFailure(allocator, &failures, sym_name, @errorName(err));
-            continue;
-        };
-        out.deinit(allocator);
-        passed += 1;
+        } else {
+            passed += 1;
+        }
     }
 
     const failures_slice = try failures.toOwnedSlice();
@@ -3007,6 +3126,41 @@ test "run-tests supports :filter option" {
         try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "passed") orelse -1);
         try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "failed") orelse -1);
     }
+}
+
+test "use-fixtures runs :before-each and :after-each for each test" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "fixtures.log" });
+    defer allocator.free(path);
+
+    const source = try std.fmt.allocPrint(allocator,
+        \\(do
+        \\  (use-fixtures {{:before-each (fn* [] (exec {{:stdout {{:file "{s}" :append true}}}} "/bin/echo" "before"))
+        \\                 :after-each (fn* [] (exec {{:stdout {{:file "{s}" :append true}}}} "/bin/echo" "after"))}})
+        \\  (deftest ok (is true))
+        \\  (deftest bad (is (= 1 2)))
+        \\  (run-tests)
+        \\  (exec "/bin/cat" "{s}"))
+    , .{ path, path, path });
+    defer allocator.free(source);
+
+    var out = try evalOne(allocator, env, source);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings(
+        "before\nafter\nbefore\nafter\n",
+        mapKeywordOptionalString(out.map, "out") orelse "",
+    );
 }
 
 test "exec runs a command and returns a structured result" {
