@@ -48,6 +48,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("=", .{ .builtin = builtinEql });
     try env.set("str", .{ .builtin = builtinStr });
     try env.set("pr-str", .{ .builtin = builtinPrStr });
+    try env.set("slurp", .{ .builtin = builtinSlurp });
+    try env.set("spit", .{ .builtin = builtinSpit });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("is", .{ .builtin = builtinIs });
@@ -1523,6 +1525,84 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
     }
 
     return .{ .string = try out.toOwnedSlice() };
+}
+
+fn builtinSlurp(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("slurp", 1, 1, args.len);
+
+    const path = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const cwd = activeExecCwd();
+    const resolved_path = try resolveRedirectPath(allocator, cwd, path);
+    defer allocator.free(resolved_path);
+
+    var file = try std.fs.openFileAbsolute(resolved_path, .{});
+    defer file.close();
+
+    return .{ .string = try file.readToEndAlloc(allocator, max_load_bytes) };
+}
+
+fn builtinSpit(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 2 or args.len > 3) return errors.failExpectedArity("spit", 2, 3, args.len);
+
+    var append = false;
+    var arg_index: usize = 0;
+
+    if (args.len == 3) {
+        const options = switch (args[0]) {
+            .map => |entries| entries,
+            else => return error.ExpectedMap,
+        };
+
+        for (options) |entry| {
+            const key = switch (entry.key) {
+                .keyword => |kw| kw,
+                else => return error.ExpectedKeyword,
+            };
+
+            if (std.mem.eql(u8, key, "append")) {
+                append = switch (entry.value) {
+                    .boolean => |b| b,
+                    else => return error.ExpectedBoolean,
+                };
+                continue;
+            }
+
+            return error.UnknownOption;
+        }
+        arg_index = 1;
+    }
+
+    const path = switch (args[arg_index]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const contents = switch (args[arg_index + 1]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const cwd = activeExecCwd();
+    const resolved_path = try resolveRedirectPath(allocator, cwd, path);
+    defer allocator.free(resolved_path);
+
+    const flags: std.fs.File.CreateFlags = .{ .truncate = !append };
+    var file = try std.fs.createFileAbsolute(resolved_path, flags);
+    defer file.close();
+    if (append) try file.seekFromEnd(0);
+
+    var buf: [4096]u8 = undefined;
+    var file_writer = file.writerStreaming(&buf);
+    const writer = &file_writer.interface;
+
+    try writer.writeAll(contents);
+    try writer.flush();
+
+    return .nil;
 }
 
 const ExecFileRedirect = struct {
@@ -4075,6 +4155,84 @@ test "pr-str renders values into a string" {
         var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
+}
+
+test "slurp reads file contents" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "input.txt", .data = "hello\n" });
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "input.txt" });
+    defer allocator.free(path);
+
+    const path_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(path) });
+    defer allocator.free(path_literal);
+
+    const source = try std.fmt.allocPrint(allocator, "(slurp {s})", .{path_literal});
+    defer allocator.free(source);
+
+    var out = try evalOne(allocator, env, source);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .string);
+    try std.testing.expectEqualStrings("hello\n", out.string);
+}
+
+test "spit writes file contents and supports :append" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(dir_path);
+
+    const file_path = try std.fs.path.join(allocator, &.{ dir_path, "out.txt" });
+    defer allocator.free(file_path);
+
+    const dir_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(dir_path) });
+    defer allocator.free(dir_literal);
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec {{:cwd {s}}} (spit \"out.txt\" \"a\"))",
+            .{dir_literal},
+        );
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+
+        const written = try std.fs.cwd().readFileAlloc(allocator, file_path, 1024);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings("a", written);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec {{:cwd {s}}} (spit {{:append true}} \"out.txt\" \"b\"))",
+            .{dir_literal},
+        );
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+
+        const written = try std.fs.cwd().readFileAlloc(allocator, file_path, 1024);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings("ab", written);
     }
 }
 
