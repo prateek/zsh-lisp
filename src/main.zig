@@ -18,6 +18,7 @@ const help =
     \\  zsh-lisp lsp
     \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
+    \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval]
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
@@ -33,6 +34,7 @@ const help =
     \\  - `fmt` prints formatted source to stdout.
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
+    \\  - `bench` runs a small benchmark suite and prints JSON results.
     \\
 ;
 
@@ -89,6 +91,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "init")) {
         return runInit(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "bench")) {
+        return runBench(allocator, args_z);
     }
 
     writeHelp(std.fs.File.stderr()) catch {};
@@ -375,6 +381,209 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn runBench(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    return runBenchWithIo(allocator, args_z, stdout, stderr);
+}
+
+fn runBenchWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    var startup_iters: usize = 20;
+    var eval_iters: usize = 100_000;
+    var run_startup = true;
+    var run_eval = true;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--no-startup")) {
+            run_startup = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-eval")) {
+            run_eval = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--startup-iters")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            startup_iters = std.fmt.parseInt(usize, argSlice(args_z[i]), 10) catch return usageError();
+            if (startup_iters == 0) return usageError();
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--eval-iters")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            eval_iters = std.fmt.parseInt(usize, argSlice(args_z[i]), 10) catch return usageError();
+            if (eval_iters == 0) return usageError();
+            i += 1;
+            continue;
+        }
+
+        return usageError();
+    }
+
+    if (!run_startup and !run_eval) return usageError();
+
+    const output = BenchOutput.collect(allocator, .{
+        .startup_iters = startup_iters,
+        .eval_iters = eval_iters,
+        .run_startup = run_startup,
+        .run_eval = run_eval,
+    }) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+
+    std.json.Stringify.value(output, .{}, stdout) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    stdout.writeByte('\n') catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+const BenchOptions = struct {
+    startup_iters: usize,
+    eval_iters: usize,
+    run_startup: bool,
+    run_eval: bool,
+};
+
+const StartupHelpBench = struct {
+    iterations: usize,
+    min_ms: u64,
+    p50_ms: u64,
+    p95_ms: u64,
+    max_ms: u64,
+};
+
+const EvalBench = struct {
+    iterations: usize,
+    total_ms: u64,
+    ns_per_op: u64,
+};
+
+const BenchOutput = struct {
+    version: u8 = 1,
+    startup_help: ?StartupHelpBench = null,
+    eval: ?EvalBench = null,
+
+    fn collect(allocator: std.mem.Allocator, options: BenchOptions) anyerror!BenchOutput {
+        var out: BenchOutput = .{};
+
+        if (options.run_startup) {
+            out.startup_help = try benchStartupHelp(allocator, options.startup_iters);
+        }
+
+        if (options.run_eval) {
+            out.eval = try benchEval(allocator, options.eval_iters);
+        }
+
+        return out;
+    }
+};
+
+fn benchStartupHelp(allocator: std.mem.Allocator, iterations: usize) anyerror!StartupHelpBench {
+    const self_path = try std.fs.selfExePathAlloc(allocator);
+    defer allocator.free(self_path);
+
+    const argv = [_][]const u8{ self_path, "--help" };
+    const durations_ms = try allocator.alloc(u64, iterations);
+    defer allocator.free(durations_ms);
+
+    for (durations_ms) |*slot| {
+        const duration_ns = try timeChildRunNs(allocator, &argv);
+        slot.* = duration_ns / std.time.ns_per_ms;
+    }
+
+    insertionSortU64Ascending(durations_ms);
+
+    const min_ms = durations_ms[0];
+    const max_ms = durations_ms[durations_ms.len - 1];
+    const p50_ms = durations_ms[(durations_ms.len - 1) / 2];
+    const p95_ms = durations_ms[((durations_ms.len - 1) * 95) / 100];
+
+    return .{
+        .iterations = iterations,
+        .min_ms = min_ms,
+        .p50_ms = p50_ms,
+        .p95_ms = p95_ms,
+        .max_ms = max_ms,
+    };
+}
+
+fn benchEval(allocator: std.mem.Allocator, iterations: usize) anyerror!EvalBench {
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    const form = try zsh_lisp.lisp.readOne(allocator, "(+ 1 2 3 4 5 6 7 8 9 10)");
+    defer {
+        var tmp = form;
+        tmp.deinit(allocator);
+    }
+
+    var timer = try std.time.Timer.start();
+    for (0..iterations) |_| {
+        var value = try zsh_lisp.lisp.eval(allocator, env, form);
+        value.deinit(allocator);
+    }
+    const total_ns = timer.read();
+    const iterations_u64: u64 = @intCast(iterations);
+
+    return .{
+        .iterations = iterations,
+        .total_ms = total_ns / std.time.ns_per_ms,
+        .ns_per_op = if (iterations == 0) 0 else total_ns / iterations_u64,
+    };
+}
+
+fn timeChildRunNs(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!u64 {
+    var timer = try std.time.Timer.start();
+
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+
+    try child.spawn();
+    const term = try child.wait();
+    switch (term) {
+        .Exited => |code| if (code != 0) return error.BenchChildFailed,
+        else => return error.BenchChildFailed,
+    }
+
+    return timer.read();
+}
+
+fn insertionSortU64Ascending(values: []u64) void {
+    var idx: usize = 1;
+    while (idx < values.len) : (idx += 1) {
+        var j: usize = idx;
+        while (j > 0) : (j -= 1) {
+            if (values[j] >= values[j - 1]) break;
+            const tmp = values[j - 1];
+            values[j - 1] = values[j];
+            values[j] = tmp;
+        }
+    }
 }
 
 fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -4479,6 +4688,34 @@ test "runProgram exposes script args via *args*" {
 
     try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, out.writer());
     try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", out.items);
+}
+
+test "bench prints JSON results" {
+    const allocator = std.testing.allocator;
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "bench");
+    defer allocator.free(arg1_z);
+    const no_startup_z = try allocator.dupeZ(u8, "--no-startup");
+    defer allocator.free(no_startup_z);
+    const eval_iters_z = try allocator.dupeZ(u8, "--eval-iters");
+    defer allocator.free(eval_iters_z);
+    const ten_z = try allocator.dupeZ(u8, "10");
+    defer allocator.free(ten_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, no_startup_z, eval_iters_z, ten_z };
+
+    const code = runBenchWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"version\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_help\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"eval\":") != null);
 }
 
 test "runtime errors include stack trace with locations" {

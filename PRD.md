@@ -191,6 +191,7 @@ Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Fast startup for scripts (compile cache + prelude snapshots).
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
+- Status (prototype, 2026-01-17): Add `zsh-lisp bench` to run a minimal benchmark suite (startup/help + in-process eval) and print JSON results (budgets TBD).
 - A stable embedding API (host can run code, call functions, capture diagnostics).
 
 Should:
@@ -258,6 +259,7 @@ The smallest “wow” that proves the idea:
 - Quality: high test coverage for the core; CI runs fast; low flaky test rate.
 - Tooling: formatter and linter become “always on” (fast enough to run on save).
 - Performance: startup and “hot loop” targets defined and tracked with benchmarks.
+  - Status (prototype, 2026-01-17): Add `zsh-lisp bench` as an initial benchmark harness (startup/help + in-process eval).
 
 ## 12) Risks & mitigations
 
