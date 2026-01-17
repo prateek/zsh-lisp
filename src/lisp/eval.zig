@@ -42,6 +42,10 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("is", .{ .builtin = builtinIs });
     try env.set("list", .{ .builtin = builtinList });
 
+    const args_items = try allocator.alloc(Value, 0);
+    errdefer allocator.free(args_items);
+    try env.setOwned("*args*", .{ .vector = args_items });
+
     return env;
 }
 
@@ -3650,6 +3654,17 @@ test "eval supports quote, arithmetic, and let*" {
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 3), out.integer);
     }
+}
+
+test "initCoreEnv defines *args* as empty vector" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "*args*");
+    defer out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .vector);
+    try std.testing.expectEqual(@as(usize, 0), out.vector.len);
 }
 
 test "eval supports set literals" {

@@ -601,7 +601,7 @@ const Scope = struct {
     }
 
     fn defineCore(self: *Scope) !void {
-        const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list" };
+        const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list", "*args*" };
         for (core) |name| try self.define(name, .{});
     }
 };

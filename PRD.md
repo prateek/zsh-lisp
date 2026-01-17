@@ -29,6 +29,7 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 ### 3.2 Adoption goals
 
 - First-class “replace a bash/zsh script” workflow (including `#!/usr/bin/env …`).
+- Status (prototype, 2026-01-17): `zsh-lisp run <file> [-- <args...>]` forwards script args and exposes them as `*args*` (vector of strings).
 - Smooth install/update story and good cross-platform support.
 - Great docs, koans/katas, and a playground for learning.
 

@@ -11,7 +11,7 @@ const help =
     \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
-    \\  zsh-lisp run <file>
+    \\  zsh-lisp run <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
@@ -26,6 +26,7 @@ const help =
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
+    \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -315,19 +316,29 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    if (args_z.len != 3) {
+    if (args_z.len < 3) {
         writeHelp(std.fs.File.stderr()) catch {};
         return 2;
     }
 
     const path = argSlice(args_z[2]);
+    var args_start: usize = 3;
+    if (args_start < args_z.len and std.mem.eql(u8, argSlice(args_z[args_start]), "--")) args_start += 1;
+
+    const script_args = allocator.alloc([]const u8, args_z.len - args_start) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer allocator.free(script_args);
+    for (script_args, 0..) |*slot, idx| slot.* = argSlice(args_z[args_start + idx]);
+
     const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
     defer allocator.free(source);
 
-    runProgram(allocator, shebang.stripShebang(source), path, stdout) catch |err| {
+    runProgram(allocator, shebang.stripShebang(source), path, script_args, stdout) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -1550,6 +1561,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 
     if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
     if (std.mem.eql(u8, name, "is")) return "`is` — assertion for tests.";
+    if (std.mem.eql(u8, name, "*args*")) return "`*args*` — script arguments for `run` (vector of strings).";
 
     if (std.mem.eql(u8, name, "exec")) return "`exec` — run an external command.\n\nExample: `(exec {:shell true} \"echo hello\")`";
     if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nExample: `(pipe [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
@@ -1973,7 +1985,7 @@ fn addStaticCompletionCandidates(
     allocator: std.mem.Allocator,
     candidates: *std.StringHashMapUnmanaged(void),
 ) std.mem.Allocator.Error!void {
-    const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list" };
+    const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list", "*args*" };
     for (core) |name| try completionCandidatesAdd(allocator, candidates, name);
 
     const special = [_][]const u8{
@@ -2943,12 +2955,33 @@ fn makeRunTestsForm(
     return .{ .list = items };
 }
 
-fn runProgram(allocator: std.mem.Allocator, source: []const u8, source_path: ?[]const u8, stdout: anytype) anyerror!void {
+fn runProgram(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    source_path: ?[]const u8,
+    script_args: []const []const u8,
+    stdout: anytype,
+) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
     if (source_path) |path| {
         try zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path);
+    }
+
+    if (script_args.len > 0) {
+        var args_value: zsh_lisp.lisp.Value = .{
+            .vector = try allocator.alloc(zsh_lisp.lisp.Value, script_args.len),
+        };
+        errdefer args_value.deinit(allocator);
+
+        for (args_value.vector) |*item| item.* = .nil;
+        for (script_args, 0..) |arg, idx| {
+            args_value.vector[idx] = .{ .string = try allocator.dupe(u8, arg) };
+        }
+
+        try env.setOwned("*args*", args_value);
+        args_value = .nil;
     }
 
     const forms = try zsh_lisp.lisp.readAll(allocator, source);
@@ -3829,8 +3862,18 @@ test "runProgram evaluates forms and prints results" {
     var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
 
-    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, out.writer());
+    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, out.writer());
     try std.testing.expectEqualStrings("3\n7\n", out.items);
+}
+
+test "runProgram exposes script args via *args*" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, out.writer());
+    try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", out.items);
 }
 
 test "formatSource prints canonical formatting" {
