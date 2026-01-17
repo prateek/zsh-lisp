@@ -41,6 +41,7 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         .list => |items| try evalList(allocator, env, items),
         .vector => |items| .{ .vector = try evalValues(allocator, env, items) },
         .map => |entries| .{ .map = try evalEntries(allocator, env, entries) },
+        .set => |items| .{ .set = try evalValues(allocator, env, items) },
     };
 }
 
@@ -1212,6 +1213,19 @@ test "eval supports quote, arithmetic, and let*" {
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 3), out.integer);
     }
+}
+
+test "eval supports set literals" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "#{(+ 1 1) 3}");
+    defer out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .set);
+    try std.testing.expectEqual(@as(usize, 2), out.set.len);
+    try std.testing.expectEqual(@as(i64, 2), out.set[0].integer);
+    try std.testing.expectEqual(@as(i64, 3), out.set[1].integer);
 }
 
 test "eval supports if, do, and def!" {

@@ -111,6 +111,9 @@ const Checker = struct {
                     try self.checkValue(scope, entry.value, realized);
                 }
             },
+            .set => |items| {
+                for (items) |item| try self.checkValue(scope, item, realized);
+            },
         }
     }
 

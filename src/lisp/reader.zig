@@ -82,11 +82,17 @@ pub const Reader = struct {
             '(' => self.readDelimited(allocator, .list, ')'),
             '[' => self.readDelimited(allocator, .vector, ']'),
             '{' => self.readMap(allocator),
+            '#' => self.readDispatch(allocator),
             '"' => self.readString(allocator),
             '\'' => self.readQuote(allocator),
             ')', ']', '}' => error.UnexpectedCloseDelimiter,
             else => self.readAtom(allocator),
         };
+    }
+
+    fn readDispatch(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
+        if (self.index + 1 < self.input.len and self.input[self.index + 1] == '{') return self.readSet(allocator);
+        return self.readAtom(allocator);
     }
 
     fn readDelimited(self: *Reader, allocator: std.mem.Allocator, kind: DelimitedKind, closer: u8) ReadError!Value {
@@ -116,7 +122,14 @@ pub const Reader = struct {
         return switch (kind) {
             .list => .{ .list = owned },
             .vector => .{ .vector = owned },
+            .set => .{ .set = owned },
         };
+    }
+
+    fn readSet(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
+        _ = self.advance(); // '#'
+        if (self.peek() != '{') return error.UnexpectedChar;
+        return self.readDelimited(allocator, .set, '}');
     }
 
     fn readMap(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
@@ -256,7 +269,7 @@ pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Valu
     return out.toOwnedSlice();
 }
 
-const DelimitedKind = enum { list, vector };
+const DelimitedKind = enum { list, vector, set };
 
 fn isDelimiter(ch: u8) bool {
     return std.ascii.isWhitespace(ch) or ch == '(' or ch == ')' or ch == '[' or ch == ']' or ch == '{' or ch == '}' or ch == '"' or ch == '\'' or ch == ';';
@@ -333,6 +346,12 @@ test "readOne parses vector and map" {
     try std.testing.expectEqual(@as(usize, 2), map.map.len);
     try std.testing.expect(std.mem.eql(u8, map.map[0].key.keyword, "a"));
     try std.testing.expectEqual(@as(i64, 2), map.map[1].value.integer);
+
+    var set = try readOne(allocator, "#{1 2 3}");
+    defer set.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(set) == .set);
+    try std.testing.expectEqual(@as(usize, 3), set.set.len);
+    try std.testing.expectEqual(@as(i64, 2), set.set[1].integer);
 }
 
 test "readOne skips comments and whitespace" {

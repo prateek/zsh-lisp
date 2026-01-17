@@ -21,6 +21,7 @@ pub fn writeValue(writer: anytype, value: Value) anyerror!void {
         .list => |items| try writeListLike(writer, '(', ')', items),
         .vector => |items| try writeListLike(writer, '[', ']', items),
         .map => |entries| try writeMap(writer, entries),
+        .set => |items| try writeSet(writer, items),
         .builtin => try writer.writeAll("#<builtin>"),
         .lambda => try writer.writeAll("#<fn>"),
         .macro => try writer.writeAll("#<macro>"),
@@ -65,6 +66,15 @@ fn writeMap(writer: anytype, entries: []const MapEntry) anyerror!void {
         try writeValue(writer, entry.key);
         try writer.writeByte(' ');
         try writeValue(writer, entry.value);
+    }
+    try writer.writeByte('}');
+}
+
+fn writeSet(writer: anytype, items: []const Value) anyerror!void {
+    try writer.writeAll("#{");
+    for (items, 0..) |item, i| {
+        if (i != 0) try writer.writeByte(' ');
+        try writeValue(writer, item);
     }
     try writer.writeByte('}');
 }
@@ -140,5 +150,16 @@ test "printer formats core values" {
         const printed = try valueToStringAlloc(allocator, map);
         defer allocator.free(printed);
         try std.testing.expectEqualStrings("{:a 1}", printed);
+    }
+
+    {
+        var items = try allocator.alloc(Value, 2);
+        items[0] = .{ .integer = 1 };
+        items[1] = .{ .integer = 2 };
+        var set = Value{ .set = items };
+        defer set.deinit(allocator);
+        const printed = try valueToStringAlloc(allocator, set);
+        defer allocator.free(printed);
+        try std.testing.expectEqualStrings("#{1 2}", printed);
     }
 }

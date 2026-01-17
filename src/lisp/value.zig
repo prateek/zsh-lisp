@@ -111,6 +111,7 @@ pub const Value = union(enum) {
     list: []Value,
     vector: []Value,
     map: []MapEntry,
+    set: []Value,
     builtin: BuiltinFn,
     lambda: *Lambda,
     macro: *Lambda,
@@ -119,7 +120,7 @@ pub const Value = union(enum) {
         switch (self.*) {
             .nil, .boolean, .integer, .float, .builtin => {},
             .string, .symbol, .keyword => |buf| allocator.free(buf),
-            .list, .vector => |items| {
+            .list, .vector, .set => |items| {
                 for (items) |*item| item.deinit(allocator);
                 allocator.free(items);
             },
@@ -148,6 +149,7 @@ pub const Value = union(enum) {
             .list => |items| .{ .list = try cloneValues(allocator, items) },
             .vector => |items| .{ .vector = try cloneValues(allocator, items) },
             .map => |entries| .{ .map = try cloneEntries(allocator, entries) },
+            .set => |items| .{ .set = try cloneValues(allocator, items) },
             .builtin => |ptr| .{ .builtin = ptr },
             .lambda => |ptr| blk: {
                 ptr.retain();
@@ -173,6 +175,7 @@ pub const Value = union(enum) {
             .list => |av| eqlValues(av, b.list),
             .vector => |av| eqlValues(av, b.vector),
             .map => |av| eqlEntries(av, b.map),
+            .set => |av| eqlValues(av, b.set),
             .builtin => |av| av == b.builtin,
             .lambda => |av| av == b.lambda,
             .macro => |av| av == b.macro,

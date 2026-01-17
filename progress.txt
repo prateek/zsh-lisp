@@ -21,3 +21,4 @@
 2026-01-17 02:52 Harden CI workflow (pin setup-zig + fmt build.zig.zon)
 2026-01-17 03:01 Extend `zsh-lisp check` to report unused locals (let* + fn* params) + tests
 2026-01-17 03:21 Add Lisp `exec` option `:stdio` (`:capture`/`:inherit`/`:ignore`) to control stdio + tests
+2026-01-17 03:39 Add set literals (`#{...}`) (reader/printer/eval/check) + tests

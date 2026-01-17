@@ -74,10 +74,10 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 
 Must:
 - S-expression syntax with a powerful reader and macro system.
-- Status (prototype, 2026-01-16): Reader parses lists/vectors/maps, strings, ints/floats, symbols/keywords, and `'` quote sugar.
+- Status (prototype, 2026-01-17): Reader parses lists/vectors/maps/sets (`#{...}`), strings, ints/floats, symbols/keywords, and `'` quote sugar.
 - Status (prototype, 2026-01-16): Minimal evaluator supports `quote`, `if`, `do`, `def!`, `let*`, `fn*` (lexical closures), and built-in arithmetic/comparison (`+`, `-`, `*`, `/`, `=`).
 - Status (prototype, 2026-01-16): Macro system supports `defmacro!` and `macroexpand`.
-- Status (prototype, 2026-01-16): Deterministic printer supports core values (nil/bool/numbers/strings, symbols/keywords, lists/vectors/maps).
+- Status (prototype, 2026-01-17): Deterministic printer supports core values (nil/bool/numbers/strings, symbols/keywords, lists/vectors/maps/sets).
 - Status (prototype, 2026-01-17): `zsh-lisp repl` supports multi-line input for unterminated forms (continuation prompt `...> `).
 - Status (prototype, 2026-01-17): `zsh-lisp repl` supports history (TTY Up/Down arrows, plus `:history`/`:!` recall) persisted to a history file.
 - Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
