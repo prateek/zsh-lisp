@@ -8,6 +8,7 @@ pub const readAll = @import("lisp/reader.zig").readAll;
 pub const readOne = @import("lisp/reader.zig").readOne;
 pub const readAllWithSourceMap = @import("lisp/reader.zig").readAllWithSourceMap;
 pub const ReadAllWithSourceMapResult = @import("lisp/reader.zig").ReadAllWithSourceMapResult;
+pub const readAllWithSourceMapCached = @import("lisp/parse_cache.zig").readAllWithSourceMapCached;
 pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;

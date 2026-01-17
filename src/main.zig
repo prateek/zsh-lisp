@@ -3821,7 +3821,16 @@ fn runProgram(
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
-    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest);
+    var cache_key_path: ?[]u8 = null;
+    defer if (cache_key_path) |buf| allocator.free(buf);
+
+    var cache_key: ?[]const u8 = source_path;
+    if (source_path) |path| {
+        cache_key_path = std.fs.cwd().realpathAlloc(allocator, path) catch null;
+        if (cache_key_path) |abs| cache_key = abs;
+    }
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, null);
     defer parsed.source_map.deinit(allocator);
 
     const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{

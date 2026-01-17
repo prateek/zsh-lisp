@@ -193,6 +193,7 @@ Should:
 Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Fast startup for scripts (compile cache + prelude snapshots).
+- Status (prototype, 2026-01-17): Add an on-disk reader parse cache for file evaluation (`run`/`load`/`require`) under `.zsh-lisp/cache/parse/` (stores forms + SourceMap spans; invalidated by content hash).
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
 - Status (prototype, 2026-01-17): `zsh-lisp bench` runs a minimal benchmark suite (startup/help + in-process eval), prints JSON results, and supports `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` (budgets still TBD).
 - A stable embedding API (host can run code, call functions, capture diagnostics).

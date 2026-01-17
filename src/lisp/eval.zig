@@ -2,6 +2,7 @@ const builtin_mod = @import("builtin");
 const std = @import("std");
 const shebang = @import("../shebang.zig");
 const shell_backend = @import("../shell_backend.zig");
+const parse_cache = @import("parse_cache.zig");
 const errors = @import("errors.zig");
 const printer = @import("printer.zig");
 const Env = @import("env.zig").Env;
@@ -233,7 +234,7 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
-    var parsed = try @import("reader.zig").readAllWithSourceMap(allocator, parts.rest);
+    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
     defer parsed.source_map.deinit(allocator);
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,
@@ -318,7 +319,7 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
-    var parsed = try @import("reader.zig").readAllWithSourceMap(allocator, parts.rest);
+    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
     defer parsed.source_map.deinit(allocator);
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,
