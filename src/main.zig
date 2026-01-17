@@ -14,6 +14,7 @@ const help =
     \\  zsh-lisp run <file>
     \\  zsh-lisp test <file> [--filter <substring>]
     \\  zsh-lisp repl
+    \\  zsh-lisp lsp
     \\  zsh-lisp init [<dir>]
     \\
     \\Notes:
@@ -22,6 +23,7 @@ const help =
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
+    \\  - `lsp` runs a minimal LSP server over stdio (currently supports formatting).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -68,6 +70,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "repl")) {
         return runRepl(allocator);
+    }
+
+    if (std.mem.eql(u8, subcommand, "lsp")) {
+        return runLsp(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "init")) {
@@ -462,6 +468,402 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     stdout.print("PASS {d} tests\n", .{total}) catch return 1;
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn runLsp(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    if (args_z.len != 2) return usageError();
+
+    var server: LspServer = .{
+        .allocator = allocator,
+        .stdout = stdout,
+        .stderr = stderr,
+    };
+    defer server.deinit();
+
+    const code = server.run() catch |err| {
+        stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    };
+
+    stdout.flush() catch return 1;
+    return code;
+}
+
+const LspPosition = struct {
+    line: u32,
+    character: u32,
+};
+
+const LspRange = struct {
+    start: LspPosition,
+    end: LspPosition,
+};
+
+const LspTextEdit = struct {
+    range: LspRange,
+    newText: []const u8,
+};
+
+const LspInitializeCapabilities = struct {
+    textDocumentSync: u8 = 1,
+    documentFormattingProvider: bool = true,
+};
+
+const LspInitializeResult = struct {
+    capabilities: LspInitializeCapabilities = .{},
+    serverInfo: struct {
+        name: []const u8 = "zsh-lisp",
+        version: []const u8 = "prototype",
+    } = .{},
+};
+
+const LspServer = struct {
+    allocator: std.mem.Allocator,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+    docs: std.StringHashMapUnmanaged([]u8) = .empty,
+    saw_shutdown: bool = false,
+
+    fn deinit(self: *LspServer) void {
+        var it = self.docs.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(@constCast(entry.key_ptr.*));
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.docs.deinit(self.allocator);
+        self.docs = .empty;
+    }
+
+    fn run(self: *LspServer) !u8 {
+        var stdin = std.fs.File.stdin().deprecatedReader();
+
+        while (true) {
+            const msg = (try readLspMessageAlloc(self.allocator, &stdin)) orelse break;
+            defer self.allocator.free(msg);
+
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, msg, .{}) catch |err| {
+                self.stderr.print("Error: LSP parse error: {s}\n", .{@errorName(err)}) catch {};
+                self.stderr.flush() catch {};
+                continue;
+            };
+            defer parsed.deinit();
+
+            if (try self.handleMessage(parsed.value)) |exit_code| return exit_code;
+        }
+
+        return 0;
+    }
+
+    fn handleMessage(self: *LspServer, message: std.json.Value) !?u8 {
+        const obj = switch (message) {
+            .object => |o| o,
+            else => return null,
+        };
+
+        const method_val = obj.get("method") orelse return null;
+        const method = switch (method_val) {
+            .string => |s| s,
+            else => return null,
+        };
+
+        const params = obj.get("params");
+        const maybe_id = obj.get("id");
+
+        if (maybe_id) |id| {
+            if (std.mem.eql(u8, method, "initialize")) {
+                self.saw_shutdown = false;
+                try self.sendResponse(id, LspInitializeResult{});
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "shutdown")) {
+                self.saw_shutdown = true;
+                try self.sendResponse(id, @as(?u8, null));
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/formatting")) {
+                try self.handleFormatting(id, params);
+                return null;
+            }
+
+            try self.sendError(id, -32601, "method not found");
+            return null;
+        }
+
+        // Notifications
+        if (std.mem.eql(u8, method, "exit")) {
+            return if (self.saw_shutdown) 0 else 1;
+        }
+
+        if (std.mem.eql(u8, method, "textDocument/didOpen")) {
+            if (params) |p| try self.handleDidOpen(p);
+            return null;
+        }
+
+        if (std.mem.eql(u8, method, "textDocument/didChange")) {
+            if (params) |p| try self.handleDidChange(p);
+            return null;
+        }
+
+        if (std.mem.eql(u8, method, "textDocument/didClose")) {
+            if (params) |p| self.handleDidClose(p);
+            return null;
+        }
+
+        return null;
+    }
+
+    fn handleDidOpen(self: *LspServer, params: std.json.Value) !void {
+        const doc = jsonObjectField(params, "textDocument") orelse return;
+        const uri = jsonStringField(doc, "uri") orelse return;
+        const text = jsonStringField(doc, "text") orelse return;
+        try self.upsertDoc(uri, text);
+    }
+
+    fn handleDidChange(self: *LspServer, params: std.json.Value) !void {
+        const doc = jsonObjectField(params, "textDocument") orelse return;
+        const uri = jsonStringField(doc, "uri") orelse return;
+        const changes = jsonArrayField(params, "contentChanges") orelse return;
+        if (changes.len == 0) return;
+
+        const last = changes[changes.len - 1];
+        const text = jsonStringField(last, "text") orelse return;
+        try self.upsertDoc(uri, text);
+    }
+
+    fn handleDidClose(self: *LspServer, params: std.json.Value) void {
+        const doc = jsonObjectField(params, "textDocument") orelse return;
+        const uri = jsonStringField(doc, "uri") orelse return;
+
+        if (self.docs.fetchRemove(uri)) |kv| {
+            self.allocator.free(@constCast(kv.key));
+            self.allocator.free(kv.value);
+        }
+    }
+
+    fn handleFormatting(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const empty_edits: []const LspTextEdit = &[_]LspTextEdit{};
+
+        const p = params orelse {
+            try self.sendResponse(id, empty_edits);
+            return;
+        };
+
+        const doc = jsonObjectField(p, "textDocument") orelse {
+            try self.sendResponse(id, empty_edits);
+            return;
+        };
+
+        const uri = jsonStringField(doc, "uri") orelse {
+            try self.sendResponse(id, empty_edits);
+            return;
+        };
+
+        const source = self.docs.get(uri) orelse {
+            try self.sendResponse(id, empty_edits);
+            return;
+        };
+
+        var formatted = std.array_list.Managed(u8).init(self.allocator);
+        defer formatted.deinit();
+
+        formatSource(self.allocator, source, formatted.writer()) catch |err| {
+            try self.sendError(id, -32603, @errorName(err));
+            return;
+        };
+
+        const edit: LspTextEdit = .{
+            .range = .{
+                .start = .{ .line = 0, .character = 0 },
+                .end = lspDocEndPositionUtf16(source),
+            },
+            .newText = formatted.items,
+        };
+        const edits: []const LspTextEdit = &[_]LspTextEdit{edit};
+        try self.sendResponse(id, edits);
+    }
+
+    fn upsertDoc(self: *LspServer, uri: []const u8, text: []const u8) !void {
+        if (self.docs.getEntry(uri)) |entry| {
+            const text_owned = try self.allocator.dupe(u8, text);
+            errdefer self.allocator.free(text_owned);
+
+            self.allocator.free(entry.value_ptr.*);
+            entry.value_ptr.* = text_owned;
+            return;
+        }
+
+        const uri_owned = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(uri_owned);
+
+        const text_owned = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_owned);
+
+        try self.docs.put(self.allocator, uri_owned, text_owned);
+    }
+
+    fn sendResponse(self: *LspServer, id: std.json.Value, result: anytype) !void {
+        const Payload = struct {
+            jsonrpc: []const u8 = "2.0",
+            id: std.json.Value,
+            result: @TypeOf(result),
+        };
+
+        try self.sendPayload(Payload{
+            .id = id,
+            .result = result,
+        });
+    }
+
+    fn sendError(self: *LspServer, id: std.json.Value, code: i32, message: []const u8) !void {
+        const Payload = struct {
+            jsonrpc: []const u8 = "2.0",
+            id: std.json.Value,
+            @"error": struct {
+                code: i32,
+                message: []const u8,
+            },
+        };
+
+        try self.sendPayload(Payload{
+            .id = id,
+            .@"error" = .{ .code = code, .message = message },
+        });
+    }
+
+    fn sendPayload(self: *LspServer, payload: anytype) !void {
+        var out: std.io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+
+        const writer = &out.writer;
+        try std.json.Stringify.value(payload, .{}, writer);
+
+        const body = out.written();
+        try self.stdout.print("Content-Length: {d}\r\n\r\n", .{body.len});
+        try self.stdout.writeAll(body);
+        try self.stdout.flush();
+    }
+};
+
+fn readLspMessageAlloc(allocator: std.mem.Allocator, reader: anytype) !?[]u8 {
+    const max_header_bytes = 8 * 1024;
+    const max_body_bytes = 16 * 1024 * 1024;
+
+    var content_length: ?usize = null;
+    var header_buf: [max_header_bytes]u8 = undefined;
+
+    while (true) {
+        const maybe_line = try reader.readUntilDelimiterOrEof(&header_buf, '\n');
+        const line_raw = maybe_line orelse return null;
+        var line = line_raw;
+        if (line.len > 0 and line[line.len - 1] == '\r') {
+            line = line[0 .. line.len - 1];
+        }
+
+        if (line.len == 0) {
+            if (content_length == null) continue;
+            break;
+        }
+
+        const prefix = "Content-Length:";
+        if (std.mem.startsWith(u8, line, prefix)) {
+            const rest = std.mem.trimLeft(u8, line[prefix.len..], " \t");
+            const n = std.fmt.parseInt(usize, rest, 10) catch return error.InvalidContentLength;
+            if (n > max_body_bytes) return error.MessageTooLarge;
+            content_length = n;
+        }
+    }
+
+    const n = content_length orelse return error.MissingContentLength;
+    const body = try allocator.alloc(u8, n);
+    errdefer allocator.free(body);
+    try reader.readNoEof(body);
+    return body;
+}
+
+fn jsonObjectField(value: std.json.Value, key: []const u8) ?std.json.Value {
+    return switch (value) {
+        .object => |obj| obj.get(key),
+        else => null,
+    };
+}
+
+fn jsonArrayField(value: std.json.Value, key: []const u8) ?[]const std.json.Value {
+    const field = jsonObjectField(value, key) orelse return null;
+    return switch (field) {
+        .array => |arr| arr.items,
+        else => null,
+    };
+}
+
+fn jsonStringField(value: std.json.Value, key: []const u8) ?[]const u8 {
+    const field = jsonObjectField(value, key) orelse return null;
+    return switch (field) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn lspDocEndPositionUtf16(text: []const u8) LspPosition {
+    var line: u32 = 0;
+    var character: u32 = 0;
+
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            line += 1;
+            character = 0;
+            i += 1;
+            continue;
+        }
+
+        const len_u3 = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            character += 1;
+            i += 1;
+            continue;
+        };
+        const len: usize = @intCast(len_u3);
+        if (i + len > text.len) {
+            character += 1;
+            break;
+        }
+
+        const slice = text[i .. i + len];
+        const cp: u21 = switch (len) {
+            1 => slice[0],
+            2 => std.unicode.utf8Decode2(slice[0..2].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            3 => std.unicode.utf8Decode3(slice[0..3].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            4 => std.unicode.utf8Decode4(slice[0..4].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            else => unreachable,
+        };
+
+        character += @intCast(std.unicode.utf16CodepointSequenceLength(cp) catch 1);
+        i += len;
+    }
+
+    return .{ .line = line, .character = character };
 }
 
 const init_readme =
@@ -1486,6 +1888,32 @@ test "formatSource preserves shebang line" {
     ;
     try formatSource(allocator, source, out.writer());
     try std.testing.expectEqualStrings("#!/usr/bin/env zsh-lisp\n(+ 1 2)\n", out.items);
+}
+
+test "lspDocEndPositionUtf16 counts utf16 code units" {
+    {
+        const pos = lspDocEndPositionUtf16("abc");
+        try std.testing.expectEqual(@as(u32, 0), pos.line);
+        try std.testing.expectEqual(@as(u32, 3), pos.character);
+    }
+
+    {
+        const pos = lspDocEndPositionUtf16("a\nb");
+        try std.testing.expectEqual(@as(u32, 1), pos.line);
+        try std.testing.expectEqual(@as(u32, 1), pos.character);
+    }
+
+    {
+        const pos = lspDocEndPositionUtf16("a😀b");
+        try std.testing.expectEqual(@as(u32, 0), pos.line);
+        try std.testing.expectEqual(@as(u32, 4), pos.character);
+    }
+
+    {
+        const pos = lspDocEndPositionUtf16("a\n😀");
+        try std.testing.expectEqual(@as(u32, 1), pos.line);
+        try std.testing.expectEqual(@as(u32, 2), pos.character);
+    }
 }
 
 test "stripShebang removes the first line when present" {

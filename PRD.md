@@ -184,6 +184,7 @@ Should:
 
 Must:
 - Language server (LSP): completion, hover docs, go-to-def, rename, diagnostics.
+  - Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting`.
 - Syntax highlighting (tree-sitter or similar).
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 
@@ -199,7 +200,7 @@ Should:
 
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
-  - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `check`, `fmt`, `run`, `test`, `repl`, and `--help`.
+  - Status (prototype, 2026-01-17): Zig project scaffolding exists; `zsh-lisp` implements `exec`, `check`, `fmt`, `run`, `test`, `repl`, `lsp`, `init`, and `--help`.
   - Status (prototype, 2026-01-17): `zsh-lisp init [<dir>]` creates `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, and `.github/workflows/ci.yml`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
