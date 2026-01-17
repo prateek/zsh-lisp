@@ -103,6 +103,7 @@ Must:
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection).
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdio :inherit}` / `{:stdio :ignore}` to avoid capturing stdout/stderr into memory.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:max-output-bytes <n>}` to control capture limits when `:stdio` is `:capture`.
+  - Status (prototype, 2026-01-17): Lisp builtin `exec` supports per-stream `:stdout` / `:stderr` options, including `{:file "<path>" :append <bool?>}` to redirect output to files.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
@@ -110,6 +111,7 @@ Must:
   - Status (prototype, 2026-01-17): Lisp builtin `exec` throws on non-zero exit or signals by default; opt out with `{:check false}` to always receive the structured result map.
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
 - Redirection and file descriptor control.
+  - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:cwd <dir> :env <map>} ...)` supports `:cwd` and `:env` overrides.

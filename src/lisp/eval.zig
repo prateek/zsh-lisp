@@ -576,18 +576,128 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     return .{ .boolean = true };
 }
 
-const ExecStdio = enum { capture, inherit, ignore };
+const ExecFileRedirect = struct {
+    path: []const u8,
+    append: bool,
+};
 
-fn execStdioFromValue(value: Value) anyerror!ExecStdio {
-    const kw = switch (value) {
-        .keyword => |out| out,
-        else => return error.ExpectedKeyword,
-    };
+const ExecStream = union(enum) {
+    capture,
+    inherit,
+    ignore,
+    file: ExecFileRedirect,
+};
 
+fn execStreamFromKeyword(kw: []const u8) ?ExecStream {
     if (std.mem.eql(u8, kw, "capture")) return .capture;
     if (std.mem.eql(u8, kw, "inherit")) return .inherit;
     if (std.mem.eql(u8, kw, "ignore")) return .ignore;
-    return error.UnknownOption;
+    return null;
+}
+
+fn execStreamFromValue(value: Value) anyerror!ExecStream {
+    switch (value) {
+        .keyword => |kw| return execStreamFromKeyword(kw) orelse error.UnknownOption,
+        .map => |entries| {
+            var path: ?[]const u8 = null;
+            var append = false;
+
+            for (entries) |entry| {
+                const key = switch (entry.key) {
+                    .keyword => |kw| kw,
+                    else => return error.ExpectedKeyword,
+                };
+
+                if (std.mem.eql(u8, key, "file")) {
+                    path = switch (entry.value) {
+                        .string => |s| s,
+                        else => return error.ExpectedString,
+                    };
+                    continue;
+                }
+
+                if (std.mem.eql(u8, key, "append")) {
+                    append = switch (entry.value) {
+                        .boolean => |b| b,
+                        else => return error.ExpectedBoolean,
+                    };
+                    continue;
+                }
+
+                return error.UnknownOption;
+            }
+
+            const path_slice = path orelse return error.InvalidOptionValue;
+            return .{ .file = .{ .path = path_slice, .append = append } };
+        },
+        else => return error.ExpectedKeyword,
+    }
+}
+
+fn execStreamChildStdIo(stream: ExecStream) std.process.Child.StdIo {
+    return switch (stream) {
+        .capture, .file => .Pipe,
+        .inherit => .Inherit,
+        .ignore => .Ignore,
+    };
+}
+
+fn openRedirectFile(cwd: ?[]const u8, path: []const u8, append: bool) !std.fs.File {
+    const flags: std.fs.File.CreateFlags = .{ .truncate = !append };
+
+    if (std.fs.path.isAbsolute(path)) {
+        const file = try std.fs.createFileAbsolute(path, flags);
+        if (append) try file.seekFromEnd(0);
+        return file;
+    }
+
+    if (cwd) |cwd_path| {
+        var dir: std.fs.Dir = if (std.fs.path.isAbsolute(cwd_path))
+            try std.fs.openDirAbsolute(cwd_path, .{})
+        else
+            try std.fs.cwd().openDir(cwd_path, .{});
+        defer dir.close();
+
+        const file = try dir.createFile(path, flags);
+        if (append) try file.seekFromEnd(0);
+        return file;
+    }
+
+    const file = try std.fs.cwd().createFile(path, flags);
+    if (append) try file.seekFromEnd(0);
+    return file;
+}
+
+fn resolveRedirectPath(allocator: std.mem.Allocator, cwd: ?[]const u8, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        return try std.fs.path.resolve(allocator, &[_][]const u8{path});
+    }
+
+    const base = cwd orelse ".";
+    if (std.fs.path.isAbsolute(base)) {
+        return try std.fs.path.resolve(allocator, &[_][]const u8{ base, path });
+    }
+
+    const cwd_abs = try std.fs.cwd().realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+
+    return try std.fs.path.resolve(allocator, &[_][]const u8{ cwd_abs, base, path });
+}
+
+fn redirectsShareFile(
+    allocator: std.mem.Allocator,
+    cwd: ?[]const u8,
+    stdout_redirect: ExecFileRedirect,
+    stderr_redirect: ExecFileRedirect,
+) anyerror!bool {
+    if (stdout_redirect.append != stderr_redirect.append) return error.InvalidOptionValue;
+    if (std.mem.eql(u8, stdout_redirect.path, stderr_redirect.path)) return true;
+
+    const stdout_path = try resolveRedirectPath(allocator, cwd, stdout_redirect.path);
+    defer allocator.free(stdout_path);
+    const stderr_path = try resolveRedirectPath(allocator, cwd, stderr_redirect.path);
+    defer allocator.free(stderr_path);
+    return std.mem.eql(u8, stdout_path, stderr_path);
 }
 
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -596,7 +706,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
     var check_exit = true;
-    var stdio: ExecStdio = .capture;
+    var stdout_stream: ExecStream = .capture;
+    var stderr_stream: ExecStream = .capture;
     var max_output_bytes: usize = 1024 * 1024;
     var stdin_bytes: ?[]const u8 = null;
     var stdin_owned: ?[]u8 = null;
@@ -619,7 +730,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 &cwd,
                 &shell_mode,
                 &check_exit,
-                &stdio,
+                &stdout_stream,
+                &stderr_stream,
                 &max_output_bytes,
                 &stdin_bytes,
                 &stdin_owned,
@@ -658,109 +770,57 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     var timer = try std.time.Timer.start();
 
-    if (stdio != .capture) {
-        var child = std.process.Child.init(argv, allocator);
-        const stdio_behavior: std.process.Child.StdIo = if (stdio == .inherit) .Inherit else .Ignore;
-        const stdin_behavior: std.process.Child.StdIo = if (stdin_bytes != null) .Pipe else stdio_behavior;
-        child.cwd = cwd;
-        child.env_map = if (has_env_map) &env_map else null;
-        child.stdin_behavior = stdin_behavior;
-        child.stdout_behavior = stdio_behavior;
-        child.stderr_behavior = stdio_behavior;
+    const stdout_behavior = execStreamChildStdIo(stdout_stream);
+    const stderr_behavior = execStreamChildStdIo(stderr_stream);
+    const output_piped = stdout_behavior == .Pipe or stderr_behavior == .Pipe;
 
-        try child.spawn();
-        errdefer {
-            _ = child.kill() catch {};
-            _ = child.wait() catch {};
-        }
+    var stdout_file: std.fs.File = undefined;
+    var has_stdout_file = false;
+    defer if (has_stdout_file) stdout_file.close();
+    var stderr_file: std.fs.File = undefined;
+    var has_stderr_file = false;
+    defer if (has_stderr_file) stderr_file.close();
 
-        if (stdin_bytes) |bytes| {
-            if (child.stdin) |*stdin_file| {
-                stdin_file.writeAll(bytes) catch |err| {
-                    if (err != error.BrokenPipe) return err;
-                };
-                stdin_file.close();
-                child.stdin = null;
-            }
-        }
+    var stdout_redirect: ?ExecFileRedirect = null;
+    var stderr_redirect: ?ExecFileRedirect = null;
 
-        const term = try child.wait();
-        const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
-
-        if (check_exit) {
-            const exec_err: ?anyerror = switch (term) {
-                .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
-                .Signal, .Stopped => error.ExecSignaled,
-                else => error.ExecFailed,
-            };
-
-            if (exec_err) |err| return err;
-        }
-
-        const entries = try allocator.alloc(MapEntry, 7);
-        var count: usize = 0;
-        errdefer {
-            for (entries[0..count]) |*entry| {
-                entry.key.deinit(allocator);
-                entry.value.deinit(allocator);
-            }
-            allocator.free(entries);
-        }
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "exit"),
-            .value = execExitValue(term),
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "signal"),
-            .value = execSignalValue(term),
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "duration-ms"),
-            .value = .{ .integer = duration_ms },
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "out"),
-            .value = .nil,
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "out-b64"),
-            .value = .nil,
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "err"),
-            .value = .nil,
-        };
-        count += 1;
-
-        entries[count] = .{
-            .key = try keywordValue(allocator, "err-b64"),
-            .value = .nil,
-        };
-        count += 1;
-
-        return .{ .map = entries };
+    switch (stdout_stream) {
+        .file => |redirect| stdout_redirect = redirect,
+        else => {},
+    }
+    switch (stderr_stream) {
+        .file => |redirect| stderr_redirect = redirect,
+        else => {},
     }
 
-    var stdout: std.ArrayList(u8) = .empty;
-    defer stdout.deinit(allocator);
-    var stderr: std.ArrayList(u8) = .empty;
-    defer stderr.deinit(allocator);
+    var shared_redirect_file = false;
+    if (stdout_redirect) |stdout_r| {
+        if (stderr_redirect) |stderr_r| {
+            shared_redirect_file = try redirectsShareFile(allocator, cwd, stdout_r, stderr_r);
+        }
+    }
+
+    if (stdout_redirect) |redirect| {
+        stdout_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+        has_stdout_file = true;
+    }
+
+    if (stderr_redirect) |redirect| {
+        if (!shared_redirect_file) {
+            stderr_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+            has_stderr_file = true;
+        }
+    }
 
     var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = if (stdin_bytes != null) .Pipe else .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
+    child.stdin_behavior = if (stdin_bytes != null)
+        .Pipe
+    else if (stdout_behavior == .Inherit or stderr_behavior == .Inherit)
+        .Inherit
+    else
+        .Ignore;
+    child.stdout_behavior = stdout_behavior;
+    child.stderr_behavior = stderr_behavior;
     child.cwd = cwd;
     child.env_map = if (has_env_map) &env_map else null;
 
@@ -778,22 +838,117 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     if (stdin_bytes) |bytes| {
-        if (builtin_mod.single_threaded) return error.StdinUnsupported;
+        if (output_piped and builtin_mod.single_threaded) return error.StdinUnsupported;
 
-        var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
-        child.stdin = null;
-        errdefer stdin_file.close();
+        if (output_piped) {
+            var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
+            child.stdin = null;
+            errdefer stdin_file.close();
 
-        stdin_writer = .{
-            .file = stdin_file,
-            .bytes = bytes,
-        };
+            stdin_writer = .{
+                .file = stdin_file,
+                .bytes = bytes,
+            };
 
-        stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
-        has_stdin_thread = true;
+            stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+            has_stdin_thread = true;
+        } else if (child.stdin) |*stdin_file| {
+            stdin_file.writeAll(bytes) catch |err| {
+                if (err != error.BrokenPipe) return err;
+            };
+            stdin_file.close();
+            child.stdin = null;
+        }
     }
 
-    try child.collectOutput(allocator, &stdout, &stderr, max_output_bytes);
+    var stdout_bytes: ?[]u8 = null;
+    var stderr_bytes: ?[]u8 = null;
+    errdefer {
+        if (stdout_bytes) |buf| allocator.free(buf);
+        if (stderr_bytes) |buf| allocator.free(buf);
+    }
+
+    if (output_piped) {
+        if (stdout_behavior == .Pipe and stderr_behavior == .Pipe) {
+            var poller = std.Io.poll(allocator, enum { stdout, stderr }, .{
+                .stdout = child.stdout.?,
+                .stderr = child.stderr.?,
+            });
+            defer poller.deinit();
+
+            while (try poller.poll()) {
+                if (stdout_stream == .capture and poller.reader(.stdout).bufferedLen() > max_output_bytes)
+                    return error.StdoutStreamTooLong;
+                if (stderr_stream == .capture and poller.reader(.stderr).bufferedLen() > max_output_bytes)
+                    return error.StderrStreamTooLong;
+
+                if (stdout_redirect) |_| {
+                    const r = poller.reader(.stdout);
+                    const buf = r.buffered();
+                    if (buf.len > 0) {
+                        try stdout_file.writeAll(buf);
+                        r.seek = 0;
+                        r.end = 0;
+                    }
+                }
+
+                if (stderr_redirect) |_| {
+                    const r = poller.reader(.stderr);
+                    const buf = r.buffered();
+                    if (buf.len > 0) {
+                        const file = if (shared_redirect_file) stdout_file else stderr_file;
+                        try file.writeAll(buf);
+                        r.seek = 0;
+                        r.end = 0;
+                    }
+                }
+            }
+
+            if (stdout_stream == .capture) stdout_bytes = try poller.toOwnedSlice(.stdout);
+            if (stderr_stream == .capture) stderr_bytes = try poller.toOwnedSlice(.stderr);
+        } else if (stdout_behavior == .Pipe) {
+            var poller = std.Io.poll(allocator, enum { stdout }, .{ .stdout = child.stdout.? });
+            defer poller.deinit();
+
+            while (try poller.poll()) {
+                if (stdout_stream == .capture and poller.reader(.stdout).bufferedLen() > max_output_bytes)
+                    return error.StdoutStreamTooLong;
+
+                if (stdout_redirect) |_| {
+                    const r = poller.reader(.stdout);
+                    const buf = r.buffered();
+                    if (buf.len > 0) {
+                        try stdout_file.writeAll(buf);
+                        r.seek = 0;
+                        r.end = 0;
+                    }
+                }
+            }
+
+            if (stdout_stream == .capture) stdout_bytes = try poller.toOwnedSlice(.stdout);
+        } else {
+            var poller = std.Io.poll(allocator, enum { stderr }, .{ .stderr = child.stderr.? });
+            defer poller.deinit();
+
+            while (try poller.poll()) {
+                if (stderr_stream == .capture and poller.reader(.stderr).bufferedLen() > max_output_bytes)
+                    return error.StderrStreamTooLong;
+
+                if (stderr_redirect) |_| {
+                    const r = poller.reader(.stderr);
+                    const buf = r.buffered();
+                    if (buf.len > 0) {
+                        const file = if (shared_redirect_file) stdout_file else stderr_file;
+                        try file.writeAll(buf);
+                        r.seek = 0;
+                        r.end = 0;
+                    }
+                }
+            }
+
+            if (stderr_stream == .capture) stderr_bytes = try poller.toOwnedSlice(.stderr);
+        }
+    }
 
     if (has_stdin_thread) {
         stdin_thread.join();
@@ -804,9 +959,6 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     const term = try child.wait();
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
-    const stdout_bytes = try stdout.toOwnedSlice(allocator);
-    const stderr_bytes = try stderr.toOwnedSlice(allocator);
-
     if (check_exit) {
         const exec_err: ?anyerror = switch (term) {
             .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
@@ -815,28 +967,13 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         };
 
         if (exec_err) |err| {
-            allocator.free(stdout_bytes);
-            allocator.free(stderr_bytes);
             return err;
         }
     }
 
-    const out_b64 = try base64Alloc(allocator, stdout_bytes);
-    var out_b64_owned: ?[]u8 = out_b64;
-    errdefer if (out_b64_owned) |buf| allocator.free(buf);
-
-    const err_b64 = try base64Alloc(allocator, stderr_bytes);
-    var err_b64_owned: ?[]u8 = err_b64;
-    errdefer if (err_b64_owned) |buf| allocator.free(buf);
-
     const entries = try allocator.alloc(MapEntry, 7);
     var count: usize = 0;
-    var stdout_needs_free = true;
-    var stderr_needs_free = true;
     errdefer {
-        if (stdout_needs_free) allocator.free(stdout_bytes);
-        if (stderr_needs_free) allocator.free(stderr_bytes);
-
         for (entries[0..count]) |*entry| {
             entry.key.deinit(allocator);
             entry.value.deinit(allocator);
@@ -862,38 +999,56 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     };
     count += 1;
 
-    const stdout_is_utf8 = std.unicode.utf8ValidateSlice(stdout_bytes);
+    var stdout_b64_owned: ?[]u8 = null;
+    errdefer if (stdout_b64_owned) |buf| allocator.free(buf);
+
+    const stdout_str: ?[]u8 = if (stdout_bytes) |buf| if (std.unicode.utf8ValidateSlice(buf)) buf else null else null;
     entries[count] = .{
         .key = try keywordValue(allocator, "out"),
-        .value = if (stdout_is_utf8) .{ .string = stdout_bytes } else .nil,
+        .value = if (stdout_str) |s| .{ .string = s } else .nil,
     };
-    if (stdout_is_utf8) stdout_needs_free = false;
     count += 1;
 
     entries[count] = .{
         .key = try keywordValue(allocator, "out-b64"),
-        .value = .{ .string = out_b64 },
+        .value = .nil,
     };
-    out_b64_owned = null;
+    if (stdout_bytes) |buf| {
+        const out_b64 = try base64Alloc(allocator, buf);
+        stdout_b64_owned = out_b64;
+        entries[count].value = .{ .string = out_b64 };
+        stdout_b64_owned = null;
+    }
     count += 1;
 
-    const stderr_is_utf8 = std.unicode.utf8ValidateSlice(stderr_bytes);
+    var stderr_b64_owned: ?[]u8 = null;
+    errdefer if (stderr_b64_owned) |buf| allocator.free(buf);
+
+    const stderr_str: ?[]u8 = if (stderr_bytes) |buf| if (std.unicode.utf8ValidateSlice(buf)) buf else null else null;
     entries[count] = .{
         .key = try keywordValue(allocator, "err"),
-        .value = if (stderr_is_utf8) .{ .string = stderr_bytes } else .nil,
+        .value = if (stderr_str) |s| .{ .string = s } else .nil,
     };
-    if (stderr_is_utf8) stderr_needs_free = false;
     count += 1;
 
     entries[count] = .{
         .key = try keywordValue(allocator, "err-b64"),
-        .value = .{ .string = err_b64 },
+        .value = .nil,
     };
-    err_b64_owned = null;
+    if (stderr_bytes) |buf| {
+        const err_b64 = try base64Alloc(allocator, buf);
+        stderr_b64_owned = err_b64;
+        entries[count].value = .{ .string = err_b64 };
+        stderr_b64_owned = null;
+    }
     count += 1;
 
-    if (stdout_needs_free) allocator.free(stdout_bytes);
-    if (stderr_needs_free) allocator.free(stderr_bytes);
+    if (stdout_bytes) |buf| {
+        if (stdout_str == null) allocator.free(buf);
+    }
+    if (stderr_bytes) |buf| {
+        if (stderr_str == null) allocator.free(buf);
+    }
 
     return .{ .map = entries };
 }
@@ -904,13 +1059,21 @@ fn applyExecOptions(
     cwd: *?[]const u8,
     shell_mode: *bool,
     check_exit: *bool,
-    stdio: *ExecStdio,
+    stdout_stream: *ExecStream,
+    stderr_stream: *ExecStream,
     max_output_bytes: *usize,
     stdin_bytes: *?[]const u8,
     stdin_owned: *?[]u8,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
+    var stdio_set = false;
+    var stdio_value: ExecStream = .capture;
+    var stdout_set = false;
+    var stderr_set = false;
+    var stdout_value: ExecStream = .capture;
+    var stderr_value: ExecStream = .capture;
+
     for (options) |entry| {
         const key = switch (entry.key) {
             .keyword => |kw| kw,
@@ -942,7 +1105,25 @@ fn applyExecOptions(
         }
 
         if (std.mem.eql(u8, key, "stdio")) {
-            stdio.* = try execStdioFromValue(entry.value);
+            const kw = switch (entry.value) {
+                .keyword => |out| out,
+                else => return error.ExpectedKeyword,
+            };
+            const stream = execStreamFromKeyword(kw) orelse return error.UnknownOption;
+            stdio_set = true;
+            stdio_value = stream;
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdout")) {
+            stdout_set = true;
+            stdout_value = try execStreamFromValue(entry.value);
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stderr")) {
+            stderr_set = true;
+            stderr_value = try execStreamFromValue(entry.value);
             continue;
         }
 
@@ -1013,6 +1194,13 @@ fn applyExecOptions(
 
         return error.UnknownOption;
     }
+
+    if (stdio_set) {
+        stdout_stream.* = stdio_value;
+        stderr_stream.* = stdio_value;
+    }
+    if (stdout_set) stdout_stream.* = stdout_value;
+    if (stderr_set) stderr_stream.* = stderr_value;
 }
 
 fn envKeySlice(value: Value) anyerror![]const u8 {
@@ -1863,6 +2051,173 @@ test "exec supports :max-output-bytes for captured output" {
     const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
     try std.testing.expectEqual(bytes, stdout.len);
     try std.testing.expect(mapKeywordString(out.map, "out-b64") != null);
+}
+
+test "exec supports :stdout {:file ...} to redirect stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const out_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "out.txt" });
+    defer allocator.free(out_path);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:stdout {{:file \"{s}\"}}}} \"/bin/echo\" \"hello\")",
+        .{out_path},
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+    try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+    try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "out.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("hello\n", contents);
+}
+
+test "exec supports :stderr {:file ... :append true} to append stderr" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const err_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "err.txt" });
+    defer allocator.free(err_path);
+
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "(exec {{:stderr {{:file \"{s}\"}}}} \"/bin/sh\" \"-c\" \"echo first >&2\")",
+            .{err_path},
+        );
+        defer allocator.free(input);
+
+        var out = try evalOne(allocator, env, input);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "out") orelse "<missing>");
+        try std.testing.expectEqualStrings("", mapKeywordString(out.map, "out-b64") orelse "<missing>");
+        try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+        try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+    }
+
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "(exec {{:stderr {{:file \"{s}\" :append true}}}} \"/bin/sh\" \"-c\" \"echo second >&2\")",
+            .{err_path},
+        );
+        defer allocator.free(input);
+
+        var out = try evalOne(allocator, env, input);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "out") orelse "<missing>");
+        try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+        try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+    }
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "err.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("first\nsecond\n", contents);
+}
+
+test "exec resolves relative redirect paths against :cwd" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("work");
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:cwd \"{s}\" :stdout {{:file \"out.txt\"}}}} \"/bin/echo\" \"hi\")",
+        .{cwd_abs},
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "work/out.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("hi\n", contents);
+}
+
+test "exec shares a redirect file target even when paths differ" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("work");
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const file_abs = try std.fs.path.join(allocator, &[_][]const u8{ cwd_abs, "combined.txt" });
+    defer allocator.free(file_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:cwd \"{s}\" :stdout {{:file \"combined.txt\"}} :stderr {{:file \"{s}\"}}}} \"/bin/sh\" \"-c\" \"echo out; echo err >&2\")",
+        .{ cwd_abs, file_abs },
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "work/combined.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "out\n"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
 }
 
 test "load evaluates a file (ignores shebang) and returns the last value" {
