@@ -1444,7 +1444,9 @@ fn writeJsonError(stdout: *std.io.Writer, error_name: []const u8) !void {
 }
 
 fn writeReplError(stderr: *std.io.Writer, err: anytype) void {
-    stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+    zsh_lisp.lisp.writeError(stderr, err) catch {
+        stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+    };
     stderr.flush() catch {};
 }
 

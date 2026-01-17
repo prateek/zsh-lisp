@@ -1,0 +1,281 @@
+const std = @import("std");
+
+pub const ErrorContext = struct {
+    err: ?anyerror = null,
+    payload: Payload = .none,
+};
+
+const Payload = union(enum) {
+    none,
+    unbound_symbol: ShortString,
+    expected_arity: ExpectedArity,
+    exec_term: ExecTerm,
+    stream_too_long: StreamTooLong,
+};
+
+const ExpectedArity = struct {
+    min: usize,
+    max: ?usize,
+    got: usize,
+    callee: ShortString = .{},
+};
+
+const ExecTerm = struct {
+    exit: ?u8 = null,
+    signal: ?u32 = null,
+};
+
+const StreamTooLong = struct {
+    stream: Stream,
+    max_output_bytes: usize,
+};
+
+pub const Stream = enum {
+    stdout,
+    stderr,
+};
+
+const ShortString = struct {
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ShortString, value: []const u8) void {
+        self.len = @min(value.len, self.buf.len);
+        std.mem.copyForwards(u8, self.buf[0..self.len], value[0..self.len]);
+    }
+
+    fn slice(self: *const ShortString) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+threadlocal var last_context: ErrorContext = .{};
+
+pub fn clearContext() void {
+    last_context = .{};
+}
+
+pub fn failUnboundSymbol(name: []const u8) anyerror {
+    var symbol: ShortString = .{};
+    symbol.set(name);
+    last_context = .{
+        .err = error.UnboundSymbol,
+        .payload = .{ .unbound_symbol = symbol },
+    };
+    return error.UnboundSymbol;
+}
+
+pub fn failExpectedArity(callee: ?[]const u8, min: usize, max: ?usize, got: usize) anyerror {
+    var callee_buf: ShortString = .{};
+    if (callee) |name| callee_buf.set(name);
+
+    last_context = .{
+        .err = error.ExpectedArity,
+        .payload = .{
+            .expected_arity = .{
+                .min = min,
+                .max = max,
+                .got = got,
+                .callee = callee_buf,
+            },
+        },
+    };
+    return error.ExpectedArity;
+}
+
+pub fn failExecNonZeroExit(term: std.process.Child.Term) anyerror {
+    setExecTerm(term, error.ExecNonZeroExit);
+    return error.ExecNonZeroExit;
+}
+
+pub fn failExecSignaled(term: std.process.Child.Term) anyerror {
+    setExecTerm(term, error.ExecSignaled);
+    return error.ExecSignaled;
+}
+
+pub fn failExecFailed(term: std.process.Child.Term) anyerror {
+    setExecTerm(term, error.ExecFailed);
+    return error.ExecFailed;
+}
+
+fn setExecTerm(term: std.process.Child.Term, err: anyerror) void {
+    var ctx: ExecTerm = .{};
+    switch (term) {
+        .Exited => |code| ctx.exit = code,
+        .Signal => |sig| ctx.signal = sig,
+        .Stopped => |sig| ctx.signal = sig,
+        else => {},
+    }
+    last_context = .{
+        .err = err,
+        .payload = .{ .exec_term = ctx },
+    };
+}
+
+pub fn failStdoutStreamTooLong(max_output_bytes: usize) anyerror {
+    setStreamTooLong(.stdout, max_output_bytes, error.StdoutStreamTooLong);
+    return error.StdoutStreamTooLong;
+}
+
+pub fn failStderrStreamTooLong(max_output_bytes: usize) anyerror {
+    setStreamTooLong(.stderr, max_output_bytes, error.StderrStreamTooLong);
+    return error.StderrStreamTooLong;
+}
+
+fn setStreamTooLong(stream: Stream, max_output_bytes: usize, err: anyerror) void {
+    last_context = .{
+        .err = err,
+        .payload = .{
+            .stream_too_long = .{
+                .stream = stream,
+                .max_output_bytes = max_output_bytes,
+            },
+        },
+    };
+}
+
+pub fn writeError(writer: anytype, err: anytype) !void {
+    const err_any: anyerror = err;
+    defer if (last_context.err) |ctx_err| {
+        if (ctx_err == err_any) clearContext();
+    };
+
+    switch (err_any) {
+        error.UnboundSymbol => {
+            const symbol = switch (last_context.payload) {
+                .unbound_symbol => |value| value.slice(),
+                else => "",
+            };
+            if (symbol.len > 0) {
+                try writer.print("Error: Unbound symbol: {s}\n", .{symbol});
+            } else {
+                try writer.writeAll("Error: Unbound symbol\n");
+            }
+        },
+        error.ExpectedArity => {
+            const ctx = switch (last_context.payload) {
+                .expected_arity => |value| value,
+                else => null,
+            };
+
+            if (ctx) |arity| {
+                const has_callee = arity.callee.len > 0;
+                if (has_callee) {
+                    try writer.print("Error: Wrong number of args for {s}: ", .{arity.callee.slice()});
+                } else {
+                    try writer.writeAll("Error: Wrong number of args: ");
+                }
+
+                if (arity.max) |max| {
+                    if (max == arity.min) {
+                        try writer.print("expected {d}, got {d}\n", .{ arity.min, arity.got });
+                    } else {
+                        try writer.print("expected {d}-{d}, got {d}\n", .{ arity.min, max, arity.got });
+                    }
+                } else {
+                    try writer.print("expected at least {d}, got {d}\n", .{ arity.min, arity.got });
+                }
+            } else {
+                try writer.writeAll("Error: Wrong number of args\n");
+            }
+        },
+        error.ExecNonZeroExit => {
+            const exit_code = switch (last_context.payload) {
+                .exec_term => |value| value.exit,
+                else => null,
+            };
+            if (exit_code) |code| {
+                try writer.print("Error: Command exited with code {d}\n", .{code});
+            } else {
+                try writer.writeAll("Error: Command exited non-zero\n");
+            }
+        },
+        error.ExecSignaled => {
+            const signal = switch (last_context.payload) {
+                .exec_term => |value| value.signal,
+                else => null,
+            };
+            if (signal) |sig| {
+                try writer.print("Error: Command terminated by signal {d}\n", .{sig});
+            } else {
+                try writer.writeAll("Error: Command terminated by signal\n");
+            }
+        },
+        error.ExecFailed => {
+            try writer.writeAll("Error: Command execution failed\n");
+        },
+        error.StdoutStreamTooLong, error.StderrStreamTooLong => {
+            const ctx = switch (last_context.payload) {
+                .stream_too_long => |value| value,
+                else => null,
+            };
+            if (ctx) |details| {
+                const stream_name: []const u8 = switch (details.stream) {
+                    .stdout => "stdout",
+                    .stderr => "stderr",
+                };
+                try writer.print("Error: {s} exceeded max-output-bytes ({d})\n", .{ stream_name, details.max_output_bytes });
+            } else {
+                try writer.print("Error: {s}\n", .{@errorName(err_any)});
+            }
+        },
+        error.DivideByZero => try writer.writeAll("Error: Divide by zero\n"),
+        error.NotCallable => try writer.writeAll("Error: Value is not callable\n"),
+        error.ExpectedString => try writer.writeAll("Error: Expected string\n"),
+        error.ExpectedSymbol => try writer.writeAll("Error: Expected symbol\n"),
+        error.ExpectedVector => try writer.writeAll("Error: Expected vector\n"),
+        error.ExpectedMap => try writer.writeAll("Error: Expected map\n"),
+        error.ExpectedKeyword => try writer.writeAll("Error: Expected keyword\n"),
+        error.ExpectedBoolean => try writer.writeAll("Error: Expected boolean\n"),
+        error.ExpectedInteger => try writer.writeAll("Error: Expected integer\n"),
+        error.ExpectedNumber => try writer.writeAll("Error: Expected number\n"),
+        error.ExpectedLambda => try writer.writeAll("Error: Expected function\n"),
+        error.ExpectedEvenBindings => try writer.writeAll("Error: Expected even number of binding forms\n"),
+        error.MacroExpansionLimit => try writer.writeAll("Error: Macro expansion limit exceeded\n"),
+        else => try writer.print("Error: {s}\n", .{@errorName(err_any)}),
+    }
+}
+
+test "writeError includes unbound symbol name" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failUnboundSymbol("foo");
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings("Error: Unbound symbol: foo\n", out.items);
+}
+
+test "writeError includes expected arity details" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failExpectedArity("if", 2, 3, 1);
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings("Error: Wrong number of args for if: expected 2-3, got 1\n", out.items);
+}
+
+test "writeError includes exec exit code" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failExecNonZeroExit(.{ .Exited = 42 });
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings("Error: Command exited with code 42\n", out.items);
+}
+
+test "writeError includes stream max-output-bytes" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failStdoutStreamTooLong(1024);
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings("Error: stdout exceeded max-output-bytes (1024)\n", out.items);
+}

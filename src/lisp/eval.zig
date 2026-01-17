@@ -1,6 +1,7 @@
 const builtin_mod = @import("builtin");
 const std = @import("std");
 const shebang = @import("../shebang.zig");
+const errors = @import("errors.zig");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
 const Lambda = @import("value.zig").Lambda;
@@ -26,6 +27,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
 }
 
 pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value {
+    errors.clearContext();
     return switch (form) {
         .nil, .boolean, .integer, .float, .builtin => form,
         .lambda => |ptr| blk: {
@@ -38,7 +40,7 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
-            const bound = env.get(name) orelse return error.UnboundSymbol;
+            const bound = env.get(name) orelse return errors.failUnboundSymbol(name);
             return try bound.clone(allocator);
         },
         .list => |items| try evalList(allocator, env, items),
@@ -86,12 +88,12 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 }
 
 fn evalQuote(allocator: std.mem.Allocator, items: []const Value) anyerror!Value {
-    if (items.len != 2) return error.ExpectedArity;
+    if (items.len != 2) return errors.failExpectedArity("quote", 1, 1, items.len - 1);
     return items[1].clone(allocator);
 }
 
 fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len < 3 or items.len > 4) return error.ExpectedArity;
+    if (items.len < 3 or items.len > 4) return errors.failExpectedArity("if", 2, 3, items.len - 1);
 
     var cond = try eval(allocator, env, items[1]);
     defer cond.deinit(allocator);
@@ -106,7 +108,7 @@ fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 }
 
 fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 2) return error.ExpectedArity;
+    if (items.len != 2) return errors.failExpectedArity("load", 1, 1, items.len - 1);
 
     const path = switch (items[1]) {
         .string => |s| s,
@@ -127,7 +129,7 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 3) return error.ExpectedArity;
+    if (items.len != 3) return errors.failExpectedArity("def!", 2, 2, items.len - 1);
 
     const name = switch (items[1]) {
         .symbol => |sym| sym,
@@ -141,7 +143,7 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
 }
 
 fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len < 3) return error.ExpectedArity;
+    if (items.len < 3) return errors.failExpectedArity("deftest", 2, null, items.len - 1);
 
     const name = switch (items[1]) {
         .symbol => |sym| sym,
@@ -162,7 +164,7 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 }
 
 fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 3) return error.ExpectedArity;
+    if (items.len != 3) return errors.failExpectedArity("defmacro!", 2, 2, items.len - 1);
 
     const name = switch (items[1]) {
         .symbol => |sym| sym,
@@ -185,7 +187,7 @@ fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 }
 
 fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len < 3) return error.ExpectedArity;
+    if (items.len < 3) return errors.failExpectedArity("let*", 2, null, items.len - 1);
 
     const bindings = switch (items[1]) {
         .vector => |vec| vec,
@@ -212,7 +214,7 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
 }
 
 fn evalMacroExpand(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 2) return error.ExpectedArity;
+    if (items.len != 2) return errors.failExpectedArity("macroexpand", 1, 1, items.len - 1);
     return macroExpandAll(allocator, env, items[1]);
 }
 
@@ -281,7 +283,7 @@ fn envReleaseOpaque(ptr: *anyopaque) void {
 }
 
 fn evalFn(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len < 3) return error.ExpectedArity;
+    if (items.len < 3) return errors.failExpectedArity("fn*", 2, null, items.len - 1);
 
     const param_vec = switch (items[1]) {
         .vector => |vec| vec,
@@ -304,7 +306,7 @@ fn evalFn(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 }
 
 fn callLambda(allocator: std.mem.Allocator, func: *Lambda, args: []const Value) anyerror!Value {
-    if (args.len != func.params.len) return error.ExpectedArity;
+    if (args.len != func.params.len) return errors.failExpectedArity(null, func.params.len, func.params.len, args.len);
 
     const captured_env: *Env = @ptrCast(@alignCast(func.env_ptr));
     const call_env = try Env.create(allocator, captured_env);
@@ -495,7 +497,7 @@ fn builtinMul(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
 
 fn builtinSub(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     _ = allocator;
-    if (args.len == 0) return error.ExpectedArity;
+    if (args.len == 0) return errors.failExpectedArity("-", 1, null, args.len);
 
     var is_float = false;
     var acc_int: i64 = undefined;
@@ -541,7 +543,7 @@ fn builtinSub(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
 
 fn builtinDiv(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     _ = allocator;
-    if (args.len == 0) return error.ExpectedArity;
+    if (args.len == 0) return errors.failExpectedArity("/", 1, null, args.len);
 
     if (args.len == 1) {
         return switch (args[0]) {
@@ -745,7 +747,7 @@ fn redirectsShareFile(
 }
 
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
-    if (args.len == 0) return error.ExpectedArity;
+    if (args.len == 0) return errors.failExpectedArity("exec", 1, null, args.len);
 
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
@@ -767,7 +769,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     switch (args[0]) {
         .map => |options| {
             cmd_args = args[1..];
-            if (cmd_args.len == 0) return error.ExpectedArity;
+            if (cmd_args.len == 0) return errors.failExpectedArity("exec", 1, null, cmd_args.len);
             try applyExecOptions(
                 allocator,
                 options,
@@ -922,9 +924,9 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
             while (try poller.poll()) {
                 if (stdout_stream == .capture and poller.reader(.stdout).bufferedLen() > max_output_bytes)
-                    return error.StdoutStreamTooLong;
+                    return errors.failStdoutStreamTooLong(max_output_bytes);
                 if (stderr_stream == .capture and poller.reader(.stderr).bufferedLen() > max_output_bytes)
-                    return error.StderrStreamTooLong;
+                    return errors.failStderrStreamTooLong(max_output_bytes);
 
                 if (stdout_redirect) |_| {
                     const r = poller.reader(.stdout);
@@ -956,7 +958,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
             while (try poller.poll()) {
                 if (stdout_stream == .capture and poller.reader(.stdout).bufferedLen() > max_output_bytes)
-                    return error.StdoutStreamTooLong;
+                    return errors.failStdoutStreamTooLong(max_output_bytes);
 
                 if (stdout_redirect) |_| {
                     const r = poller.reader(.stdout);
@@ -976,7 +978,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
             while (try poller.poll()) {
                 if (stderr_stream == .capture and poller.reader(.stderr).bufferedLen() > max_output_bytes)
-                    return error.StderrStreamTooLong;
+                    return errors.failStderrStreamTooLong(max_output_bytes);
 
                 if (stderr_redirect) |_| {
                     const r = poller.reader(.stderr);
@@ -1004,14 +1006,10 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
     if (check_exit) {
-        const exec_err: ?anyerror = switch (term) {
-            .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
-            .Signal, .Stopped => error.ExecSignaled,
-            else => error.ExecFailed,
-        };
-
-        if (exec_err) |err| {
-            return err;
+        switch (term) {
+            .Exited => |code| if (code != 0) return errors.failExecNonZeroExit(term),
+            .Signal, .Stopped => return errors.failExecSignaled(term),
+            else => return errors.failExecFailed(term),
         }
     }
 
@@ -1191,7 +1189,7 @@ fn argvFromCommandValue(allocator: std.mem.Allocator, cmd: Value) anyerror![]con
         .list => |list_items| list_items,
         else => return error.ExpectedVector,
     };
-    if (items.len == 0) return error.ExpectedArity;
+    if (items.len == 0) return errors.failExpectedArity("command", 1, null, items.len);
 
     const argv = try allocator.alloc([]const u8, items.len);
     errdefer allocator.free(argv);
@@ -1229,23 +1227,25 @@ fn pipeSignalValue(terms: []const std.process.Child.Term) Value {
 }
 
 fn pipeCheckError(terms: []const std.process.Child.Term) ?anyerror {
-    var saw_nonzero = false;
-    var saw_signal = false;
+    var nonzero_term: ?std.process.Child.Term = null;
+    var signal_term: ?std.process.Child.Term = null;
     var saw_other = false;
 
     for (terms) |term| {
         switch (term) {
             .Exited => |code| {
-                if (code != 0) saw_nonzero = true;
+                if (code != 0) nonzero_term = term;
             },
-            .Signal, .Stopped => saw_signal = true,
+            .Signal, .Stopped => {
+                if (signal_term == null) signal_term = term;
+            },
             else => saw_other = true,
         }
     }
 
-    if (saw_signal) return error.ExecSignaled;
-    if (saw_other) return error.ExecFailed;
-    if (saw_nonzero) return error.ExecNonZeroExit;
+    if (signal_term) |term| return errors.failExecSignaled(term);
+    if (saw_other) return errors.failExecFailed(.{ .Exited = 0 });
+    if (nonzero_term) |term| return errors.failExecNonZeroExit(term);
     return null;
 }
 
@@ -1293,7 +1293,7 @@ fn pipeStagesValue(allocator: std.mem.Allocator, terms: []const std.process.Chil
 
 fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (builtin_mod.single_threaded) return error.PipelineUnsupported;
-    if (args.len < 2) return error.ExpectedArity;
+    if (args.len < 2) return errors.failExpectedArity("pipe", 2, null, args.len);
 
     var cwd: ?[]const u8 = null;
     var check_exit = true;
@@ -1312,7 +1312,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     switch (args[0]) {
         .map => |options| {
             cmd_args = args[1..];
-            if (cmd_args.len < 2) return error.ExpectedArity;
+            if (cmd_args.len < 2) return errors.failExpectedArity("pipe", 2, null, cmd_args.len);
             try applyPipeOptions(
                 allocator,
                 options,
@@ -1330,7 +1330,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         else => {},
     }
 
-    if (cmd_args.len < 2) return error.ExpectedArity;
+    if (cmd_args.len < 2) return errors.failExpectedArity("pipe", 2, null, cmd_args.len);
     const stage_count = cmd_args.len;
 
     var timer = try std.time.Timer.start();
@@ -1574,7 +1574,10 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (has_stdout_drainer) {
         stdout_thread.join();
         stdout_thread_joined = true;
-        if (stdout_drainer.err) |err| return err;
+        if (stdout_drainer.err) |err| switch (err) {
+            error.StdoutStreamTooLong => return errors.failStdoutStreamTooLong(max_output_bytes),
+            else => return err,
+        };
         if (stdout_stream == .capture) {
             stdout_bytes = try stdout_drainer.out.toOwnedSlice();
         }
@@ -1592,7 +1595,10 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         if (stderr_stream == .capture) {
             var total_len: usize = 0;
             for (drainers) |*d| {
-                if (d.err) |err| return err;
+                if (d.err) |err| switch (err) {
+                    error.StderrStreamTooLong => return errors.failStderrStreamTooLong(max_output_bytes),
+                    else => return err,
+                };
                 total_len += d.out.items.len;
             }
 
@@ -1608,7 +1614,10 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             }
         } else {
             for (drainers) |*d| {
-                if (d.err) |err| return err;
+                if (d.err) |err| switch (err) {
+                    error.StderrStreamTooLong => return errors.failStderrStreamTooLong(max_output_bytes),
+                    else => return err,
+                };
                 d.out.deinit();
             }
         }
@@ -2044,7 +2053,7 @@ fn execSignalValue(term: std.process.Child.Term) Value {
 
 fn builtinIs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     _ = allocator;
-    if (args.len != 1) return error.ExpectedArity;
+    if (args.len != 1) return errors.failExpectedArity("is", 1, 1, args.len);
     if (isTruthy(args[0])) return .{ .boolean = true };
     return error.AssertionFailed;
 }
@@ -2063,7 +2072,7 @@ fn builtinList(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 }
 
 fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 1 and items.len != 2) return error.ExpectedArity;
+    if (items.len != 1 and items.len != 2) return errors.failExpectedArity("run-tests", 0, 1, items.len - 1);
 
     var options_value: Value = .nil;
     defer options_value.deinit(allocator);

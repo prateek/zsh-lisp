@@ -8,6 +8,7 @@ pub const eval = @import("lisp/eval.zig").eval;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
 pub const writeValue = @import("lisp/printer.zig").writeValue;
 pub const valueToStringAlloc = @import("lisp/printer.zig").valueToStringAlloc;
+pub const writeError = @import("lisp/errors.zig").writeError;
 pub const Diagnostic = @import("lisp/check.zig").Diagnostic;
 pub const DiagnosticKind = @import("lisp/check.zig").DiagnosticKind;
 pub const checkForms = @import("lisp/check.zig").checkForms;
