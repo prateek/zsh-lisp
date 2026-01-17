@@ -164,6 +164,7 @@ Must:
 - CLI integration: `zsh-lisp check`.
 - Status (prototype, 2026-01-16): `zsh-lisp check <file>` reports unbound symbols without executing code.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` also reports unused locals (names starting with `_` are ignored).
+- Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags unreachable `if` branches when the condition is a constant value.
 
 Should:
 - Auto-fixes where safe.

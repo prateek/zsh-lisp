@@ -371,6 +371,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         switch (diag.kind) {
             .unbound_symbol => stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}) catch {},
             .unused_local => stderr.print("Error: Unused local: {s}\n", .{diag.symbol}) catch {},
+            .unreachable_form => stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}) catch {},
         }
     }
     stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};

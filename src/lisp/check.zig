@@ -5,6 +5,7 @@ const readAll = @import("reader.zig").readAll;
 pub const DiagnosticKind = enum {
     unbound_symbol,
     unused_local,
+    unreachable_form,
 };
 
 pub const Diagnostic = struct {
@@ -188,8 +189,28 @@ const Checker = struct {
     }
 
     fn checkIf(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
-        if (items.len >= 2) try self.checkValue(scope, items[1], realized);
-        if (items.len >= 3) try self.checkValue(scope, items[2], realized);
+        if (items.len < 2) return;
+
+        const cond = items[1];
+        try self.checkValue(scope, cond, realized);
+
+        const truthy = ifCondTruthiness(cond) orelse {
+            if (items.len >= 3) try self.checkValue(scope, items[2], realized);
+            if (items.len >= 4) try self.checkValue(scope, items[3], realized);
+            return;
+        };
+
+        if (truthy) {
+            if (items.len >= 3) try self.checkValue(scope, items[2], realized);
+            if (items.len >= 4) {
+                try self.diags.append(.{ .kind = .unreachable_form, .symbol = "if: else branch" });
+            }
+            return;
+        }
+
+        if (items.len >= 3) {
+            try self.diags.append(.{ .kind = .unreachable_form, .symbol = "if: then branch" });
+        }
         if (items.len >= 4) try self.checkValue(scope, items[3], realized);
     }
 
@@ -345,6 +366,33 @@ fn fnLiteralList(value: Value) ?[]const Value {
 
 fn ignoredUnusedName(name: []const u8) bool {
     return name.len > 0 and name[0] == '_';
+}
+
+fn isFalseyValue(value: Value) bool {
+    return switch (value) {
+        .nil => true,
+        .boolean => |b| !b,
+        else => false,
+    };
+}
+
+fn ifCondTruthiness(value: Value) ?bool {
+    return switch (value) {
+        .nil => false,
+        .boolean => |b| b,
+        .integer, .float, .string, .keyword, .vector, .map, .set => true,
+        .symbol => null,
+        .list => |items| {
+            if (items.len != 2) return null;
+            const head = switch (items[0]) {
+                .symbol => |sym| sym,
+                else => return null,
+            };
+            if (!std.mem.eql(u8, head, "quote")) return null;
+            return !isFalseyValue(items[1]);
+        },
+        .builtin, .lambda, .macro => true,
+    };
 }
 
 const Binding = struct {
@@ -618,4 +666,26 @@ test "checkForms understands ns-qualified global defs" {
     defer allocator.free(diags);
 
     try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms flags unreachable if branches when condition is constant" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(if true 1 (foo))
+        \\(if false (bar) 2)
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unreachable_form, diags[0].kind);
+    try std.testing.expectEqualStrings("if: else branch", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.unreachable_form, diags[1].kind);
+    try std.testing.expectEqualStrings("if: then branch", diags[1].symbol);
 }

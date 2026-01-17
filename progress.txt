@@ -34,3 +34,4 @@
 2026-01-17 07:55 Improve user-facing error messages (unbound symbols, arity, exec exit/max-output) + tests
 2026-01-17 08:27 Add `zsh-lisp lsp` (minimal stdio LSP server with `textDocument/formatting`) + tests
 2026-01-17 08:56 Add `(ns ...)` namespaces (ns-qualified defs + lookup fallback) + update `check` + tests
+2026-01-17 09:11 Extend `zsh-lisp check` to flag unreachable `if` branches for constant conditions + tests
