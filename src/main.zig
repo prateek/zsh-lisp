@@ -6,8 +6,8 @@ const help =
     \\zsh-lisp (prototype)
     \\
     \\Usage:
-    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... -- <cmd> [args...]
-    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... -- <cmdline> [args...]
+    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] -- <cmd> [args...]
+    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
@@ -107,6 +107,14 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--shell")) {
             shell_mode = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--max-output-bytes")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            exec_options.max_output_bytes = std.fmt.parseInt(usize, argSlice(args_z[i]), 10) catch return usageError();
+            if (exec_options.max_output_bytes == 0) return usageError();
             i += 1;
             continue;
         }

@@ -567,13 +567,13 @@ fn execStdioFromValue(value: Value) anyerror!ExecStdio {
 }
 
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
-    const max_output_bytes: usize = 1024 * 1024;
     if (args.len == 0) return error.ExpectedArity;
 
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
     var check_exit = true;
     var stdio: ExecStdio = .capture;
+    var max_output_bytes: usize = 1024 * 1024;
     const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
@@ -586,7 +586,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .map => |options| {
             cmd_args = args[1..];
             if (cmd_args.len == 0) return error.ExpectedArity;
-            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &stdio, &env_map, &has_env_map);
+            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &stdio, &max_output_bytes, &env_map, &has_env_map);
         },
         else => {},
     }
@@ -807,6 +807,7 @@ fn applyExecOptions(
     shell_mode: *bool,
     check_exit: *bool,
     stdio: *ExecStdio,
+    max_output_bytes: *usize,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
@@ -842,6 +843,17 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "stdio")) {
             stdio.* = try execStdioFromValue(entry.value);
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "max-output-bytes")) {
+            const max_bytes_i64 = switch (entry.value) {
+                .integer => |v| v,
+                else => return error.ExpectedInteger,
+            };
+            const max_bytes = std.math.cast(usize, max_bytes_i64) orelse return error.InvalidOptionValue;
+            if (max_bytes == 0) return error.InvalidOptionValue;
+            max_output_bytes.* = max_bytes;
             continue;
         }
 
@@ -1564,4 +1576,33 @@ test "exec supports :stdio :ignore for large outputs" {
     try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
     try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
     try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+}
+
+test "exec supports :max-output-bytes for captured output" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const bytes: usize = 1100000;
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:max-output-bytes 2000000}} \"/usr/bin/head\" \"-c\" \"{d}\" \"/dev/zero\")",
+        .{bytes},
+    );
+    defer allocator.free(input);
+
+    var out = evalOne(allocator, env, input) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+
+    const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
+    try std.testing.expectEqual(bytes, stdout.len);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") != null);
 }

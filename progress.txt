@@ -22,3 +22,4 @@
 2026-01-17 03:01 Extend `zsh-lisp check` to report unused locals (let* + fn* params) + tests
 2026-01-17 03:21 Add Lisp `exec` option `:stdio` (`:capture`/`:inherit`/`:ignore`) to control stdio + tests
 2026-01-17 03:39 Add set literals (`#{...}`) (reader/printer/eval/check) + tests
+2026-01-17 03:57 Add `--max-output-bytes` / `:max-output-bytes` to `exec` to control capture limits + tests

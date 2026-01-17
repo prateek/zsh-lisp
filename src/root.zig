@@ -74,6 +74,24 @@ test "exec captures stdout and exit status" {
     try std.testing.expectEqualSlices(u8, "", result.stderr);
 }
 
+test "exec errors when stdout exceeds max_output_bytes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var result = exec(
+        allocator,
+        &[_][]const u8{ "/usr/bin/head", "-c", "2048", "/dev/zero" },
+        .{ .max_output_bytes = 1024 },
+    ) catch |err| {
+        try std.testing.expectEqualStrings("StdoutStreamTooLong", @errorName(err));
+        return;
+    };
+    defer result.deinit(allocator);
+
+    try std.testing.expect(false);
+}
+
 test "exec returns non-zero exit code" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
