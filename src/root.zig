@@ -78,7 +78,7 @@ test "exec returns non-zero exit code" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    var result = try exec(allocator, &[_][]const u8{ "/usr/bin/false" }, .{ .max_output_bytes = 16 * 1024 });
+    var result = try exec(allocator, &[_][]const u8{"/usr/bin/false"}, .{ .max_output_bytes = 16 * 1024 });
     defer result.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, 1), result.exitCode());
@@ -98,7 +98,7 @@ test "exec sets cwd" {
     const expected = try std.fmt.allocPrint(allocator, "{s}\n", .{cwd_abs});
     defer allocator.free(expected);
 
-    var result = try exec(allocator, &[_][]const u8{ "/bin/pwd" }, .{ .max_output_bytes = 16 * 1024, .cwd = cwd_abs });
+    var result = try exec(allocator, &[_][]const u8{"/bin/pwd"}, .{ .max_output_bytes = 16 * 1024, .cwd = cwd_abs });
     defer result.deinit(allocator);
 
     try std.testing.expectEqualStrings(expected, result.stdout);
@@ -114,7 +114,7 @@ test "exec sets env var" {
 
     try env_map.put("ZSH_LISP_TEST_FOO", "bar");
 
-    var result = try exec(allocator, &[_][]const u8{ "/usr/bin/env" }, .{
+    var result = try exec(allocator, &[_][]const u8{"/usr/bin/env"}, .{
         .max_output_bytes = 64 * 1024,
         .env_map = &env_map,
     });

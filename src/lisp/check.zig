@@ -332,8 +332,7 @@ test "checkForms ignores quoted forms" {
 test "checkForms understands let* scoping and recursion" {
     const allocator = std.testing.allocator;
 
-    const forms = try readAll(
-        allocator,
+    const forms = try readAll(allocator,
         \\(let* [f (fn* [] (f))]
         \\  (f))
     );

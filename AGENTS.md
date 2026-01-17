@@ -15,6 +15,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Toolchain: Zig >= 0.15.2 (see `.minimum_zig_version` in `build.zig.zon`)
 - Build: `zig build` (outputs `zig-out/bin/zsh-lisp`)
 - Test: `zig build test`
+- CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
 - Shell-mode exec enables zsh `pipefail` (`zsh -f -o pipefail -c ...`), so pipeline exit reflects failures.
