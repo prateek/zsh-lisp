@@ -8,6 +8,7 @@ const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
 const test_registry_name = "__zsh_lisp_tests__";
+const namespace_binding_name = "__zsh_lisp_ns__";
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
@@ -40,7 +41,7 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
-            const bound = env.get(name) orelse return errors.failUnboundSymbol(name);
+            const bound = try resolveSymbol(allocator, env, name) orelse return errors.failUnboundSymbol(name);
             return try bound.clone(allocator);
         },
         .list => |items| try evalList(allocator, env, items),
@@ -56,6 +57,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "quote")) return evalQuote(allocator, items);
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
+    if (isSymbol(items[0], "ns")) return evalNs(allocator, env, items);
     if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
@@ -107,6 +109,19 @@ fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
     return evalForms(allocator, env, items[1..]);
 }
 
+fn evalNs(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 2) return errors.failExpectedArity("ns", 1, 1, items.len - 1);
+
+    const ns_name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    const root = rootEnv(env);
+    try root.set(namespace_binding_name, .{ .symbol = ns_name });
+    return items[1].clone(allocator);
+}
+
 fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len != 2) return errors.failExpectedArity("load", 1, 1, items.len - 1);
 
@@ -114,6 +129,16 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
         .string => |s| s,
         else => return error.ExpectedString,
     };
+
+    const root = rootEnv(env);
+    var prev_ns: Value = .nil;
+    var had_prev_ns = false;
+    if (root.get(namespace_binding_name)) |ns_value| {
+        prev_ns = try ns_value.clone(allocator);
+        had_prev_ns = true;
+    }
+    defer prev_ns.deinit(allocator);
+    errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
 
     const max_bytes = 16 * 1024 * 1024;
     const source = try std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
@@ -125,7 +150,12 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
         allocator.free(forms);
     }
 
-    return evalForms(allocator, rootEnv(env), forms);
+    var out = try evalForms(allocator, root, forms);
+    errdefer out.deinit(allocator);
+
+    try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+
+    return out;
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -136,9 +166,13 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
         else => return error.ExpectedSymbol,
     };
 
+    const name_buf = try qualifiedNameAlloc(allocator, env, name);
+    defer if (name_buf) |buf| allocator.free(buf);
+    const qualified_name = name_buf orelse name;
+
     var value = try eval(allocator, env, items[2]);
     errdefer value.deinit(allocator);
-    try env.set(name, value);
+    try env.set(qualified_name, value);
     return value;
 }
 
@@ -150,6 +184,10 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         else => return error.ExpectedSymbol,
     };
 
+    const name_buf = try qualifiedNameAlloc(allocator, env, name);
+    defer if (name_buf) |buf| allocator.free(buf);
+    const qualified_name = name_buf orelse name;
+
     const captured_env: *anyopaque = @ptrCast(env);
     const lambda = try Lambda.create(allocator, captured_env, envRetainOpaque, envReleaseOpaque, &.{}, items[2..]);
 
@@ -157,8 +195,8 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     errdefer fn_value.deinit(allocator);
 
     const root = rootEnv(env);
-    try root.set(name, fn_value);
-    try registerTest(allocator, root, name);
+    try root.set(qualified_name, fn_value);
+    try registerTest(allocator, root, qualified_name);
 
     return fn_value;
 }
@@ -171,6 +209,10 @@ fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
         else => return error.ExpectedSymbol,
     };
 
+    const name_buf = try qualifiedNameAlloc(allocator, env, name);
+    defer if (name_buf) |buf| allocator.free(buf);
+    const qualified_name = name_buf orelse name;
+
     var fn_value = try eval(allocator, env, items[2]);
     errdefer fn_value.deinit(allocator);
 
@@ -182,7 +224,7 @@ fn evalDefmacro(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
     var macro_value: Value = .{ .macro = lambda };
     errdefer macro_value.deinit(allocator);
-    try env.set(name, macro_value);
+    try env.set(qualified_name, macro_value);
     return macro_value;
 }
 
@@ -239,7 +281,7 @@ fn macroExpandAll(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror
         };
         if (isSpecialFormHead(head)) break;
 
-        const bound = env.get(head_sym) orelse break;
+        const bound = try resolveSymbol(allocator, env, head_sym) orelse break;
         const func = switch (bound) {
             .macro => |ptr| ptr,
             else => break,
@@ -406,6 +448,67 @@ fn isSymbol(value: Value, name: []const u8) bool {
     };
 }
 
+fn currentNamespace(env: *Env) ?[]const u8 {
+    const root = rootEnv(env);
+    const value = root.get(namespace_binding_name) orelse return null;
+    return switch (value) {
+        .nil => null,
+        .string => |s| s,
+        .symbol => |s| s,
+        else => null,
+    };
+}
+
+fn qualifiedNameAlloc(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?[]u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
+    const ns = currentNamespace(env) orelse return null;
+    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ns, name });
+}
+
+fn resolveSymbol(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?Value {
+    if (env.get(name)) |bound| return bound;
+    const qualified = try qualifiedNameAlloc(allocator, env, name) orelse return null;
+    defer allocator.free(qualified);
+    return env.get(qualified);
+}
+
+fn restoreNamespaceAfterLoad(
+    allocator: std.mem.Allocator,
+    root: *Env,
+    had_prev_ns: bool,
+    prev_ns: *Value,
+) anyerror!void {
+    _ = allocator;
+    if (had_prev_ns) {
+        try root.setOwned(namespace_binding_name, prev_ns.*);
+        prev_ns.* = .nil;
+        return;
+    }
+
+    if (root.get(namespace_binding_name) != null) {
+        try root.setOwned(namespace_binding_name, .nil);
+    }
+}
+
+fn restoreNamespaceAfterLoadBestEffort(
+    allocator: std.mem.Allocator,
+    root: *Env,
+    had_prev_ns: bool,
+    prev_ns: Value,
+) void {
+    if (had_prev_ns) {
+        var restored = prev_ns.clone(allocator) catch return;
+        root.setOwned(namespace_binding_name, restored) catch {
+            restored.deinit(allocator);
+        };
+        return;
+    }
+
+    if (root.get(namespace_binding_name) != null) {
+        root.setOwned(namespace_binding_name, .nil) catch {};
+    }
+}
+
 fn sliceContainsValue(haystack: []const Value, needle: Value) bool {
     for (haystack) |item| {
         if (Value.eql(item, needle)) return true;
@@ -424,6 +527,8 @@ fn isSpecialFormHead(value: Value) bool {
     return isSymbol(value, "quote") or
         isSymbol(value, "if") or
         isSymbol(value, "do") or
+        isSymbol(value, "ns") or
+        isSymbol(value, "load") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
         isSymbol(value, "defmacro!") or
@@ -3240,4 +3345,124 @@ test "load evaluates a file (ignores shebang) and returns the last value" {
     var loaded = try evalOne(allocator, env, "loaded");
     defer loaded.deinit(allocator);
     try std.testing.expectEqual(@as(i64, 41), loaded.integer);
+}
+
+test "ns qualifies def! and resolves unqualified symbols" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(do (ns foo) (def! a 41) (+ a 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "foo/a");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 41), out.integer);
+    }
+
+    _ = evalOne(allocator, env, "(do (ns user) a)") catch |err| {
+        try std.testing.expect(err == error.UnboundSymbol);
+        return;
+    };
+    try std.testing.expect(false);
+}
+
+test "macroexpand resolves ns-qualified macros" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(do (ns foo) (defmacro! inc (fn* [x] (list '+ x 1))) (macroexpand (inc 2)))");
+    defer out.deinit(allocator);
+
+    var expected = try @import("reader.zig").readOne(allocator, "(+ 2 1)");
+    defer expected.deinit(allocator);
+    try std.testing.expect(Value.eql(out, expected));
+}
+
+test "load restores the previous namespace" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "lib.zl",
+        .data =
+        \\(ns foo)
+        \\(def! loaded 41)
+        \\loaded
+        \\
+        ,
+    });
+
+    var set_ns = try evalOne(allocator, env, "(ns user)");
+    defer set_ns.deinit(allocator);
+
+    const lib_path = try tmp.dir.realpathAlloc(allocator, "lib.zl");
+    defer allocator.free(lib_path);
+
+    const load_expr = try std.fmt.allocPrint(allocator, "(load \"{s}\")", .{lib_path});
+    defer allocator.free(load_expr);
+
+    var out = try evalOne(allocator, env, load_expr);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 41), out.integer);
+
+    var ns_value = try evalOne(allocator, env, "__zsh_lisp_ns__");
+    defer ns_value.deinit(allocator);
+    try std.testing.expectEqualStrings("user", ns_value.symbol);
+
+    var loaded = try evalOne(allocator, env, "foo/loaded");
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 41), loaded.integer);
+}
+
+test "load restores the previous namespace on error" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "lib.zl",
+        .data =
+        \\(ns foo)
+        \\nope
+        \\
+        ,
+    });
+
+    var set_ns = try evalOne(allocator, env, "(ns user)");
+    defer set_ns.deinit(allocator);
+
+    const lib_path = try tmp.dir.realpathAlloc(allocator, "lib.zl");
+    defer allocator.free(lib_path);
+
+    const load_expr = try std.fmt.allocPrint(allocator, "(load \"{s}\")", .{lib_path});
+    defer allocator.free(load_expr);
+
+    var out = evalOne(allocator, env, load_expr) catch |err| {
+        try std.testing.expect(err == error.UnboundSymbol);
+
+        var ns_value = try evalOne(allocator, env, "__zsh_lisp_ns__");
+        defer ns_value.deinit(allocator);
+        try std.testing.expectEqualStrings("user", ns_value.symbol);
+        return;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(false);
 }

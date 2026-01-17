@@ -24,6 +24,12 @@ pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError
     var promised_used = std.array_list.Managed(bool).init(allocator);
     defer promised_used.deinit();
 
+    var owned_names = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (owned_names.items) |buf| allocator.free(buf);
+        owned_names.deinit();
+    }
+
     var scope = Scope.init(allocator, null);
     defer scope.deinit();
     try scope.defineCore();
@@ -33,6 +39,7 @@ pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError
         .diags = &diags,
         .promised = &promised,
         .promised_used = &promised_used,
+        .owned_names = &owned_names,
     };
 
     for (forms) |form| {
@@ -47,6 +54,29 @@ const Checker = struct {
     diags: *std.array_list.Managed(Diagnostic),
     promised: *std.array_list.Managed([]const u8),
     promised_used: *std.array_list.Managed(bool),
+    owned_names: *std.array_list.Managed([]u8),
+    current_ns: ?[]const u8 = null,
+
+    fn qualifiedNameOwned(self: *Checker, name: []const u8) CheckError![]const u8 {
+        if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
+        const ns = self.current_ns orelse return name;
+
+        const owned = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ns, name });
+        errdefer self.allocator.free(owned);
+        try self.owned_names.append(owned);
+        return owned;
+    }
+
+    fn qualifiedLookupAlloc(self: *Checker, name: []const u8) CheckError!?[]u8 {
+        if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        const ns = self.current_ns orelse return null;
+        return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ns, name });
+    }
+
+    fn markUsedOrPromised(self: *Checker, scope: *Scope, name: []const u8, realized: usize) bool {
+        if (self.markPromisedUsed(name, realized)) return true;
+        return scope.markUsed(name);
+    }
 
     fn pushPromised(self: *Checker, name: []const u8) CheckError!usize {
         const previous_len = self.promised.items.len;
@@ -97,8 +127,13 @@ const Checker = struct {
         switch (value) {
             .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
             .symbol => |name| {
-                if (self.markPromisedUsed(name, realized)) return;
-                if (scope.markUsed(name)) return;
+                if (self.markUsedOrPromised(scope, name, realized)) return;
+
+                if (try self.qualifiedLookupAlloc(name)) |qualified| {
+                    defer self.allocator.free(qualified);
+                    if (self.markUsedOrPromised(scope, qualified, realized)) return;
+                }
+
                 try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
             },
             .list => |items| try self.checkList(scope, items, realized),
@@ -129,6 +164,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "quote")) return;
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "ns")) return self.checkNs(scope, items, realized);
             if (std.mem.eql(u8, sym, "load")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
             if (std.mem.eql(u8, sym, "let*")) return self.checkLet(scope, items, realized);
@@ -161,6 +197,16 @@ const Checker = struct {
         for (items[1..]) |form| try self.checkValue(scope, form, realized);
     }
 
+    fn checkNs(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        _ = scope;
+        _ = realized;
+        if (items.len < 2) return;
+        self.current_ns = switch (items[1]) {
+            .symbol => |sym| sym,
+            else => null,
+        };
+    }
+
     fn checkMacroexpand(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 2) return;
         try self.checkValue(scope, items[1], realized);
@@ -169,10 +215,11 @@ const Checker = struct {
     fn checkDef(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 3) return;
 
-        const name = switch (items[1]) {
+        const raw_name = switch (items[1]) {
             .symbol => |sym| sym,
             else => return,
         };
+        const name = try self.qualifiedNameOwned(raw_name);
 
         const promised_idx = try self.pushPromised(name);
         defer self.popPromised(promised_idx);
@@ -184,10 +231,11 @@ const Checker = struct {
     fn checkDefmacro(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 3) return;
 
-        const name = switch (items[1]) {
+        const raw_name = switch (items[1]) {
             .symbol => |sym| sym,
             else => return,
         };
+        const name = try self.qualifiedNameOwned(raw_name);
 
         const promised_idx = try self.pushPromised(name);
         defer self.popPromised(promised_idx);
@@ -200,10 +248,11 @@ const Checker = struct {
         _ = realized;
         if (items.len < 3) return;
 
-        const name = switch (items[1]) {
+        const raw_name = switch (items[1]) {
             .symbol => |sym| sym,
             else => return,
         };
+        const name = try self.qualifiedNameOwned(raw_name);
 
         const promised_idx = try self.pushPromised(name);
         defer self.popPromised(promised_idx);
@@ -539,6 +588,26 @@ test "checkForms treats promised uses as shadowing outer bindings" {
         \\  x
         \\  (let* [x (fn* [] x)]
         \\    1))
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands ns-qualified global defs" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(ns foo)
+        \\(def! a 1)
+        \\(+ a 1)
+        \\foo/a
     );
     defer {
         for (forms) |*form| form.deinit(allocator);
