@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const zsh_lisp = @import("zsh_lisp");
 
@@ -17,6 +18,8 @@ const help =
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
+    \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
+    \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `fmt` prints formatted source to stdout.
     \\
 ;
@@ -560,13 +563,420 @@ fn replCompactBuffer(buffer: *std.array_list.Managed(u8), consumed: *usize) void
     consumed.* = 0;
 }
 
+const ReplLine = union(enum) {
+    eof,
+    interrupt,
+    line: []u8,
+};
+
+const TerminalRawMode = struct {
+    fd: std.posix.fd_t,
+    original: std.posix.termios,
+    raw_input: std.posix.termios,
+    raw_exec: std.posix.termios,
+
+    pub fn enable(fd: std.posix.fd_t) !TerminalRawMode {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.NotATerminal;
+
+        const original = try std.posix.tcgetattr(fd);
+        var raw_input = original;
+
+        raw_input.iflag.BRKINT = false;
+        raw_input.iflag.ICRNL = false;
+        raw_input.iflag.INPCK = false;
+        raw_input.iflag.ISTRIP = false;
+        raw_input.iflag.IXON = false;
+        raw_input.oflag.OPOST = false;
+        raw_input.cflag.CSIZE = .CS8;
+        raw_input.cflag.CREAD = true;
+        raw_input.lflag.ECHO = false;
+        raw_input.lflag.ICANON = false;
+        raw_input.lflag.IEXTEN = false;
+        raw_input.lflag.ISIG = false;
+        raw_input.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+        raw_input.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+        var raw_exec = raw_input;
+        raw_exec.lflag.ISIG = true;
+
+        try std.posix.tcsetattr(fd, .NOW, raw_input);
+
+        return .{
+            .fd = fd,
+            .original = original,
+            .raw_input = raw_input,
+            .raw_exec = raw_exec,
+        };
+    }
+
+    pub fn enterInputMode(self: *TerminalRawMode) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        std.posix.tcsetattr(self.fd, .NOW, self.raw_input) catch {};
+    }
+
+    pub fn enterExecMode(self: *TerminalRawMode) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        std.posix.tcsetattr(self.fd, .NOW, self.raw_exec) catch {};
+    }
+
+    pub fn disable(self: TerminalRawMode) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        std.posix.tcsetattr(self.fd, .NOW, self.original) catch {};
+    }
+};
+
+fn sigintHandler(_: i32) callconv(.c) void {}
+
+const History = struct {
+    allocator: std.mem.Allocator,
+    entries: std.array_list.Managed([]u8),
+    file: ?std.fs.File,
+    path: ?[]u8,
+    max_entries: usize,
+
+    pub fn initDisabled(allocator: std.mem.Allocator) History {
+        return .{
+            .allocator = allocator,
+            .entries = std.array_list.Managed([]u8).init(allocator),
+            .file = null,
+            .path = null,
+            .max_entries = 0,
+        };
+    }
+
+    pub fn init(allocator: std.mem.Allocator) History {
+        const max_entries = 1000;
+        var history: History = .{
+            .allocator = allocator,
+            .entries = std.array_list.Managed([]u8).init(allocator),
+            .file = null,
+            .path = null,
+            .max_entries = max_entries,
+        };
+
+        const path = defaultHistoryPathAlloc(allocator) catch return history;
+        if (path == null) return history;
+        history.path = path;
+
+        history.loadExisting();
+        history.openAppend();
+
+        return history;
+    }
+
+    pub fn initWithPath(allocator: std.mem.Allocator, path: []const u8) !History {
+        var history: History = .{
+            .allocator = allocator,
+            .entries = std.array_list.Managed([]u8).init(allocator),
+            .file = null,
+            .path = try allocator.dupe(u8, path),
+            .max_entries = 1000,
+        };
+        history.loadExisting();
+        history.openAppend();
+        return history;
+    }
+
+    pub fn deinit(self: *History) void {
+        if (self.file) |file| file.close();
+        for (self.entries.items) |entry| self.allocator.free(entry);
+        self.entries.deinit();
+        if (self.path) |path| self.allocator.free(path);
+    }
+
+    pub fn isEnabled(self: *const History) bool {
+        return self.path != null;
+    }
+
+    pub fn len(self: *const History) usize {
+        return self.entries.items.len;
+    }
+
+    pub fn get(self: *const History, idx: usize) ?[]const u8 {
+        if (idx >= self.entries.items.len) return null;
+        return self.entries.items[idx];
+    }
+
+    pub fn add(self: *History, entry: []const u8) !void {
+        if (!self.isEnabled()) return;
+
+        const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (self.entries.items.len > 0 and std.mem.eql(u8, self.entries.items[self.entries.items.len - 1], trimmed)) return;
+
+        const owned = try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(owned);
+
+        try self.entries.append(owned);
+        self.trimToMaxEntries();
+
+        if (self.file) |file| {
+            var buf: [4096]u8 = undefined;
+            var file_writer = file.writerStreaming(&buf);
+            const writer = &file_writer.interface;
+            std.json.Stringify.value(trimmed, .{}, writer) catch return;
+            writer.writeByte('\n') catch return;
+            writer.flush() catch return;
+        }
+    }
+
+    pub fn print(self: *const History, stdout: anytype, max_items: usize) !void {
+        if (self.entries.items.len == 0) return;
+        const start: usize = if (self.entries.items.len > max_items) self.entries.items.len - max_items else 0;
+        for (self.entries.items[start..], start..) |entry, idx| {
+            try stdout.print("{d} ", .{idx + 1});
+            try std.json.Stringify.value(entry, .{}, stdout);
+            try stdout.writeByte('\n');
+        }
+        try flushIfPossible(stdout);
+    }
+
+    pub fn resolveBang(self: *const History, cmd: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, cmd, ":!")) return null;
+        if (self.entries.items.len == 0) return null;
+
+        const rest = std.mem.trimLeft(u8, cmd[2..], " \t");
+        if (rest.len == 0 or std.mem.eql(u8, rest, "!")) return self.entries.items[self.entries.items.len - 1];
+
+        const n = std.fmt.parseInt(i64, rest, 10) catch return null;
+        if (n == 0) return null;
+
+        if (n > 0) {
+            const idx: usize = @intCast(n - 1);
+            return self.get(idx);
+        }
+
+        const abs: usize = @intCast(-n);
+        if (abs == 0 or abs > self.entries.items.len) return null;
+        return self.entries.items[self.entries.items.len - abs];
+    }
+
+    fn trimToMaxEntries(self: *History) void {
+        while (self.entries.items.len > self.max_entries) {
+            const oldest = self.entries.orderedRemove(0);
+            self.allocator.free(oldest);
+        }
+    }
+
+    fn loadExisting(self: *History) void {
+        const path = self.path orelse return;
+        var file = std.fs.cwd().openFile(path, .{}) catch return;
+        defer file.close();
+
+        const max_line = 4 * 1024 * 1024;
+        var reader = file.deprecatedReader();
+        while (true) {
+            const maybe_line = reader.readUntilDelimiterOrEofAlloc(self.allocator, '\n', max_line) catch break;
+            const line = maybe_line orelse break;
+            defer self.allocator.free(line);
+
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+
+            const parsed = std.json.parseFromSlice([]const u8, self.allocator, trimmed, .{}) catch continue;
+            defer parsed.deinit();
+
+            const owned = self.allocator.dupe(u8, parsed.value) catch break;
+            self.entries.append(owned) catch {
+                self.allocator.free(owned);
+                break;
+            };
+            self.trimToMaxEntries();
+        }
+    }
+
+    fn openAppend(self: *History) void {
+        const path = self.path orelse return;
+        const parent = std.fs.path.dirname(path) orelse return;
+        std.fs.cwd().makePath(parent) catch {};
+
+        var file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch return;
+        file.seekFromEnd(0) catch {};
+        self.file = file;
+    }
+};
+
+fn resetHistoryNavigation(allocator: std.mem.Allocator, saved_line: *?[]u8, hist_idx: *?usize) void {
+    if (saved_line.*) |s| allocator.free(s);
+    saved_line.* = null;
+    hist_idx.* = null;
+}
+
+fn defaultHistoryPathAlloc(allocator: std.mem.Allocator) !?[]u8 {
+    const from_env = std.process.getEnvVarOwned(allocator, "ZSH_LISP_HISTORY") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (from_env) |path| {
+        if (path.len == 0) {
+            allocator.free(path);
+            return null;
+        }
+        return path;
+    }
+
+    const xdg_state = std.process.getEnvVarOwned(allocator, "XDG_STATE_HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (xdg_state) |base| {
+        defer allocator.free(base);
+        return try std.fs.path.join(allocator, &.{ base, "zsh-lisp", "history" });
+    }
+
+    const home = std.process.getEnvVarOwned(allocator, "HOME") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (home) |base| {
+        defer allocator.free(base);
+        return try std.fs.path.join(allocator, &.{ base, ".zsh-lisp_history" });
+    }
+
+    return null;
+}
+
+fn redrawInputLine(stdout: anytype, prompt: []const u8, line: []const u8) !void {
+    try stdout.writeAll("\r\x1b[2K");
+    try stdout.writeAll(prompt);
+    try stdout.writeAll(line);
+    try stdout.flush();
+}
+
+fn utf8LastCodepointStart(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    var idx: usize = bytes.len - 1;
+    while (idx > 0 and (bytes[idx] & 0b1100_0000) == 0b1000_0000) {
+        idx -= 1;
+    }
+    return idx;
+}
+
+fn readLineInteractive(
+    allocator: std.mem.Allocator,
+    stdin_fd: std.posix.fd_t,
+    stdout: anytype,
+    prompt: []const u8,
+    history: *const History,
+) !ReplLine {
+    try stdout.writeAll(prompt);
+    try stdout.flush();
+
+    var line = std.array_list.Managed(u8).init(allocator);
+    errdefer line.deinit();
+
+    var saved_line: ?[]u8 = null;
+    defer if (saved_line) |s| allocator.free(s);
+    var hist_idx: ?usize = null;
+
+    const EscapeState = enum { none, esc, csi, ss3 };
+    var esc_state: EscapeState = .none;
+
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(stdin_fd, buf[0..]) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        if (n == 0) {
+            if (line.items.len == 0) return .eof;
+            break;
+        }
+
+        for (buf[0..n]) |b| {
+            if (esc_state != .none) {
+                switch (esc_state) {
+                    .esc => {
+                        esc_state = switch (b) {
+                            '[' => .csi,
+                            'O' => .ss3,
+                            else => .none,
+                        };
+                    },
+                    .csi, .ss3 => {
+                        esc_state = .none;
+                        switch (b) {
+                            'A' => { // up
+                                if (history.len() == 0) continue;
+                                if (hist_idx == null) {
+                                    saved_line = try allocator.dupe(u8, line.items);
+                                    hist_idx = history.len() - 1;
+                                } else if (hist_idx.? > 0) {
+                                    hist_idx.? -= 1;
+                                }
+
+                                line.items = line.items[0..0];
+                                try line.appendSlice(history.get(hist_idx.?).?);
+                                try redrawInputLine(stdout, prompt, line.items);
+                            },
+                            'B' => { // down
+                                if (hist_idx == null) continue;
+                                if (hist_idx.? + 1 >= history.len()) {
+                                    const restore = saved_line orelse "";
+                                    line.items = line.items[0..0];
+                                    try line.appendSlice(restore);
+                                    resetHistoryNavigation(allocator, &saved_line, &hist_idx);
+                                } else {
+                                    hist_idx.? += 1;
+                                    line.items = line.items[0..0];
+                                    try line.appendSlice(history.get(hist_idx.?).?);
+                                }
+                                try redrawInputLine(stdout, prompt, line.items);
+                            },
+                            else => {},
+                        }
+                    },
+                    .none => unreachable,
+                }
+                continue;
+            }
+
+            switch (b) {
+                0x1b => esc_state = .esc,
+                '\n', '\r' => {
+                    try stdout.writeByte('\n');
+                    try stdout.flush();
+                    return .{ .line = try line.toOwnedSlice() };
+                },
+                0x03 => { // Ctrl-C
+                    try stdout.writeAll("\r\x1b[2K^C\n");
+                    try stdout.flush();
+                    return .interrupt;
+                },
+                0x04 => { // Ctrl-D
+                    if (line.items.len == 0) return .eof;
+                },
+                0x7f, 0x08 => { // backspace
+                    resetHistoryNavigation(allocator, &saved_line, &hist_idx);
+
+                    if (line.items.len == 0) continue;
+                    const start = utf8LastCodepointStart(line.items);
+                    line.items = line.items[0..start];
+                    try redrawInputLine(stdout, prompt, line.items);
+                },
+                else => {
+                    resetHistoryNavigation(allocator, &saved_line, &hist_idx);
+
+                    if (b < 0x20) continue;
+                    try line.append(b);
+                    try stdout.writeByte(b);
+                    try stdout.flush();
+                },
+            }
+        }
+    }
+
+    try stdout.writeByte('\n');
+    try stdout.flush();
+    return .{ .line = try line.toOwnedSlice() };
+}
+
 fn runRepl(allocator: std.mem.Allocator) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
 
     const stdin = std.fs.File.stdin();
     const is_tty = stdin.isTty();
-    var in = stdin.deprecatedReader();
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
@@ -576,64 +986,125 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    var raw_mode: ?TerminalRawMode = null;
+    if (is_tty) raw_mode = TerminalRawMode.enable(stdin.handle) catch null;
+    defer if (raw_mode) |mode| mode.disable();
+
+    var old_sigint: ?std.posix.Sigaction = null;
+    if (raw_mode != null) {
+        const sigint: u8 = @intCast(std.posix.SIG.INT);
+        var act: std.posix.Sigaction = .{
+            .handler = .{ .handler = sigintHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var old: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sigint, &act, &old);
+        old_sigint = old;
+    }
+    defer if (old_sigint) |old| {
+        const sigint: u8 = @intCast(std.posix.SIG.INT);
+        var restore = old;
+        std.posix.sigaction(sigint, &restore, null);
+    };
+
+    var history = if (is_tty) History.init(allocator) else History.initDisabled(allocator);
+    defer history.deinit();
+
+    var in = stdin.deprecatedReader();
     var buffer = std.array_list.Managed(u8).init(allocator);
     defer buffer.deinit();
     var buffer_consumed: usize = 0;
 
     while (true) {
         const awaiting_more = buffer_consumed < buffer.items.len;
-        if (is_tty) {
-            const prompt = if (awaiting_more) "...> " else "zsh-lisp> ";
-            stdout.writeAll(prompt) catch return 1;
-            stdout.flush() catch return 1;
-        }
+        const prompt = if (awaiting_more) "...> " else "zsh-lisp> ";
+        if (raw_mode) |*mode| mode.enterInputMode();
 
-        const line = (in.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024 * 1024) catch return 1) orelse break;
+        const read_result: ReplLine = if (is_tty and raw_mode != null)
+            (readLineInteractive(allocator, stdin.handle, stdout, prompt, &history) catch return 1)
+        else blk: {
+            if (is_tty) {
+                stdout.writeAll(prompt) catch return 1;
+                stdout.flush() catch return 1;
+            }
+
+            const line = (in.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024 * 1024) catch return 1) orelse break :blk .eof;
+            break :blk .{ .line = line };
+        };
+
+        const line = switch (read_result) {
+            .eof => break,
+            .interrupt => {
+                replResetBuffer(&buffer, &buffer_consumed);
+                continue;
+            },
+            .line => |line| line,
+        };
         defer allocator.free(line);
 
+        var line_to_eval: []const u8 = line;
         if (!awaiting_more) {
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (trimmed.len == 0) continue;
             if (std.mem.eql(u8, trimmed, ":q") or std.mem.eql(u8, trimmed, ":quit")) break;
+            if (std.mem.eql(u8, trimmed, ":history") or std.mem.eql(u8, trimmed, ":h")) {
+                history.print(stdout, 20) catch return 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, trimmed, ":!")) {
+                const expanded = history.resolveBang(trimmed) orelse {
+                    stdout.writeAll("No history entry\n") catch return 1;
+                    stdout.flush() catch return 1;
+                    continue;
+                };
+                line_to_eval = expanded;
+            }
         }
 
-        buffer.appendSlice(line) catch return 1;
+        buffer.appendSlice(line_to_eval) catch return 1;
         buffer.append('\n') catch return 1;
 
-        process: {
-            const input = buffer.items[buffer_consumed..];
-            var reader = zsh_lisp.lisp.Reader.init(input);
-            while (true) {
-                const form_start = reader.index;
-                const maybe_form = reader.readNext(allocator) catch |err| {
-                    if (replReadNeedsMoreInput(err, reader.index, input)) {
-                        buffer_consumed += form_start;
-                        replCompactBuffer(&buffer, &buffer_consumed);
+        {
+            if (raw_mode) |*mode| mode.enterExecMode();
+            defer if (raw_mode) |*mode| mode.enterInputMode();
+
+            process: {
+                const input = buffer.items[buffer_consumed..];
+                var reader = zsh_lisp.lisp.Reader.init(input);
+                while (true) {
+                    const form_start = reader.index;
+                    const maybe_form = reader.readNext(allocator) catch |err| {
+                        if (replReadNeedsMoreInput(err, reader.index, input)) {
+                            buffer_consumed += form_start;
+                            replCompactBuffer(&buffer, &buffer_consumed);
+                            break :process;
+                        }
+
+                        writeReplError(stderr, err);
+                        replResetBuffer(&buffer, &buffer_consumed);
+                        break :process;
+                    };
+
+                    if (maybe_form == null) {
+                        history.add(buffer.items) catch {};
+                        replResetBuffer(&buffer, &buffer_consumed);
                         break :process;
                     }
 
-                    writeReplError(stderr, err);
-                    replResetBuffer(&buffer, &buffer_consumed);
-                    break :process;
-                };
+                    var form = maybe_form.?;
+                    defer form.deinit(allocator);
 
-                if (maybe_form == null) {
-                    replResetBuffer(&buffer, &buffer_consumed);
-                    break :process;
+                    var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
+                        writeReplError(stderr, err);
+                        continue;
+                    };
+                    defer out.deinit(allocator);
+
+                    zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
+                    stdout.writeByte('\n') catch return 1;
+                    stdout.flush() catch return 1;
                 }
-
-                var form = maybe_form.?;
-                defer form.deinit(allocator);
-
-                var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
-                    writeReplError(stderr, err);
-                    continue;
-                };
-                defer out.deinit(allocator);
-
-                zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
-                stdout.writeByte('\n') catch return 1;
-                stdout.flush() catch return 1;
             }
         }
     }
@@ -769,5 +1240,32 @@ test "replReadNeedsMoreInput treats incomplete forms as continuations" {
             return;
         };
         try std.testing.expect(false);
+    }
+}
+
+test "repl history persists entries as json lines" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "zsh-lisp-history.jsonl" });
+    defer allocator.free(path);
+
+    {
+        var history = try History.initWithPath(allocator, path);
+        defer history.deinit();
+
+        try history.add("(+ 1 2)");
+        try history.add("(do\n  (+ 3 4))");
+    }
+
+    {
+        var history = try History.initWithPath(allocator, path);
+        defer history.deinit();
+
+        try std.testing.expectEqual(@as(usize, 2), history.len());
+        try std.testing.expectEqualStrings("(+ 1 2)", history.get(0).?);
+        try std.testing.expectEqualStrings("(do\n  (+ 3 4))", history.get(1).?);
     }
 }

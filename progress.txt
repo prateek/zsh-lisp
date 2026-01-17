@@ -16,3 +16,4 @@
 2026-01-17 01:23 Make Lisp builtin `exec` throw on non-zero exit by default (+ `:check false` opt-out) + tests
 2026-01-17 01:43 Improve REPL multi-line input (continuation prompt) + tests
 2026-01-17 01:58 Enable zsh `pipefail` for shell-mode `exec` (CLI + Lisp) + tests
+2026-01-17 02:25 Add REPL history (TTY Up/Down + persistent history file + `:history`/`:!` recall) + tests

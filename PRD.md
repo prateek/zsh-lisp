@@ -79,6 +79,7 @@ Must:
 - Status (prototype, 2026-01-16): Macro system supports `defmacro!` and `macroexpand`.
 - Status (prototype, 2026-01-16): Deterministic printer supports core values (nil/bool/numbers/strings, symbols/keywords, lists/vectors/maps).
 - Status (prototype, 2026-01-17): `zsh-lisp repl` supports multi-line input for unterminated forms (continuation prompt `...> `).
+- Status (prototype, 2026-01-17): `zsh-lisp repl` supports history (TTY Up/Down arrows, plus `:history`/`:!` recall) persisted to a history file.
 - Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
 - Modules/namespaces (a stable import story).
 - Ergonomic error model (stack traces, source spans, causal chains).
