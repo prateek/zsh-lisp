@@ -20,6 +20,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
 - Shell-mode exec enables zsh `pipefail` (`zsh -f -o pipefail -c ...`), so pipeline exit reflects failures.
 - Shell-mode exec defaults to no startup files (`-f`); use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading zsh startup files (e.g. via `ZDOTDIR`).
+- Shell-mode exec can override the shell executable: `--shell-bin <path>` (CLI) or `:shell-bin "<path>"` with `:shell true` (Lisp). For tests without zsh: `(exec {:shell true :shell-bin "/bin/echo"} "HELLO")`.
 - Run language server (LSP over stdio): `zig build run -- lsp`
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.

@@ -57,3 +57,4 @@
 2026-01-17 17:44 Add `:trace` for `exec`/`pipe` (and `with-exec`) to emit JSON trace events to stderr + tests
 2026-01-17 18:14 Add `zsh-lisp deps` (git/path deps + `deps.lock.zl`) + make `load`/`require` resolve `.zsh-lisp/deps` + tests
 2026-01-17 18:40 Add `:shell-rc` / `--shell-rc` to `exec` shell mode to optionally load zsh startup files + tests
+2026-01-17 19:03 Add `:shell-bin` / `--shell-bin` to override the shell executable for `exec {:shell true}` / `exec --shell` + tests

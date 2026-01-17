@@ -1850,6 +1850,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var trace = activeExecTrace();
     var shell_mode = false;
     var shell_rc = false;
+    var shell_bin: []const u8 = "zsh";
+    var shell_bin_overridden = false;
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
@@ -1857,8 +1859,6 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var stdin_bytes: ?[]const u8 = null;
     var stdin_owned: ?[]u8 = null;
     defer if (stdin_owned) |buf| allocator.free(buf);
-    const shell_prefix_no_rc = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
-    const shell_prefix_rc = [_][]const u8{ "zsh", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
     var env_map: std.process.EnvMap = undefined;
@@ -1876,6 +1876,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 options,
                 &cwd,
                 &shell_mode,
+                &shell_bin,
+                &shell_bin_overridden,
                 &shell_rc,
                 &check_exit,
                 &trace,
@@ -1908,6 +1910,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
+    const shell_prefix_no_rc = [_][]const u8{ shell_bin, "-f", "-o", "pipefail", "-c" };
+    const shell_prefix_rc = [_][]const u8{ shell_bin, "-o", "pipefail", "-c" };
     const shell_prefix: []const []const u8 = if (shell_rc) shell_prefix_rc[0..] else shell_prefix_no_rc[0..];
     const argv_len: usize = if (shell_mode) shell_prefix.len + cmd_args.len + 1 else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
@@ -3258,6 +3262,8 @@ fn applyExecOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     shell_mode: *bool,
+    shell_bin: *[]const u8,
+    shell_bin_overridden: *bool,
     shell_rc: *bool,
     check_exit: *bool,
     trace: *bool,
@@ -3295,6 +3301,15 @@ fn applyExecOptions(
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "shell-bin")) {
+            shell_bin.* = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            shell_bin_overridden.* = true;
             continue;
         }
 
@@ -3414,6 +3429,7 @@ fn applyExecOptions(
     }
 
     if (shell_rc.* and !shell_mode.*) return error.InvalidOptionValue;
+    if (shell_bin_overridden.* and !shell_mode.*) return error.InvalidOptionValue;
 
     if (stdio_set) {
         stdout_stream.* = stdio_value;
@@ -4763,6 +4779,25 @@ test "exec supports :shell option via zsh" {
     try std.testing.expectEqualStrings("world\n", mapKeywordOptionalString(out.map, "out") orelse "");
 }
 
+test "exec supports :shell-bin to override the shell executable" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:shell true :shell-bin \"/bin/echo\"} \"HELLO\" \"WORLD\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings(
+        "-f -o pipefail -c HELLO zsh-lisp WORLD\n",
+        mapKeywordOptionalString(out.map, "out") orelse "",
+    );
+}
+
 test "exec supports :shell-rc to allow zsh startup files" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -4823,6 +4858,19 @@ test "exec rejects :shell-rc without :shell true" {
     defer env.teardown();
 
     var out = evalOne(allocator, env, "(exec {:shell-rc true} \"/bin/echo\" \"hi\")") catch |err| {
+        try std.testing.expect(err == error.InvalidOptionValue);
+        return;
+    };
+    defer out.deinit(allocator);
+    try std.testing.expect(false);
+}
+
+test "exec rejects :shell-bin without :shell true" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell-bin \"/bin/echo\"} \"/bin/echo\" \"hi\")") catch |err| {
         try std.testing.expect(err == error.InvalidOptionValue);
         return;
     };
