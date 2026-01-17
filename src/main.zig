@@ -23,7 +23,7 @@ const help =
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
-    \\  - `lsp` runs a minimal LSP server over stdio (currently supports formatting).
+    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + diagnostics).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -569,6 +569,18 @@ const LspTextEdit = struct {
     newText: []const u8,
 };
 
+const LspDiagnostic = struct {
+    range: LspRange,
+    severity: u8,
+    source: []const u8 = "zsh-lisp",
+    message: []const u8,
+};
+
+const LspPublishDiagnosticsParams = struct {
+    uri: []const u8,
+    diagnostics: []const LspDiagnostic,
+};
+
 const LspInitializeCapabilities = struct {
     textDocumentSync: u8 = 1,
     documentFormattingProvider: bool = true,
@@ -684,6 +696,7 @@ const LspServer = struct {
         const uri = jsonStringField(doc, "uri") orelse return;
         const text = jsonStringField(doc, "text") orelse return;
         try self.upsertDoc(uri, text);
+        try self.publishDiagnostics(uri);
     }
 
     fn handleDidChange(self: *LspServer, params: std.json.Value) !void {
@@ -695,6 +708,7 @@ const LspServer = struct {
         const last = changes[changes.len - 1];
         const text = jsonStringField(last, "text") orelse return;
         try self.upsertDoc(uri, text);
+        try self.publishDiagnostics(uri);
     }
 
     fn handleDidClose(self: *LspServer, params: std.json.Value) void {
@@ -705,6 +719,8 @@ const LspServer = struct {
             self.allocator.free(@constCast(kv.key));
             self.allocator.free(kv.value);
         }
+
+        self.publishEmptyDiagnostics(uri) catch {};
     }
 
     fn handleFormatting(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
@@ -749,6 +765,105 @@ const LspServer = struct {
         try self.sendResponse(id, edits);
     }
 
+    fn publishDiagnostics(self: *LspServer, uri: []const u8) !void {
+        const source = self.docs.get(uri) orelse {
+            try self.publishEmptyDiagnostics(uri);
+            return;
+        };
+
+        const publish_method = "textDocument/publishDiagnostics";
+        const zero_pos: LspPosition = .{ .line = 0, .character = 0 };
+        const zero_range: LspRange = .{ .start = zero_pos, .end = zero_pos };
+
+        const parts = shebang.splitShebang(source);
+        const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+        var diagnostics = std.array_list.Managed(LspDiagnostic).init(self.allocator);
+        defer diagnostics.deinit();
+
+        var owned_messages = std.array_list.Managed([]u8).init(self.allocator);
+        defer {
+            for (owned_messages.items) |msg| self.allocator.free(msg);
+            owned_messages.deinit();
+        }
+
+        var parsed = zsh_lisp.lisp.readAllWithSourceMap(self.allocator, parts.rest) catch |err| {
+            const msg = try std.fmt.allocPrint(self.allocator, "Parse error: {s}", .{@errorName(err)});
+            try owned_messages.append(msg);
+            try diagnostics.append(.{
+                .range = zero_range,
+                .severity = 1,
+                .message = msg,
+            });
+            try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
+                .uri = uri,
+                .diagnostics = diagnostics.items,
+            });
+            return;
+        };
+        defer {
+            for (parsed.forms) |*form| form.deinit(self.allocator);
+            self.allocator.free(parsed.forms);
+            parsed.source_map.deinit(self.allocator);
+        }
+
+        const diags = zsh_lisp.lisp.checkForms(self.allocator, parsed.forms) catch |err| {
+            const msg = try std.fmt.allocPrint(self.allocator, "Check error: {s}", .{@errorName(err)});
+            try owned_messages.append(msg);
+            try diagnostics.append(.{
+                .range = zero_range,
+                .severity = 1,
+                .message = msg,
+            });
+            try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
+                .uri = uri,
+                .diagnostics = diagnostics.items,
+            });
+            return;
+        };
+        defer self.allocator.free(diags);
+
+        for (diags) |diag| {
+            const span = parsed.source_map.get(.{ .ptr = @intFromPtr(diag.symbol.ptr), .len = diag.symbol.len }) orelse continue;
+
+            const start_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.start);
+            const end_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.end);
+
+            const severity: u8 = switch (diag.kind) {
+                .unbound_symbol => 1,
+                .unused_local => 2,
+                .unreachable_form => 2,
+            };
+
+            const msg = switch (diag.kind) {
+                .unbound_symbol => try std.fmt.allocPrint(self.allocator, "Unbound symbol: {s}", .{diag.symbol}),
+                .unused_local => try std.fmt.allocPrint(self.allocator, "Unused local: {s}", .{diag.symbol}),
+                .unreachable_form => try std.fmt.allocPrint(self.allocator, "Unreachable form: {s}", .{diag.symbol}),
+            };
+            try owned_messages.append(msg);
+
+            try diagnostics.append(.{
+                .range = .{ .start = start_pos, .end = end_pos },
+                .severity = severity,
+                .message = msg,
+            });
+        }
+
+        try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
+            .uri = uri,
+            .diagnostics = diagnostics.items,
+        });
+    }
+
+    fn publishEmptyDiagnostics(self: *LspServer, uri: []const u8) !void {
+        const publish_method = "textDocument/publishDiagnostics";
+        const empty: []const LspDiagnostic = &[_]LspDiagnostic{};
+        try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
+            .uri = uri,
+            .diagnostics = empty,
+        });
+    }
+
     fn upsertDoc(self: *LspServer, uri: []const u8, text: []const u8) !void {
         if (self.docs.getEntry(uri)) |entry| {
             const text_owned = try self.allocator.dupe(u8, text);
@@ -778,6 +893,19 @@ const LspServer = struct {
         try self.sendPayload(Payload{
             .id = id,
             .result = result,
+        });
+    }
+
+    fn sendNotification(self: *LspServer, method: []const u8, params: anytype) !void {
+        const Payload = struct {
+            jsonrpc: []const u8 = "2.0",
+            method: []const u8,
+            params: @TypeOf(params),
+        };
+
+        try self.sendPayload(Payload{
+            .method = method,
+            .params = params,
         });
     }
 
@@ -890,6 +1018,60 @@ fn lspDocEndPositionUtf16(text: []const u8) LspPosition {
         };
         const len: usize = @intCast(len_u3);
         if (i + len > text.len) {
+            character += 1;
+            break;
+        }
+
+        const slice = text[i .. i + len];
+        const cp: u21 = switch (len) {
+            1 => slice[0],
+            2 => std.unicode.utf8Decode2(slice[0..2].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            3 => std.unicode.utf8Decode3(slice[0..3].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            4 => std.unicode.utf8Decode4(slice[0..4].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            else => unreachable,
+        };
+
+        character += @intCast(std.unicode.utf16CodepointSequenceLength(cp) catch 1);
+        i += len;
+    }
+
+    return .{ .line = line, .character = character };
+}
+
+fn lspPositionFromByteIndexUtf16(text: []const u8, byte_index: usize) LspPosition {
+    var line: u32 = 0;
+    var character: u32 = 0;
+
+    const limit = @min(byte_index, text.len);
+    var i: usize = 0;
+
+    while (i < limit) {
+        if (text[i] == '\n') {
+            line += 1;
+            character = 0;
+            i += 1;
+            continue;
+        }
+
+        const len_u3 = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            character += 1;
+            i += 1;
+            continue;
+        };
+        const len: usize = @intCast(len_u3);
+        if (i + len > limit) {
             character += 1;
             break;
         }
@@ -2010,6 +2192,27 @@ test "lspDocEndPositionUtf16 counts utf16 code units" {
         const pos = lspDocEndPositionUtf16("a\n😀");
         try std.testing.expectEqual(@as(u32, 1), pos.line);
         try std.testing.expectEqual(@as(u32, 2), pos.character);
+    }
+}
+
+test "lspPositionFromByteIndexUtf16 matches lspDocEndPositionUtf16 for prefixes" {
+    {
+        const text = "abc";
+        try std.testing.expectEqual(lspDocEndPositionUtf16(text[0..0]), lspPositionFromByteIndexUtf16(text, 0));
+        try std.testing.expectEqual(lspDocEndPositionUtf16(text[0..2]), lspPositionFromByteIndexUtf16(text, 2));
+        try std.testing.expectEqual(lspDocEndPositionUtf16(text), lspPositionFromByteIndexUtf16(text, text.len));
+    }
+
+    {
+        const text = "a😀b";
+        const prefix_len = "a😀".len;
+        try std.testing.expectEqual(lspDocEndPositionUtf16(text[0..prefix_len]), lspPositionFromByteIndexUtf16(text, prefix_len));
+    }
+
+    {
+        const text = "a\n😀";
+        const prefix_len = "a\n".len;
+        try std.testing.expectEqual(lspDocEndPositionUtf16(text[0..prefix_len]), lspPositionFromByteIndexUtf16(text, prefix_len));
     }
 }
 

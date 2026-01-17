@@ -16,14 +16,31 @@ pub const ReadError = std.mem.Allocator.Error || error{
     UnterminatedString,
 };
 
+pub const Span = struct {
+    start: usize,
+    end: usize,
+};
+
+pub const SpanKey = struct {
+    ptr: usize,
+    len: usize,
+};
+
+pub const SourceMap = std.AutoHashMapUnmanaged(SpanKey, Span);
+
 pub const Reader = struct {
     input: []const u8,
     index: usize = 0,
     line: usize = 1,
     column: usize = 1,
+    source_map: ?*SourceMap = null,
 
     pub fn init(input: []const u8) Reader {
         return .{ .input = input };
+    }
+
+    pub fn initWithSourceMap(input: []const u8, source_map: *SourceMap) Reader {
+        return .{ .input = input, .source_map = source_map };
     }
 
     pub fn location(self: Reader) Location {
@@ -88,6 +105,11 @@ pub const Reader = struct {
             ')', ']', '}' => error.UnexpectedCloseDelimiter,
             else => self.readAtom(allocator),
         };
+    }
+
+    fn recordSpan(self: *Reader, allocator: std.mem.Allocator, buf: []const u8, start: usize, end: usize) !void {
+        const map = self.source_map orelse return;
+        try map.put(allocator, .{ .ptr = @intFromPtr(buf.ptr), .len = buf.len }, .{ .start = start, .end = end });
     }
 
     fn readDispatch(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
@@ -221,6 +243,7 @@ pub const Reader = struct {
     }
 
     fn readString(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
+        const start_index = self.index;
         _ = self.advance();
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
@@ -245,7 +268,10 @@ pub const Reader = struct {
             }
         }
 
-        return .{ .string = try out.toOwnedSlice() };
+        const owned = try out.toOwnedSlice();
+        errdefer allocator.free(owned);
+        try self.recordSpan(allocator, owned, start_index, self.index);
+        return .{ .string = owned };
     }
 
     fn readAtom(self: *Reader, allocator: std.mem.Allocator) ReadError!Value {
@@ -256,6 +282,7 @@ pub const Reader = struct {
         }
         const token = self.input[start..self.index];
         if (token.len == 0) return error.UnexpectedChar;
+        const end = self.index;
 
         if (std.mem.eql(u8, token, "nil")) return .nil;
         if (std.mem.eql(u8, token, "true")) return .{ .boolean = true };
@@ -263,12 +290,18 @@ pub const Reader = struct {
 
         if (token[0] == ':') {
             if (token.len == 1) return error.InvalidKeyword;
-            return .{ .keyword = try allocator.dupe(u8, token[1..]) };
+            const owned = try allocator.dupe(u8, token[1..]);
+            errdefer allocator.free(owned);
+            try self.recordSpan(allocator, owned, start, end);
+            return .{ .keyword = owned };
         }
 
         if (parseNumber(token)) |num| return num.toValue();
 
-        return .{ .symbol = try allocator.dupe(u8, token) };
+        const owned = try allocator.dupe(u8, token);
+        errdefer allocator.free(owned);
+        try self.recordSpan(allocator, owned, start, end);
+        return .{ .symbol = owned };
     }
 };
 
@@ -319,6 +352,35 @@ pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Valu
         }
     }
     return out.toOwnedSlice();
+}
+
+pub const ReadAllWithSourceMapResult = struct {
+    forms: []Value,
+    source_map: SourceMap,
+};
+
+pub fn readAllWithSourceMap(allocator: std.mem.Allocator, input: []const u8) ReadError!ReadAllWithSourceMapResult {
+    var source_map: SourceMap = .empty;
+    errdefer source_map.deinit(allocator);
+
+    var reader = Reader.initWithSourceMap(input, &source_map);
+
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    while (true) {
+        var next = try reader.readNext(allocator) orelse break;
+        errdefer next.deinit(allocator);
+        try out.append(next);
+    }
+
+    return .{
+        .forms = try out.toOwnedSlice(),
+        .source_map = source_map,
+    };
 }
 
 const DelimitedKind = enum { list, vector, set };
@@ -429,4 +491,46 @@ test "readOne skips comments and whitespace" {
     var v = try readOne(allocator, " ; hello\n 42 ; bye\n");
     defer v.deinit(allocator);
     try std.testing.expectEqual(@as(i64, 42), v.integer);
+}
+
+test "readAllWithSourceMap records symbol spans" {
+    const allocator = std.testing.allocator;
+
+    var parsed = try readAllWithSourceMap(allocator, "(foo 1)\n(bar)");
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.forms.len);
+
+    const foo = parsed.forms[0].list[0].symbol;
+    const foo_span = parsed.source_map.get(.{ .ptr = @intFromPtr(foo.ptr), .len = foo.len });
+    try std.testing.expect(foo_span != null);
+    try std.testing.expectEqual(@as(usize, 1), foo_span.?.start);
+    try std.testing.expectEqual(@as(usize, 4), foo_span.?.end);
+
+    const bar = parsed.forms[1].list[0].symbol;
+    const bar_span = parsed.source_map.get(.{ .ptr = @intFromPtr(bar.ptr), .len = bar.len });
+    try std.testing.expect(bar_span != null);
+    try std.testing.expectEqual(@as(usize, 9), bar_span.?.start);
+    try std.testing.expectEqual(@as(usize, 12), bar_span.?.end);
+}
+
+test "readAllWithSourceMap records string spans including quotes" {
+    const allocator = std.testing.allocator;
+
+    var parsed = try readAllWithSourceMap(allocator, "\"hi\"");
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const s = parsed.forms[0].string;
+    const span = parsed.source_map.get(.{ .ptr = @intFromPtr(s.ptr), .len = s.len });
+    try std.testing.expect(span != null);
+    try std.testing.expectEqual(@as(usize, 0), span.?.start);
+    try std.testing.expectEqual(@as(usize, 4), span.?.end);
 }
