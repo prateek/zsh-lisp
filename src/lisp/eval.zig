@@ -18,6 +18,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
     try env.set("exec", .{ .builtin = builtinExec });
+    try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("is", .{ .builtin = builtinIs });
     try env.set("list", .{ .builtin = builtinList });
 
@@ -1096,6 +1097,764 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     return .{ .map = entries };
 }
 
+const PipeArgv = struct {
+    argv: []const []const u8,
+};
+
+const PipeForwarder = struct {
+    src: std.fs.File,
+    dst: std.fs.File,
+    err: ?anyerror = null,
+
+    fn threadMain(self: *PipeForwarder) void {
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = self.src.read(&buf) catch |err| {
+                self.err = err;
+                break;
+            };
+            if (n == 0) break;
+
+            self.dst.writeAll(buf[0..n]) catch |err| {
+                if (err != error.BrokenPipe) self.err = err;
+                break;
+            };
+        }
+
+        self.dst.close();
+        self.src.close();
+    }
+};
+
+const PipeDrainer = struct {
+    src: std.fs.File,
+    redirect: ?std.fs.File,
+    capture: bool,
+    out: std.array_list.Managed(u8),
+    max_capture_bytes: usize,
+    capture_total: ?*std.atomic.Value(usize) = null,
+    too_long_error: anyerror,
+    err: ?anyerror = null,
+
+    fn captureBudget(self: *PipeDrainer, chunk_len: usize) usize {
+        if (self.capture_total) |counter| {
+            const prev = counter.fetchAdd(chunk_len, .seq_cst);
+            if (prev >= self.max_capture_bytes) return 0;
+            return @min(chunk_len, self.max_capture_bytes - prev);
+        }
+
+        const cur = self.out.items.len;
+        if (cur >= self.max_capture_bytes) return 0;
+        return @min(chunk_len, self.max_capture_bytes - cur);
+    }
+
+    fn threadMain(self: *PipeDrainer) void {
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = self.src.read(&buf) catch |read_err| {
+                if (self.err == null) self.err = read_err;
+                break;
+            };
+            if (n == 0) break;
+
+            const chunk = buf[0..n];
+
+            if (self.redirect) |file| {
+                file.writeAll(chunk) catch |write_err| {
+                    if (self.err == null) self.err = write_err;
+                };
+            }
+
+            if (!self.capture) continue;
+
+            const allowed = self.captureBudget(chunk.len);
+
+            if (allowed > 0) {
+                self.out.appendSlice(chunk[0..allowed]) catch |append_err| {
+                    if (self.err == null) self.err = append_err;
+                    self.capture = false;
+                };
+            }
+
+            if (allowed < chunk.len and self.err == null) {
+                self.err = self.too_long_error;
+            }
+        }
+
+        self.src.close();
+    }
+};
+
+fn argvFromCommandValue(allocator: std.mem.Allocator, cmd: Value) anyerror![]const []const u8 {
+    const items = switch (cmd) {
+        .vector => |vec| vec,
+        .list => |list_items| list_items,
+        else => return error.ExpectedVector,
+    };
+    if (items.len == 0) return error.ExpectedArity;
+
+    const argv = try allocator.alloc([]const u8, items.len);
+    errdefer allocator.free(argv);
+
+    for (items, 0..) |item, i| {
+        argv[i] = switch (item) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+    }
+    return argv;
+}
+
+fn pipeExitValue(terms: []const std.process.Child.Term) Value {
+    var last_nonzero: ?u8 = null;
+    for (terms) |term| {
+        const code = switch (term) {
+            .Exited => |exit_code| exit_code,
+            else => return .nil,
+        };
+        if (code != 0) last_nonzero = code;
+    }
+    return .{ .integer = @intCast(last_nonzero orelse 0) };
+}
+
+fn pipeSignalValue(terms: []const std.process.Child.Term) Value {
+    for (terms) |term| {
+        switch (term) {
+            .Signal => |sig| return .{ .integer = @intCast(sig) },
+            .Stopped => |sig| return .{ .integer = @intCast(sig) },
+            else => {},
+        }
+    }
+    return .nil;
+}
+
+fn pipeCheckError(terms: []const std.process.Child.Term) ?anyerror {
+    var saw_nonzero = false;
+    var saw_signal = false;
+    var saw_other = false;
+
+    for (terms) |term| {
+        switch (term) {
+            .Exited => |code| {
+                if (code != 0) saw_nonzero = true;
+            },
+            .Signal, .Stopped => saw_signal = true,
+            else => saw_other = true,
+        }
+    }
+
+    if (saw_signal) return error.ExecSignaled;
+    if (saw_other) return error.ExecFailed;
+    if (saw_nonzero) return error.ExecNonZeroExit;
+    return null;
+}
+
+fn stageResultValue(allocator: std.mem.Allocator, term: std.process.Child.Term) anyerror!Value {
+    const entries = try allocator.alloc(MapEntry, 2);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = execExitValue(term),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = execSignalValue(term),
+    };
+    count += 1;
+
+    return .{ .map = entries };
+}
+
+fn pipeStagesValue(allocator: std.mem.Allocator, terms: []const std.process.Child.Term) anyerror!Value {
+    const out = try allocator.alloc(Value, terms.len);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*item| item.deinit(allocator);
+        allocator.free(out);
+    }
+
+    for (terms) |term| {
+        out[i] = try stageResultValue(allocator, term);
+        i += 1;
+    }
+
+    return .{ .vector = out };
+}
+
+fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (builtin_mod.single_threaded) return error.PipelineUnsupported;
+    if (args.len < 2) return error.ExpectedArity;
+
+    var cwd: ?[]const u8 = null;
+    var check_exit = true;
+    var stdout_stream: ExecStream = .capture;
+    var stderr_stream: ExecStream = .capture;
+    var max_output_bytes: usize = 1024 * 1024;
+    var stdin_bytes: ?[]const u8 = null;
+    var stdin_owned: ?[]u8 = null;
+    defer if (stdin_owned) |buf| allocator.free(buf);
+
+    var env_map: std.process.EnvMap = undefined;
+    var has_env_map = false;
+    defer if (has_env_map) env_map.deinit();
+
+    var cmd_args: []const Value = args;
+    switch (args[0]) {
+        .map => |options| {
+            cmd_args = args[1..];
+            if (cmd_args.len < 2) return error.ExpectedArity;
+            try applyPipeOptions(
+                allocator,
+                options,
+                &cwd,
+                &check_exit,
+                &stdout_stream,
+                &stderr_stream,
+                &max_output_bytes,
+                &stdin_bytes,
+                &stdin_owned,
+                &env_map,
+                &has_env_map,
+            );
+        },
+        else => {},
+    }
+
+    if (cmd_args.len < 2) return error.ExpectedArity;
+    const stage_count = cmd_args.len;
+
+    var timer = try std.time.Timer.start();
+
+    const argvs = try allocator.alloc(PipeArgv, stage_count);
+    var argvs_built: usize = 0;
+    errdefer {
+        for (argvs[0..argvs_built]) |owned| allocator.free(owned.argv);
+        allocator.free(argvs);
+    }
+
+    for (cmd_args, 0..) |cmd, idx| {
+        const argv = try argvFromCommandValue(allocator, cmd);
+        argvs[idx] = .{ .argv = argv };
+        argvs_built += 1;
+    }
+
+    const stdout_behavior_last = execStreamChildStdIo(stdout_stream);
+    const stderr_behavior_all = execStreamChildStdIo(stderr_stream);
+    const output_inherits = stdout_behavior_last == .Inherit or stderr_behavior_all == .Inherit;
+
+    var stdout_file: std.fs.File = undefined;
+    var has_stdout_file = false;
+    defer if (has_stdout_file) stdout_file.close();
+    var stderr_file: std.fs.File = undefined;
+    var has_stderr_file = false;
+    defer if (has_stderr_file) stderr_file.close();
+
+    var stdout_redirect: ?ExecFileRedirect = null;
+    var stderr_redirect: ?ExecFileRedirect = null;
+    switch (stdout_stream) {
+        .file => |redirect| stdout_redirect = redirect,
+        else => {},
+    }
+    switch (stderr_stream) {
+        .file => |redirect| stderr_redirect = redirect,
+        else => {},
+    }
+
+    var shared_redirect_file = false;
+    if (stdout_redirect) |stdout_r| {
+        if (stderr_redirect) |stderr_r| {
+            shared_redirect_file = try redirectsShareFile(allocator, cwd, stdout_r, stderr_r);
+        }
+    }
+
+    if (stdout_redirect) |redirect| {
+        stdout_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+        has_stdout_file = true;
+    }
+    if (stderr_redirect) |redirect| {
+        if (!shared_redirect_file) {
+            stderr_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+            has_stderr_file = true;
+        }
+    }
+
+    var children = try allocator.alloc(std.process.Child, stage_count);
+    defer allocator.free(children);
+
+    var spawned: usize = 0;
+    errdefer {
+        for (children[0..spawned]) |*child| {
+            _ = child.kill() catch {};
+            _ = child.wait() catch {};
+        }
+    }
+
+    for (0..stage_count) |idx| {
+        children[idx] = std.process.Child.init(argvs[idx].argv, allocator);
+        var child = &children[idx];
+        child.cwd = cwd;
+        child.env_map = if (has_env_map) &env_map else null;
+
+        child.stdin_behavior = if (idx == 0) blk: {
+            if (stdin_bytes != null) break :blk .Pipe;
+            if (output_inherits) break :blk .Inherit;
+            break :blk .Ignore;
+        } else .Pipe;
+
+        child.stdout_behavior = if (idx + 1 < stage_count) .Pipe else stdout_behavior_last;
+        child.stderr_behavior = stderr_behavior_all;
+
+        try child.spawn();
+        spawned += 1;
+    }
+
+    const forwarder_count = stage_count - 1;
+    const forwarders = try allocator.alloc(PipeForwarder, forwarder_count);
+    defer allocator.free(forwarders);
+    const forwarder_threads = try allocator.alloc(std.Thread, forwarder_count);
+    defer allocator.free(forwarder_threads);
+
+    var forwarders_started: usize = 0;
+    var forwarder_threads_joined = false;
+    errdefer {
+        if (!forwarder_threads_joined) {
+            for (forwarder_threads[0..forwarders_started]) |t| t.join();
+        }
+    }
+
+    for (0..forwarder_count) |idx| {
+        const src = children[idx].stdout orelse return error.ChildStdoutUnavailable;
+        children[idx].stdout = null;
+        const dst = children[idx + 1].stdin orelse return error.ChildStdinUnavailable;
+        children[idx + 1].stdin = null;
+
+        forwarders[idx] = .{ .src = src, .dst = dst, .err = null };
+        forwarder_threads[idx] = std.Thread.spawn(.{}, PipeForwarder.threadMain, .{&forwarders[idx]}) catch |err| {
+            forwarders[idx].dst.close();
+            forwarders[idx].src.close();
+            return err;
+        };
+        forwarders_started += 1;
+    }
+
+    var stdin_thread_joined = false;
+    var has_stdin_thread = false;
+    var stdin_thread: std.Thread = undefined;
+    var stdin_writer: StdinWriter = undefined;
+    errdefer {
+        if (has_stdin_thread and !stdin_thread_joined) stdin_thread.join();
+    }
+
+    if (stdin_bytes) |bytes| {
+        var stdin_file = children[0].stdin orelse return error.ChildStdinUnavailable;
+        children[0].stdin = null;
+        stdin_writer = .{ .file = stdin_file, .bytes = bytes };
+        stdin_thread = std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer}) catch |err| {
+            stdin_file.close();
+            return err;
+        };
+        has_stdin_thread = true;
+    }
+
+    var stdout_bytes: ?[]u8 = null;
+    var stderr_bytes: ?[]u8 = null;
+    errdefer {
+        if (stdout_bytes) |buf| allocator.free(buf);
+        if (stderr_bytes) |buf| allocator.free(buf);
+    }
+
+    var stdout_drainer: PipeDrainer = undefined;
+    var has_stdout_drainer = false;
+    var stdout_thread_joined = false;
+    var stdout_thread: std.Thread = undefined;
+    errdefer {
+        if (has_stdout_drainer and !stdout_thread_joined) stdout_thread.join();
+        if (has_stdout_drainer) stdout_drainer.out.deinit();
+    }
+
+    if (children[stage_count - 1].stdout) |stdout_pipe| {
+        children[stage_count - 1].stdout = null;
+        const redirect_file: ?std.fs.File = if (stdout_redirect != null) stdout_file else null;
+        stdout_drainer = .{
+            .src = stdout_pipe,
+            .redirect = redirect_file,
+            .capture = stdout_stream == .capture,
+            .out = std.array_list.Managed(u8).init(allocator),
+            .max_capture_bytes = max_output_bytes,
+            .capture_total = null,
+            .too_long_error = error.StdoutStreamTooLong,
+            .err = null,
+        };
+        stdout_thread = std.Thread.spawn(.{}, PipeDrainer.threadMain, .{&stdout_drainer}) catch |err| {
+            stdout_pipe.close();
+            stdout_drainer.out.deinit();
+            return err;
+        };
+        has_stdout_drainer = true;
+    }
+
+    var stderr_drainers: ?[]PipeDrainer = null;
+    var stderr_threads: ?[]std.Thread = null;
+    var stderr_started: usize = 0;
+    var stderr_capture_total = std.atomic.Value(usize).init(0);
+    errdefer {
+        if (stderr_threads) |threads| {
+            for (threads[0..stderr_started]) |t| t.join();
+            allocator.free(threads);
+        }
+        if (stderr_drainers) |drainers| {
+            for (drainers[0..stderr_started]) |*d| d.out.deinit();
+            allocator.free(drainers);
+        }
+    }
+
+    if (stderr_behavior_all == .Pipe) {
+        const redirect_file: ?std.fs.File = if (stderr_redirect != null) blk: {
+            if (shared_redirect_file) break :blk stdout_file;
+            break :blk stderr_file;
+        } else null;
+
+        const drainers = try allocator.alloc(PipeDrainer, stage_count);
+        const threads = try allocator.alloc(std.Thread, stage_count);
+        stderr_drainers = drainers;
+        stderr_threads = threads;
+
+        for (0..stage_count) |idx| {
+            var stderr_pipe = children[idx].stderr orelse return error.ChildStderrUnavailable;
+            children[idx].stderr = null;
+
+            drainers[idx] = .{
+                .src = stderr_pipe,
+                .redirect = redirect_file,
+                .capture = stderr_stream == .capture,
+                .out = std.array_list.Managed(u8).init(allocator),
+                .max_capture_bytes = max_output_bytes,
+                .capture_total = if (stderr_stream == .capture) &stderr_capture_total else null,
+                .too_long_error = error.StderrStreamTooLong,
+                .err = null,
+            };
+
+            threads[idx] = std.Thread.spawn(.{}, PipeDrainer.threadMain, .{&drainers[idx]}) catch |err| {
+                stderr_pipe.close();
+                drainers[idx].out.deinit();
+                return err;
+            };
+            stderr_started += 1;
+        }
+    }
+
+    const terms = try allocator.alloc(std.process.Child.Term, stage_count);
+    defer allocator.free(terms);
+    for (children, 0..) |*child, idx| {
+        terms[idx] = try child.wait();
+    }
+
+    if (has_stdin_thread) {
+        stdin_thread.join();
+        stdin_thread_joined = true;
+        if (stdin_writer.err) |err| return err;
+    }
+
+    for (forwarder_threads[0..forwarders_started]) |t| t.join();
+    forwarder_threads_joined = true;
+    for (forwarders[0..forwarders_started]) |fwd| {
+        if (fwd.err) |err| return err;
+    }
+
+    if (has_stdout_drainer) {
+        stdout_thread.join();
+        stdout_thread_joined = true;
+        if (stdout_drainer.err) |err| return err;
+        if (stdout_stream == .capture) {
+            stdout_bytes = try stdout_drainer.out.toOwnedSlice();
+        }
+        stdout_drainer.out.deinit();
+        has_stdout_drainer = false;
+    }
+
+    if (stderr_threads) |threads| {
+        for (threads[0..stderr_started]) |t| t.join();
+        allocator.free(threads);
+        stderr_threads = null;
+    }
+
+    if (stderr_drainers) |drainers| {
+        if (stderr_stream == .capture) {
+            var total_len: usize = 0;
+            for (drainers) |*d| {
+                if (d.err) |err| return err;
+                total_len += d.out.items.len;
+            }
+
+            const combined_buf = try allocator.alloc(u8, total_len);
+            stderr_bytes = combined_buf;
+
+            var offset: usize = 0;
+            for (drainers) |*d| {
+                const slice = d.out.items;
+                std.mem.copyForwards(u8, combined_buf[offset..][0..slice.len], slice);
+                offset += slice.len;
+                d.out.deinit();
+            }
+        } else {
+            for (drainers) |*d| {
+                if (d.err) |err| return err;
+                d.out.deinit();
+            }
+        }
+        allocator.free(drainers);
+        stderr_drainers = null;
+    }
+
+    const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
+
+    if (check_exit) {
+        if (pipeCheckError(terms)) |err| return err;
+    }
+
+    var stages_value = try pipeStagesValue(allocator, terms);
+    errdefer stages_value.deinit(allocator);
+
+    const entries = try allocator.alloc(MapEntry, 8);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = pipeExitValue(terms),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = pipeSignalValue(terms),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "duration-ms"),
+        .value = .{ .integer = duration_ms },
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "stages"),
+        .value = stages_value,
+    };
+    stages_value = .nil;
+    count += 1;
+
+    var stdout_b64_owned: ?[]u8 = null;
+    errdefer if (stdout_b64_owned) |buf| allocator.free(buf);
+
+    const stdout_for_b64: ?[]const u8 = stdout_bytes;
+    const stdout_str: ?[]u8 = if (stdout_bytes) |buf| if (std.unicode.utf8ValidateSlice(buf)) buf else null else null;
+    entries[count] = .{
+        .key = try keywordValue(allocator, "out"),
+        .value = if (stdout_str) |s| .{ .string = s } else .nil,
+    };
+    if (stdout_str != null) stdout_bytes = null;
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "out-b64"),
+        .value = .nil,
+    };
+    if (stdout_for_b64) |buf| {
+        const out_b64 = try base64Alloc(allocator, buf);
+        stdout_b64_owned = out_b64;
+        entries[count].value = .{ .string = out_b64 };
+        stdout_b64_owned = null;
+    }
+    count += 1;
+
+    var stderr_b64_owned: ?[]u8 = null;
+    errdefer if (stderr_b64_owned) |buf| allocator.free(buf);
+
+    const stderr_for_b64: ?[]const u8 = stderr_bytes;
+    const stderr_str: ?[]u8 = if (stderr_bytes) |buf| if (std.unicode.utf8ValidateSlice(buf)) buf else null else null;
+    entries[count] = .{
+        .key = try keywordValue(allocator, "err"),
+        .value = if (stderr_str) |s| .{ .string = s } else .nil,
+    };
+    if (stderr_str != null) stderr_bytes = null;
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "err-b64"),
+        .value = .nil,
+    };
+    if (stderr_for_b64) |buf| {
+        const err_b64 = try base64Alloc(allocator, buf);
+        stderr_b64_owned = err_b64;
+        entries[count].value = .{ .string = err_b64 };
+        stderr_b64_owned = null;
+    }
+    count += 1;
+
+    if (stdout_bytes) |buf| allocator.free(buf);
+    if (stderr_bytes) |buf| allocator.free(buf);
+
+    return .{ .map = entries };
+}
+
+fn applyPipeOptions(
+    allocator: std.mem.Allocator,
+    options: []const MapEntry,
+    cwd: *?[]const u8,
+    check_exit: *bool,
+    stdout_stream: *ExecStream,
+    stderr_stream: *ExecStream,
+    max_output_bytes: *usize,
+    stdin_bytes: *?[]const u8,
+    stdin_owned: *?[]u8,
+    env_map: *std.process.EnvMap,
+    has_env_map: *bool,
+) anyerror!void {
+    var stdio_set = false;
+    var stdio_value: ExecStream = .capture;
+    var stdout_set = false;
+    var stderr_set = false;
+    var stdout_value: ExecStream = .capture;
+    var stderr_value: ExecStream = .capture;
+
+    for (options) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => return error.ExpectedKeyword,
+        };
+
+        if (std.mem.eql(u8, key, "cwd")) {
+            cwd.* = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "check")) {
+            check_exit.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdio")) {
+            const kw = switch (entry.value) {
+                .keyword => |out| out,
+                else => return error.ExpectedKeyword,
+            };
+            const stream = execStreamFromKeyword(kw) orelse return error.UnknownOption;
+            stdio_set = true;
+            stdio_value = stream;
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdout")) {
+            stdout_set = true;
+            stdout_value = try execStreamFromValue(entry.value);
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stderr")) {
+            stderr_set = true;
+            stderr_value = try execStreamFromValue(entry.value);
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "max-output-bytes")) {
+            const max_bytes_i64 = switch (entry.value) {
+                .integer => |v| v,
+                else => return error.ExpectedInteger,
+            };
+            const max_bytes = std.math.cast(usize, max_bytes_i64) orelse return error.InvalidOptionValue;
+            if (max_bytes == 0) return error.InvalidOptionValue;
+            max_output_bytes.* = max_bytes;
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdin")) {
+            if (stdin_owned.*) |buf| {
+                allocator.free(buf);
+                stdin_owned.* = null;
+            }
+
+            stdin_bytes.* = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdin-b64")) {
+            if (stdin_owned.*) |buf| allocator.free(buf);
+            stdin_owned.* = null;
+
+            const encoded = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+
+            const decoded = base64DecodeAlloc(allocator, encoded) catch |err| switch (err) {
+                error.InvalidCharacter, error.InvalidPadding => return error.InvalidOptionValue,
+                else => return err,
+            };
+            stdin_owned.* = decoded;
+            stdin_bytes.* = decoded;
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "env")) {
+            const env_entries = switch (entry.value) {
+                .map => |entries| entries,
+                else => return error.ExpectedMap,
+            };
+
+            if (!has_env_map.*) {
+                env_map.* = try std.process.getEnvMap(allocator);
+                has_env_map.* = true;
+            }
+
+            for (env_entries) |env_entry| {
+                const env_key = try envKeySlice(env_entry.key);
+                const env_value = switch (env_entry.value) {
+                    .string => |s| s,
+                    else => return error.ExpectedString,
+                };
+                try env_map.put(env_key, env_value);
+            }
+
+            continue;
+        }
+
+        return error.UnknownOption;
+    }
+
+    if (stdio_set) {
+        stdout_stream.* = stdio_value;
+        stderr_stream.* = stdio_value;
+    }
+    if (stdout_set) stdout_stream.* = stdout_value;
+    if (stderr_set) stderr_stream.* = stderr_value;
+}
+
 fn applyExecOptions(
     allocator: std.mem.Allocator,
     options: []const MapEntry,
@@ -1620,6 +2379,15 @@ fn mapKeywordString(entries: []const MapEntry, key: []const u8) ?[]const u8 {
     const value = mapKeywordValue(entries, key) orelse return null;
     return switch (value) {
         .string => |s| s,
+        else => null,
+    };
+}
+
+fn mapKeywordVector(entries: []const MapEntry, key: []const u8) ?[]const Value {
+    const value = mapKeywordValue(entries, key) orelse return null;
+    return switch (value) {
+        .vector => |vec| vec,
+        .nil => null,
         else => null,
     };
 }
@@ -2304,6 +3072,130 @@ test "exec shares a redirect file target even when paths differ" {
     defer allocator.free(contents);
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "out\n"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
+}
+
+test "pipe runs a pipeline and returns a structured result" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(pipe [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expect(mapKeywordOptionalInt(out.map, "signal") == null);
+    try std.testing.expect(mapKeywordInt(out.map, "duration-ms") != null);
+    try std.testing.expectEqualStrings("HELLO\n", mapKeywordOptionalString(out.map, "out") orelse "");
+    try std.testing.expectEqualStrings("SEVMTE8K", mapKeywordString(out.map, "out-b64") orelse "");
+    try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+    try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+
+    const stages = mapKeywordVector(out.map, "stages") orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    try std.testing.expectEqual(@as(usize, 2), stages.len);
+
+    for (stages) |stage| {
+        const stage_entries = switch (stage) {
+            .map => |entries| entries,
+            else => {
+                try std.testing.expect(false);
+                return;
+            },
+        };
+
+        try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage_entries, "exit"));
+        try std.testing.expect(mapKeywordOptionalInt(stage_entries, "signal") == null);
+    }
+}
+
+test "pipe supports :stdin option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(
+        allocator,
+        env,
+        "(pipe {:stdin \"hello\\n\"} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
+    ) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("HELLO\n", mapKeywordOptionalString(out.map, "out") orelse "");
+    try std.testing.expectEqualStrings("SEVMTE8K", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "pipe errors on non-zero exit by default" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(pipe [\"/usr/bin/false\"] [\"/usr/bin/true\"])") catch |err| {
+        try std.testing.expect(err == error.ExecNonZeroExit);
+        return;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(false);
+}
+
+test "pipe supports :check false to allow non-zero exit" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(pipe {:check false} [\"/usr/bin/false\"] [\"/usr/bin/true\"])");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
+
+    const stages = mapKeywordVector(out.map, "stages") orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    try std.testing.expectEqual(@as(usize, 2), stages.len);
+
+    const stage0 = switch (stages[0]) {
+        .map => |entries| entries,
+        else => {
+            try std.testing.expect(false);
+            return;
+        },
+    };
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(stage0, "exit"));
+
+    const stage1 = switch (stages[1]) {
+        .map => |entries| entries,
+        else => {
+            try std.testing.expect(false);
+            return;
+        },
+    };
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage1, "exit"));
 }
 
 test "load evaluates a file (ignores shebang) and returns the last value" {

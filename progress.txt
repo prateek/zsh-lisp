@@ -28,3 +28,4 @@
 2026-01-17 05:14 Add `(load "<path>")` special form to evaluate another file (ignores shebang) + tests
 2026-01-17 05:46 Add `exec` stdout/stderr redirection to files (`:stdout`/`:stderr` with `{:file ... :append ...}`) + tests
 2026-01-17 06:12 Make map/set literals dedupe duplicates + make `=` compare maps/sets ignoring order + tests
+2026-01-17 06:46 Add Lisp builtin `pipe` for streaming pipelines + tests
