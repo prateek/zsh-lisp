@@ -20,6 +20,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
 - Shell-mode exec enables zsh `pipefail` (`zsh -f -o pipefail -c ...`), so pipeline exit reflects failures.
 - Run language server (LSP over stdio): `zig build run -- lsp`
+- VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.
 - LSP diagnostics locate spans via `SourceMap` using the token slice pointer/len; set `diag.symbol` to an existing token slice (not a constant string) so it can be mapped.
 - When adding a new special form: update `evalList` + `isSpecialFormHead` (`src/lisp/eval.zig`) and teach the checker (`src/lisp/check.zig`) so `check`/LSP don’t flag it as unbound.

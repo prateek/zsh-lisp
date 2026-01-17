@@ -1,0 +1,98 @@
+{
+  "scopeName": "source.zsh-lisp",
+  "name": "zsh-lisp",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#literals"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.semicolon.zsh-lisp",
+          "match": ";.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.zsh-lisp",
+          "begin": "\"",
+          "end": "(?<!\\\\)(?:\\\\\\\\)*\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.zsh-lisp",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "(^|[\\s\\(\\[\\{'])(quote|if|do|ns|load|require|with-exec-stub|with-exec|def!|deftest|use-fixtures|snapshot|defmacro!|let\\*|fn\\*|macroexpand|run-tests)(?=$|[\\s\\)\\]\\};])",
+          "captures": {
+            "2": {
+              "name": "keyword.control.zsh-lisp"
+            }
+          }
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.zsh-lisp",
+          "match": "\\b(?:exec|pipe|is|list)\\b"
+        },
+        {
+          "match": "(^|[\\s\\(\\[\\{])([+\\-*/=])(?=[\\s\\)\\]\\}])",
+          "captures": {
+            "2": {
+              "name": "support.function.zsh-lisp"
+            }
+          }
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.language.zsh-lisp",
+          "match": "\\b(?:nil|true|false)\\b"
+        },
+        {
+          "name": "constant.numeric.zsh-lisp",
+          "match": "(?<![\\w\\-])[-+]?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?![\\w\\-])"
+        },
+        {
+          "name": "constant.other.keyword.zsh-lisp",
+          "match": ":[^\\s\\(\\)\\[\\]\\{\\}\";]+"
+        },
+        {
+          "name": "punctuation.definition.quote.zsh-lisp",
+          "match": "'"
+        },
+        {
+          "name": "punctuation.definition.set.zsh-lisp",
+          "match": "#\\{"
+        }
+      ]
+    }
+  }
+}

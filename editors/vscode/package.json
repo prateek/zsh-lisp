@@ -1,0 +1,36 @@
+{
+  "name": "zsh-lisp",
+  "displayName": "zsh-lisp",
+  "description": "Syntax highlighting for zsh-lisp (.zl)",
+  "version": "0.0.1",
+  "publisher": "zsh-lisp",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "zsh-lisp",
+        "aliases": [
+          "zsh-lisp",
+          "zl"
+        ],
+        "extensions": [
+          ".zl",
+          ".snap.zl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zsh-lisp",
+        "scopeName": "source.zsh-lisp",
+        "path": "./syntaxes/zsh-lisp.tmLanguage.json"
+      }
+    ]
+  }
+}
