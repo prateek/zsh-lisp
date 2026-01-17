@@ -529,6 +529,37 @@ fn stripShebang(source: []const u8) []const u8 {
     return splitShebang(source).rest;
 }
 
+fn replReadNeedsMoreInput(err: anytype, reader_index: usize, input: []const u8) bool {
+    return switch (err) {
+        error.UnterminatedDelimited,
+        error.UnterminatedString,
+        error.UnexpectedEof,
+        => true,
+        error.MapMissingValue => reader_index >= input.len,
+        else => false,
+    };
+}
+
+fn replResetBuffer(buffer: *std.array_list.Managed(u8), consumed: *usize) void {
+    buffer.items = buffer.items[0..0];
+    consumed.* = 0;
+}
+
+fn replCompactBuffer(buffer: *std.array_list.Managed(u8), consumed: *usize) void {
+    if (consumed.* == 0) return;
+    if (consumed.* >= buffer.items.len) {
+        replResetBuffer(buffer, consumed);
+        return;
+    }
+
+    const remaining = buffer.items.len - consumed.*;
+    if (consumed.* < 4096 and consumed.* < buffer.items.len / 2) return;
+
+    std.mem.copyForwards(u8, buffer.items[0..remaining], buffer.items[consumed.*..]);
+    buffer.items = buffer.items[0..remaining];
+    consumed.* = 0;
+}
+
 fn runRepl(allocator: std.mem.Allocator) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
@@ -545,38 +576,65 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    var buffer = std.array_list.Managed(u8).init(allocator);
+    defer buffer.deinit();
+    var buffer_consumed: usize = 0;
+
     while (true) {
+        const awaiting_more = buffer_consumed < buffer.items.len;
         if (is_tty) {
-            stdout.writeAll("zsh-lisp> ") catch return 1;
+            const prompt = if (awaiting_more) "...> " else "zsh-lisp> ";
+            stdout.writeAll(prompt) catch return 1;
             stdout.flush() catch return 1;
         }
 
         const line = (in.readUntilDelimiterOrEofAlloc(allocator, '\n', 1024 * 1024) catch return 1) orelse break;
         defer allocator.free(line);
 
-        const trimmed = std.mem.trim(u8, line, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, ":q") or std.mem.eql(u8, trimmed, ":quit")) break;
-
-        const forms = zsh_lisp.lisp.readAll(allocator, trimmed) catch |err| {
-            writeReplError(stderr, err);
-            continue;
-        };
-        defer {
-            for (forms) |*form| form.deinit(allocator);
-            allocator.free(forms);
+        if (!awaiting_more) {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            if (std.mem.eql(u8, trimmed, ":q") or std.mem.eql(u8, trimmed, ":quit")) break;
         }
 
-        for (forms) |form| {
-            var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
-                writeReplError(stderr, err);
-                continue;
-            };
-            defer out.deinit(allocator);
+        buffer.appendSlice(line) catch return 1;
+        buffer.append('\n') catch return 1;
 
-            zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
-            stdout.writeByte('\n') catch return 1;
-            stdout.flush() catch return 1;
+        process: {
+            const input = buffer.items[buffer_consumed..];
+            var reader = zsh_lisp.lisp.Reader.init(input);
+            while (true) {
+                const form_start = reader.index;
+                const maybe_form = reader.readNext(allocator) catch |err| {
+                    if (replReadNeedsMoreInput(err, reader.index, input)) {
+                        buffer_consumed += form_start;
+                        replCompactBuffer(&buffer, &buffer_consumed);
+                        break :process;
+                    }
+
+                    writeReplError(stderr, err);
+                    replResetBuffer(&buffer, &buffer_consumed);
+                    break :process;
+                };
+
+                if (maybe_form == null) {
+                    replResetBuffer(&buffer, &buffer_consumed);
+                    break :process;
+                }
+
+                var form = maybe_form.?;
+                defer form.deinit(allocator);
+
+                var out = zsh_lisp.lisp.eval(allocator, env, form) catch |err| {
+                    writeReplError(stderr, err);
+                    continue;
+                };
+                defer out.deinit(allocator);
+
+                zsh_lisp.lisp.writeValue(stdout, out) catch return 1;
+                stdout.writeByte('\n') catch return 1;
+                stdout.flush() catch return 1;
+            }
         }
     }
 
@@ -658,4 +716,58 @@ test "stripShebang removes the first line when present" {
     ;
     const stripped = stripShebang(source);
     try std.testing.expectEqualStrings("(+ 1 2)", stripped);
+}
+
+test "replReadNeedsMoreInput treats incomplete forms as continuations" {
+    const allocator = std.testing.allocator;
+
+    {
+        const input = "(+ 1";
+        var reader = zsh_lisp.lisp.Reader.init(input);
+        _ = reader.readNext(allocator) catch |err| {
+            try std.testing.expect(replReadNeedsMoreInput(err, reader.index, input));
+            return;
+        };
+        try std.testing.expect(false);
+    }
+
+    {
+        const input = "\"hello";
+        var reader = zsh_lisp.lisp.Reader.init(input);
+        _ = reader.readNext(allocator) catch |err| {
+            try std.testing.expect(replReadNeedsMoreInput(err, reader.index, input));
+            return;
+        };
+        try std.testing.expect(false);
+    }
+
+    {
+        const input = "{:a";
+        var reader = zsh_lisp.lisp.Reader.init(input);
+        _ = reader.readNext(allocator) catch |err| {
+            try std.testing.expect(replReadNeedsMoreInput(err, reader.index, input));
+            return;
+        };
+        try std.testing.expect(false);
+    }
+
+    {
+        const input = "{:a}";
+        var reader = zsh_lisp.lisp.Reader.init(input);
+        _ = reader.readNext(allocator) catch |err| {
+            try std.testing.expect(!replReadNeedsMoreInput(err, reader.index, input));
+            return;
+        };
+        try std.testing.expect(false);
+    }
+
+    {
+        const input = "(do {:a})";
+        var reader = zsh_lisp.lisp.Reader.init(input);
+        _ = reader.readNext(allocator) catch |err| {
+            try std.testing.expect(!replReadNeedsMoreInput(err, reader.index, input));
+            return;
+        };
+        try std.testing.expect(false);
+    }
 }

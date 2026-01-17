@@ -14,3 +14,4 @@
 2026-01-17 00:50 Add `:cwd`/`:env` options to Lisp builtin `exec` + tests
 2026-01-17 01:08 Add `--shell` / `:shell` option to `exec` (runs via `zsh -f -c`) + tests
 2026-01-17 01:23 Make Lisp builtin `exec` throw on non-zero exit by default (+ `:check false` opt-out) + tests
+2026-01-17 01:43 Improve REPL multi-line input (continuation prompt) + tests
