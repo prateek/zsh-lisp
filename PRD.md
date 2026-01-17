@@ -221,6 +221,7 @@ Must:
   - Status (prototype, 2026-01-17): `zsh-lisp init [<dir>]` creates `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, and `.github/workflows/ci.yml`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
+- Status (prototype, 2026-01-17): Add `zsh-lisp deps` to sync `deps.zl` (git/path deps) into `.zsh-lisp/deps/` and write a pinned `deps.lock.zl`; `load`/`require` also resolve paths under `.zsh-lisp/deps/`.
 - Clear caching model (build cache, dependency cache, compiled artifacts).
 - Ship as a single self-contained binary across major platforms (leverage Zig’s cross-compilation story).
 

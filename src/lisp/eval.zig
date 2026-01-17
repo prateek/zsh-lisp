@@ -971,6 +971,30 @@ fn setLoadDirOwned(allocator: std.mem.Allocator, root: *Env, dir: []const u8) an
     try root.setOwned(load_dir_binding_name, .{ .string = owned });
 }
 
+fn realpathAllocOrNull(allocator: std.mem.Allocator, path: []const u8) anyerror!?[]u8 {
+    const out = std.fs.cwd().realpathAlloc(allocator, path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    return out;
+}
+
+fn resolveDepsPathAlloc(allocator: std.mem.Allocator, start_dir: []const u8, path: []const u8) anyerror!?[]u8 {
+    var current_dir = start_dir;
+    while (true) {
+        const candidate = try std.fs.path.join(allocator, &[_][]const u8{ current_dir, ".zsh-lisp", "deps", path });
+        defer allocator.free(candidate);
+
+        if (try realpathAllocOrNull(allocator, candidate)) |resolved| return resolved;
+
+        const parent_dir = std.fs.path.dirname(current_dir) orelse break;
+        if (std.mem.eql(u8, parent_dir, current_dir)) break;
+        current_dir = parent_dir;
+    }
+
+    return null;
+}
+
 fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const u8) anyerror![]u8 {
     if (std.fs.path.isAbsolute(path)) {
         return std.fs.cwd().realpathAlloc(allocator, path);
@@ -980,8 +1004,16 @@ fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const 
     if (base_dir) |dir| {
         const joined = try std.fs.path.join(allocator, &[_][]const u8{ dir, path });
         defer allocator.free(joined);
+        if (try realpathAllocOrNull(allocator, joined)) |resolved| return resolved;
+        if (try resolveDepsPathAlloc(allocator, dir, path)) |resolved| return resolved;
         return std.fs.cwd().realpathAlloc(allocator, joined);
     }
+
+    if (try realpathAllocOrNull(allocator, path)) |resolved| return resolved;
+
+    const cwd_abs = try std.fs.cwd().realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+    if (try resolveDepsPathAlloc(allocator, cwd_abs, path)) |resolved| return resolved;
 
     return std.fs.cwd().realpathAlloc(allocator, path);
 }
@@ -5349,4 +5381,40 @@ test "require loads a file once (canonicalizes paths)" {
     const contents = try tmp.dir.readFileAlloc(allocator, "marker.txt", 16 * 1024);
     defer allocator.free(contents);
     try std.testing.expectEqualStrings("loaded\n", contents);
+}
+
+test "require resolves paths under .zsh-lisp/deps" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath(".zsh-lisp/deps/foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = ".zsh-lisp/deps/foo/lib.zl",
+        .data =
+        \\(def! loaded-from-deps 42)
+        \\
+        ,
+    });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(require \"foo/lib.zl\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "loaded-from-deps");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
 }

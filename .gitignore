@@ -5,6 +5,9 @@ references/repos/
 .DS_Store
 .logs/
 
+# Project-local deps/cache (created by `zsh-lisp deps`)
+.zsh-lisp/
+
 # Zig build output
 zig-out/
 .zig-cache/

@@ -15,6 +15,7 @@ const help =
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
+    \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
     \\
     \\Notes:
@@ -28,6 +29,7 @@ const help =
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
+    \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
 ;
@@ -77,6 +79,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "lsp")) {
         return runLsp(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "deps")) {
+        return runDeps(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "init")) {
@@ -639,6 +645,398 @@ fn runTestWithIo(
     stdout.print("PASS {d} tests\n", .{total}) catch return 1;
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn runDeps(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    return runDepsWithIo(allocator, args_z, stdout, stderr);
+}
+
+fn failWithError(stderr: *std.io.Writer, err: anyerror) u8 {
+    stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+    stderr.flush() catch {};
+    return 1;
+}
+
+fn failWithMessage(stderr: *std.io.Writer, message: []const u8) u8 {
+    stderr.writeAll(message) catch {};
+    stderr.flush() catch {};
+    return 1;
+}
+
+fn runDepsWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    var dir_path: []const u8 = ".";
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--dir")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            dir_path = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        return usageError();
+    }
+
+    const project_abs = std.fs.cwd().realpathAlloc(allocator, dir_path) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(project_abs);
+
+    var project_dir = std.fs.openDirAbsolute(project_abs, .{}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer project_dir.close();
+
+    const deps_source = project_dir.readFileAlloc(allocator, "deps.zl", 16 * 1024 * 1024) catch |err| {
+        if (err == error.FileNotFound) {
+            stderr.print("Error: deps.zl not found in {s}\n", .{project_abs}) catch {};
+            stderr.flush() catch {};
+            return 1;
+        }
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(deps_source);
+
+    const forms = zsh_lisp.lisp.readAll(allocator, deps_source) catch |err| {
+        stderr.print("Error: deps.zl parse failed: {s}\n", .{@errorName(err)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    };
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    if (forms.len != 1) {
+        return failWithMessage(stderr, "Error: deps.zl must contain exactly one form\n");
+    }
+
+    const root = forms[0];
+    const root_entries = switch (root) {
+        .map => |entries| entries,
+        else => return failWithMessage(stderr, "Error: deps.zl must be a map\n"),
+    };
+
+    const deps_value = mapGetKeywordValue(root_entries, "deps") orelse {
+        return failWithMessage(stderr, "Error: deps.zl must include a :deps map\n");
+    };
+    const deps_entries = switch (deps_value) {
+        .map => |entries| entries,
+        else => return failWithMessage(stderr, "Error: :deps must be a map\n"),
+    };
+
+    project_dir.makePath(".zsh-lisp/deps") catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    var lock_deps_entries = std.array_list.Managed(zsh_lisp.lisp.MapEntry).init(allocator);
+    errdefer {
+        for (lock_deps_entries.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        lock_deps_entries.deinit();
+    }
+
+    for (deps_entries) |entry| {
+        const name = switch (entry.key) {
+            .string => |s| s,
+            else => return usageError(),
+        };
+        validateDepName(name) catch |err| {
+            stderr.print("Error: invalid dep name {s}: {s}\n", .{ name, @errorName(err) }) catch {};
+            stderr.flush() catch {};
+            return 1;
+        };
+
+        const spec_entries = switch (entry.value) {
+            .map => |entries| entries,
+            else => {
+                stderr.print("Error: dep {s} spec must be a map\n", .{name}) catch {};
+                stderr.flush() catch {};
+                return 1;
+            },
+        };
+
+        const maybe_git = mapGetKeywordString(spec_entries, "git");
+        const maybe_path = mapGetKeywordString(spec_entries, "path");
+        if ((maybe_git == null) == (maybe_path == null)) {
+            stderr.print("Error: dep {s} must specify exactly one of :git or :path\n", .{name}) catch {};
+            stderr.flush() catch {};
+            return 1;
+        }
+
+        var lock_spec_value: zsh_lisp.lisp.Value = .nil;
+        if (maybe_path) |path| {
+            syncPathDep(allocator, project_abs, project_dir, name, path) catch |err| {
+                stderr.print("Error: dep {s} sync failed: {s}\n", .{ name, @errorName(err) }) catch {};
+                stderr.flush() catch {};
+                return 1;
+            };
+            lock_spec_value = makePathLockSpecValue(allocator, path) catch |err| {
+                stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+                stderr.flush() catch {};
+                return 1;
+            };
+        } else if (maybe_git) |git_url| {
+            const pinned_rev = syncGitDepAlloc(allocator, stderr, project_abs, project_dir, name, git_url, mapGetKeywordString(spec_entries, "rev")) catch |err| {
+                stderr.print("Error: dep {s} sync failed: {s}\n", .{ name, @errorName(err) }) catch {};
+                stderr.flush() catch {};
+                return 1;
+            };
+            defer allocator.free(pinned_rev);
+
+            lock_spec_value = makeGitLockSpecValue(allocator, git_url, pinned_rev) catch |err| {
+                stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+                stderr.flush() catch {};
+                return 1;
+            };
+        }
+
+        const lock_key = zsh_lisp.lisp.Value{ .string = allocator.dupe(u8, name) catch |err| {
+            lock_spec_value.deinit(allocator);
+            return failWithError(stderr, err);
+        } };
+
+        lock_deps_entries.append(.{ .key = lock_key, .value = lock_spec_value }) catch |err| {
+            var owned_key = lock_key;
+            owned_key.deinit(allocator);
+            var owned_value = lock_spec_value;
+            owned_value.deinit(allocator);
+            return failWithError(stderr, err);
+        };
+    }
+
+    const lock_deps_entries_owned = lock_deps_entries.toOwnedSlice() catch |err| {
+        return failWithError(stderr, err);
+    };
+    lock_deps_entries.deinit();
+
+    var deps_map_value: zsh_lisp.lisp.Value = .{ .map = lock_deps_entries_owned };
+    errdefer deps_map_value.deinit(allocator);
+
+    var outer_entries = allocator.alloc(zsh_lisp.lisp.MapEntry, 1) catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    outer_entries[0] = .{
+        .key = .{ .keyword = allocator.dupe(u8, "deps") catch |err| {
+            allocator.free(outer_entries);
+            return failWithError(stderr, err);
+        } },
+        .value = deps_map_value,
+    };
+    deps_map_value = .nil;
+
+    var lock_value: zsh_lisp.lisp.Value = .{ .map = outer_entries };
+    defer lock_value.deinit(allocator);
+
+    const lock_contents = zsh_lisp.lisp.valueToStringAlloc(allocator, lock_value) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(lock_contents);
+
+    var lock_file = project_dir.createFile("deps.lock.zl", .{ .truncate = true }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer lock_file.close();
+
+    lock_file.writeAll(lock_contents) catch |err| {
+        return failWithError(stderr, err);
+    };
+    lock_file.writeAll("\n") catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    stdout.writeAll("Wrote deps.lock.zl\n") catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+fn validateDepName(name: []const u8) !void {
+    if (name.len == 0) return error.InvalidDepName;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidDepName;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidDepName;
+    if (std.mem.indexOfScalar(u8, name, '\\') != null) return error.InvalidDepName;
+}
+
+fn mapGetKeywordValue(entries: []const zsh_lisp.lisp.MapEntry, keyword: []const u8) ?zsh_lisp.lisp.Value {
+    for (entries) |entry| {
+        const k = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (std.mem.eql(u8, k, keyword)) return entry.value;
+    }
+    return null;
+}
+
+fn mapGetKeywordString(entries: []const zsh_lisp.lisp.MapEntry, keyword: []const u8) ?[]const u8 {
+    const value = mapGetKeywordValue(entries, keyword) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn removePathIfExists(dir: std.fs.Dir, path: []const u8) !void {
+    dir.deleteTree(path) catch |err| switch (err) {
+        error.NotDir => dir.deleteFile(path) catch |file_err| switch (file_err) {
+            error.FileNotFound => return,
+            else => return file_err,
+        },
+        else => return err,
+    };
+}
+
+fn runCmdExpectOk(allocator: std.mem.Allocator, stderr: *std.io.Writer, cwd: []const u8, argv: []const []const u8) !void {
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+        .cwd = cwd,
+        .max_output_bytes = 16 * 1024 * 1024,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+
+    switch (result.term) {
+        .Exited => |code| {
+            if (code == 0) return;
+            stderr.print("Error: command failed ({d}): {s}\n", .{ code, argv[0] }) catch {};
+            if (result.stderr.len != 0) {
+                stderr.writeAll(result.stderr) catch {};
+                if (result.stderr[result.stderr.len - 1] != '\n') stderr.writeByte('\n') catch {};
+            }
+            return error.CommandFailed;
+        },
+        else => {
+            stderr.print("Error: command failed: {s}\n", .{argv[0]}) catch {};
+            return error.CommandFailed;
+        },
+    }
+}
+
+fn runCmdStdoutTrimAlloc(allocator: std.mem.Allocator, stderr: *std.io.Writer, cwd: []const u8, argv: []const []const u8) ![]u8 {
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+        .cwd = cwd,
+        .max_output_bytes = 1024 * 1024,
+    });
+    defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
+
+    switch (result.term) {
+        .Exited => |code| {
+            if (code != 0) {
+                stderr.print("Error: command failed ({d}): {s}\n", .{ code, argv[0] }) catch {};
+                if (result.stderr.len != 0) {
+                    stderr.writeAll(result.stderr) catch {};
+                    if (result.stderr[result.stderr.len - 1] != '\n') stderr.writeByte('\n') catch {};
+                }
+                return error.CommandFailed;
+            }
+        },
+        else => {
+            stderr.print("Error: command failed: {s}\n", .{argv[0]}) catch {};
+            return error.CommandFailed;
+        },
+    }
+
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    return try allocator.dupe(u8, trimmed);
+}
+
+fn syncPathDep(allocator: std.mem.Allocator, project_abs: []const u8, project_dir: std.fs.Dir, name: []const u8, path: []const u8) !void {
+    var joined_target: ?[]u8 = null;
+    defer if (joined_target) |buf| allocator.free(buf);
+
+    const target_path = if (std.fs.path.isAbsolute(path)) path else blk: {
+        joined_target = try std.fs.path.join(allocator, &[_][]const u8{ project_abs, path });
+        break :blk joined_target.?;
+    };
+
+    const target_abs = try std.fs.cwd().realpathAlloc(allocator, target_path);
+    defer allocator.free(target_abs);
+
+    const link_path = try std.fs.path.join(allocator, &[_][]const u8{ ".zsh-lisp", "deps", name });
+    defer allocator.free(link_path);
+
+    try removePathIfExists(project_dir, link_path);
+    try project_dir.symLink(target_abs, link_path, .{ .is_directory = true });
+}
+
+fn syncGitDepAlloc(
+    allocator: std.mem.Allocator,
+    stderr: *std.io.Writer,
+    project_abs: []const u8,
+    project_dir: std.fs.Dir,
+    name: []const u8,
+    git_url: []const u8,
+    requested_rev: ?[]const u8,
+) ![]u8 {
+    const dest_path = try std.fs.path.join(allocator, &[_][]const u8{ ".zsh-lisp", "deps", name });
+    defer allocator.free(dest_path);
+
+    try removePathIfExists(project_dir, dest_path);
+
+    try runCmdExpectOk(allocator, stderr, project_abs, &[_][]const u8{ "git", "clone", "--quiet", git_url, dest_path });
+
+    if (requested_rev) |rev| {
+        try runCmdExpectOk(allocator, stderr, project_abs, &[_][]const u8{ "git", "-C", dest_path, "checkout", "--quiet", rev });
+    }
+
+    return try runCmdStdoutTrimAlloc(allocator, stderr, project_abs, &[_][]const u8{ "git", "-C", dest_path, "rev-parse", "HEAD" });
+}
+
+fn makePathLockSpecValue(allocator: std.mem.Allocator, path: []const u8) !zsh_lisp.lisp.Value {
+    var key: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "path") };
+    errdefer key.deinit(allocator);
+
+    var value: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, path) };
+    errdefer value.deinit(allocator);
+
+    var entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 1);
+    errdefer allocator.free(entries);
+
+    entries[0] = .{ .key = key, .value = value };
+    return .{ .map = entries };
+}
+
+fn makeGitLockSpecValue(allocator: std.mem.Allocator, git_url: []const u8, pinned_rev: []const u8) !zsh_lisp.lisp.Value {
+    var key_git: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "git") };
+    errdefer key_git.deinit(allocator);
+
+    var value_git: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, git_url) };
+    errdefer value_git.deinit(allocator);
+
+    var key_rev: zsh_lisp.lisp.Value = .{ .keyword = try allocator.dupe(u8, "rev") };
+    errdefer key_rev.deinit(allocator);
+
+    var value_rev: zsh_lisp.lisp.Value = .{ .string = try allocator.dupe(u8, pinned_rev) };
+    errdefer value_rev.deinit(allocator);
+
+    var entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 2);
+    errdefer allocator.free(entries);
+
+    entries[0] = .{ .key = key_git, .value = value_git };
+    entries[1] = .{ .key = key_rev, .value = value_rev };
+    return .{ .map = entries };
 }
 
 fn runLsp(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -2759,6 +3157,7 @@ const init_gitignore =
     \\*.zl.tmp
     \\*.tmp
     \\.DS_Store
+    \\.zsh-lisp/
     \\.zig-cache/
     \\zig-out/
     \\
@@ -4612,6 +5011,7 @@ test "initProject creates a minimal project scaffold" {
     const gitignore = try tmp.dir.readFileAlloc(allocator, ".gitignore", 1024 * 1024);
     defer allocator.free(gitignore);
     try std.testing.expect(std.mem.indexOf(u8, gitignore, "*.zl.tmp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gitignore, ".zsh-lisp/") != null);
 
     const ci_yml = try tmp.dir.readFileAlloc(allocator, ".github/workflows/ci.yml", 1024 * 1024);
     defer allocator.free(ci_yml);
@@ -4626,6 +5026,93 @@ test "initProject creates a minimal project scaffold" {
     try std.testing.expect(std.mem.indexOf(u8, tests_source, "(deftest") != null);
 
     try std.testing.expectError(error.InitTargetExists, initProject(tmp.dir));
+}
+
+test "deps installs git and path deps and writes deps.lock.zl" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("project");
+    try tmp.dir.makePath("repo");
+    try tmp.dir.makePath("pathdep");
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "repo/lib.zl",
+        .data = "(def! from-git 1)\n",
+    });
+    const repo_abs = try tmp.dir.realpathAlloc(allocator, "repo");
+    defer allocator.free(repo_abs);
+
+    {
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        try runCmdExpectOk(allocator, &stderr_alloc.writer, repo_abs, &[_][]const u8{ "git", "init", "--quiet" });
+        try runCmdExpectOk(allocator, &stderr_alloc.writer, repo_abs, &[_][]const u8{ "git", "config", "user.email", "test@example.com" });
+        try runCmdExpectOk(allocator, &stderr_alloc.writer, repo_abs, &[_][]const u8{ "git", "config", "user.name", "Test" });
+        try runCmdExpectOk(allocator, &stderr_alloc.writer, repo_abs, &[_][]const u8{ "git", "add", "lib.zl" });
+        try runCmdExpectOk(allocator, &stderr_alloc.writer, repo_abs, &[_][]const u8{ "git", "commit", "--quiet", "-m", "init" });
+    }
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "pathdep/lib.zl",
+        .data = "(def! from-path 2)\n",
+    });
+    const pathdep_abs = try tmp.dir.realpathAlloc(allocator, "pathdep");
+    defer allocator.free(pathdep_abs);
+
+    const deps_source = try std.fmt.allocPrint(
+        allocator,
+        "{{:deps {{\"foo\" {{:git \"{s}\"}} \"bar\" {{:path \"{s}\"}}}}}}\n",
+        .{ repo_abs, pathdep_abs },
+    );
+    defer allocator.free(deps_source);
+    try tmp.dir.writeFile(.{ .sub_path = "project/deps.zl", .data = deps_source });
+
+    const project_abs = try tmp.dir.realpathAlloc(allocator, "project");
+    defer allocator.free(project_abs);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "deps");
+    defer allocator.free(arg1_z);
+    const dir_flag_z = try allocator.dupeZ(u8, "--dir");
+    defer allocator.free(dir_flag_z);
+    const project_z = try allocator.dupeZ(u8, project_abs);
+    defer allocator.free(project_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, dir_flag_z, project_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runDepsWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "Wrote deps.lock.zl") != null);
+
+    var project_dir = try std.fs.openDirAbsolute(project_abs, .{});
+    defer project_dir.close();
+
+    const lock = try project_dir.readFileAlloc(allocator, "deps.lock.zl", 1024 * 1024);
+    defer allocator.free(lock);
+    try std.testing.expect(std.mem.indexOf(u8, lock, ":deps") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock, ":git") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock, ":rev") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock, ":path") != null);
+
+    const git_lib = try project_dir.readFileAlloc(allocator, ".zsh-lisp/deps/foo/lib.zl", 1024 * 1024);
+    defer allocator.free(git_lib);
+    try std.testing.expect(std.mem.indexOf(u8, git_lib, "from-git") != null);
+
+    const path_lib = try project_dir.readFileAlloc(allocator, ".zsh-lisp/deps/bar/lib.zl", 1024 * 1024);
+    defer allocator.free(path_lib);
+    try std.testing.expect(std.mem.indexOf(u8, path_lib, "from-path") != null);
 }
 
 test "test --json prints a JSON summary" {
