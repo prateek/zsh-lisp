@@ -98,6 +98,7 @@ Must:
   - Status (prototype, 2026-01-17): `zsh-lisp exec --shell -- <cmdline>` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection).
   - Status (prototype, 2026-01-17): Lisp builtin `(exec [<opts-map>] <cmd> <args...>)` runs a command and (when successful) returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection).
+  - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdio :inherit}` / `{:stdio :ignore}` to avoid capturing stdout/stderr into memory.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).

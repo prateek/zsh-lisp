@@ -19,6 +19,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
 - Shell-mode exec enables zsh `pipefail` (`zsh -f -o pipefail -c ...`), so pipeline exit reflects failures.
+- Zsh: `status` is a read-only special parameter; avoid `status=...` in `--shell` snippets/tests (use `st`/`code` instead).
 - Lisp can run zsh commandlines: `(exec {:shell true} "echo hello | sed 's/hello/world/'")`
 - Run a Lisp script: `zig build run -- run <file>` (shebang `#!...` line is ignored)
 - Run Lisp tests: `zig build run -- test <file>`

@@ -551,6 +551,20 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     return .{ .boolean = true };
 }
 
+const ExecStdio = enum { capture, inherit, ignore };
+
+fn execStdioFromValue(value: Value) anyerror!ExecStdio {
+    const kw = switch (value) {
+        .keyword => |out| out,
+        else => return error.ExpectedKeyword,
+    };
+
+    if (std.mem.eql(u8, kw, "capture")) return .capture;
+    if (std.mem.eql(u8, kw, "inherit")) return .inherit;
+    if (std.mem.eql(u8, kw, "ignore")) return .ignore;
+    return error.UnknownOption;
+}
+
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     const max_output_bytes: usize = 1024 * 1024;
     if (args.len == 0) return error.ExpectedArity;
@@ -558,6 +572,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
     var check_exit = true;
+    var stdio: ExecStdio = .capture;
     const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
@@ -570,7 +585,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .map => |options| {
             cmd_args = args[1..];
             if (cmd_args.len == 0) return error.ExpectedArity;
-            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &env_map, &has_env_map);
+            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &stdio, &env_map, &has_env_map);
         },
         else => {},
     }
@@ -602,6 +617,84 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     var timer = try std.time.Timer.start();
+
+    if (stdio != .capture) {
+        var child = std.process.Child.init(argv, allocator);
+        const stream_behavior: std.process.Child.StdIo = if (stdio == .inherit) .Inherit else .Ignore;
+        child.cwd = cwd;
+        child.env_map = if (has_env_map) &env_map else null;
+        child.stdin_behavior = stream_behavior;
+        child.stdout_behavior = stream_behavior;
+        child.stderr_behavior = stream_behavior;
+
+        const term = try child.spawnAndWait();
+        const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
+
+        if (check_exit) {
+            const exec_err: ?anyerror = switch (term) {
+                .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
+                .Signal, .Stopped => error.ExecSignaled,
+                else => error.ExecFailed,
+            };
+
+            if (exec_err) |err| return err;
+        }
+
+        const entries = try allocator.alloc(MapEntry, 7);
+        var count: usize = 0;
+        errdefer {
+            for (entries[0..count]) |*entry| {
+                entry.key.deinit(allocator);
+                entry.value.deinit(allocator);
+            }
+            allocator.free(entries);
+        }
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "exit"),
+            .value = execExitValue(term),
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "signal"),
+            .value = execSignalValue(term),
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "duration-ms"),
+            .value = .{ .integer = duration_ms },
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "out"),
+            .value = .nil,
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "out-b64"),
+            .value = .nil,
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "err"),
+            .value = .nil,
+        };
+        count += 1;
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "err-b64"),
+            .value = .nil,
+        };
+        count += 1;
+
+        return .{ .map = entries };
+    }
+
     const run_result = try std.process.Child.run(.{
         .allocator = allocator,
         .argv = argv,
@@ -712,6 +805,7 @@ fn applyExecOptions(
     cwd: *?[]const u8,
     shell_mode: *bool,
     check_exit: *bool,
+    stdio: *ExecStdio,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
@@ -742,6 +836,11 @@ fn applyExecOptions(
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdio")) {
+            stdio.* = try execStdioFromValue(entry.value);
             continue;
         }
 
@@ -1420,7 +1519,7 @@ test "exec :shell uses pipefail for pipelines" {
     const env = try initCoreEnv(allocator);
     defer env.teardown();
 
-    var out = evalOne(allocator, env, "(exec {:shell true :check false} \"false | true; status=$?; print -r -- ok; exit $status\")") catch |err| {
+    var out = evalOne(allocator, env, "(exec {:shell true :check false} \"false | true; st=$?; print -r -- ok; exit $st\")") catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -1429,4 +1528,26 @@ test "exec :shell uses pipefail for pipelines" {
     try std.testing.expect(std.meta.activeTag(out) == .map);
     try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
     try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "exec supports :stdio :ignore for large outputs" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:stdio :ignore} \"/usr/bin/head\" \"-c\" \"2000000\" \"/dev/zero\")") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+    try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
 }
