@@ -26,3 +26,4 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).
+- Progress log timestamps use UTC: `date -u '+%Y-%m-%d %H:%M'`

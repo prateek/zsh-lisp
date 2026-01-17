@@ -557,6 +557,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     var cwd: ?[]const u8 = null;
     var shell_mode = false;
+    var check_exit = true;
     const shell_prefix = [_][]const u8{ "zsh", "-f", "-c" };
     const shell_arg0 = "zsh-lisp";
 
@@ -569,20 +570,17 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .map => |options| {
             cmd_args = args[1..];
             if (cmd_args.len == 0) return error.ExpectedArity;
-            try applyExecOptions(allocator, options, &cwd, &shell_mode, &env_map, &has_env_map);
+            try applyExecOptions(allocator, options, &cwd, &shell_mode, &check_exit, &env_map, &has_env_map);
         },
         else => {},
     }
 
-    const prefix_len: usize = if (shell_mode) shell_prefix.len else 0;
-    const argv_len = if (shell_mode) prefix_len + cmd_args.len + 1 else cmd_args.len;
+    const argv_len: usize = if (shell_mode) shell_prefix.len + cmd_args.len + 1 else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
 
     if (shell_mode) {
         for (shell_prefix, 0..) |arg, idx| argv[idx] = arg;
-    }
-    if (shell_mode) {
         argv[shell_prefix.len] = switch (cmd_args[0]) {
             .string => |s| s,
             else => return error.ExpectedString,
@@ -616,6 +614,20 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     const stdout_bytes = run_result.stdout;
     const stderr_bytes = run_result.stderr;
+
+    if (check_exit) {
+        const exec_err: ?anyerror = switch (run_result.term) {
+            .Exited => |code| if (code == 0) null else error.ExecNonZeroExit,
+            .Signal, .Stopped => error.ExecSignaled,
+            else => error.ExecFailed,
+        };
+
+        if (exec_err) |err| {
+            allocator.free(stdout_bytes);
+            allocator.free(stderr_bytes);
+            return err;
+        }
+    }
 
     const out_b64 = try base64Alloc(allocator, stdout_bytes);
     var out_b64_owned: ?[]u8 = out_b64;
@@ -699,6 +711,7 @@ fn applyExecOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     shell_mode: *bool,
+    check_exit: *bool,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
 ) anyerror!void {
@@ -718,6 +731,14 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "shell")) {
             shell_mode.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "check")) {
+            check_exit.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -1278,6 +1299,38 @@ test "exec runs a command and returns a structured result" {
     try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
     try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
     try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+}
+
+test "exec errors on non-zero exit by default" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec \"/usr/bin/false\")") catch |err| {
+        try std.testing.expect(err == error.ExecNonZeroExit);
+        return;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(false);
+}
+
+test "exec supports :check false to allow non-zero exit" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:check false} \"/usr/bin/false\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
 }
 
 test "exec returns base64 for non-utf8 stdout" {
