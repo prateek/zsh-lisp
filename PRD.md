@@ -203,6 +203,7 @@ Must:
 - Syntax highlighting (tree-sitter or similar).
 - Status (prototype, 2026-01-17): Add a minimal VS Code TextMate grammar extension for `.zl` under `editors/vscode`.
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
+- Status (prototype, 2026-01-17): `exec`/`pipe` support `:trace` (and default via `with-exec {:trace ...}`) to emit JSON trace events to stderr.
 
 Should:
 - Local playground (CLI + optional web UI).

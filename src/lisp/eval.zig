@@ -22,11 +22,19 @@ const max_load_bytes = 16 * 1024 * 1024;
 const ExecContext = struct {
     cwd: ?[]const u8 = null,
     env_entries: ?[]const MapEntry = null,
+    trace: ?bool = null,
     prev: ?*const ExecContext = null,
 };
 
 threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
+threadlocal var active_trace_writer: ?*std.io.Writer = null;
+
+pub fn setTraceWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
+    const prev = active_trace_writer;
+    active_trace_writer = writer;
+    return prev;
+}
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
@@ -370,6 +378,14 @@ fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
             ctx.env_entries = switch (entry.value) {
                 .map => |entries| entries,
                 else => return error.ExpectedMap,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "trace")) {
+            ctx.trace = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
             };
             continue;
         }
@@ -1578,6 +1594,15 @@ fn activeExecCwd() ?[]const u8 {
     return null;
 }
 
+fn activeExecTrace() bool {
+    var ctx = active_exec_context;
+    while (ctx) |node| {
+        if (node.trace) |enabled| return enabled;
+        ctx = node.prev;
+    }
+    return false;
+}
+
 fn applyExecContextEnv(
     allocator: std.mem.Allocator,
     ctx: ?*const ExecContext,
@@ -1603,10 +1628,194 @@ fn applyExecContextEnv(
     }
 }
 
+fn termExitCode(term: std.process.Child.Term) ?u8 {
+    return switch (term) {
+        .Exited => |code| code,
+        else => null,
+    };
+}
+
+fn termSignal(term: std.process.Child.Term) ?u32 {
+    return switch (term) {
+        .Signal => |sig| sig,
+        .Stopped => |sig| sig,
+        else => null,
+    };
+}
+
+const ExecTraceEvent = struct {
+    kind: []const u8 = "exec",
+    shell: bool,
+    cwd: ?[]const u8,
+    argv: ?[]const []const u8 = null,
+    cmdline: ?[]const u8 = null,
+    args: ?[]const []const u8 = null,
+    exit: ?u8,
+    signal: ?u32,
+    @"duration-ms": i64,
+};
+
+const PipeTraceStage = struct {
+    argv: []const []const u8,
+    exit: ?u8,
+    signal: ?u32,
+};
+
+const PipeTraceEvent = struct {
+    kind: []const u8 = "pipe",
+    cwd: ?[]const u8,
+    stages: []const PipeTraceStage,
+    exit: ?u8,
+    signal: ?u32,
+    @"duration-ms": i64,
+};
+
+fn writeTraceEvent(payload: anytype) void {
+    if (active_trace_writer) |w| {
+        std.json.Stringify.value(payload, .{}, w) catch return;
+        w.writeByte('\n') catch return;
+        w.flush() catch {};
+        return;
+    }
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writerStreaming(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    std.json.Stringify.value(payload, .{}, stderr) catch return;
+    stderr.writeByte('\n') catch return;
+    stderr.flush() catch {};
+}
+
+fn argvFromCmdArgsAlloc(allocator: std.mem.Allocator, cmd_args: []const Value) anyerror![]const []const u8 {
+    const argv = try allocator.alloc([]const u8, cmd_args.len);
+    errdefer allocator.free(argv);
+
+    for (cmd_args, 0..) |arg, i| {
+        argv[i] = switch (arg) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+    }
+
+    return argv;
+}
+
+fn emitExecTraceBestEffort(
+    allocator: std.mem.Allocator,
+    shell_mode: bool,
+    cmd_args: []const Value,
+    argv_for_trace: ?[]const []const u8,
+    cwd: ?[]const u8,
+    term: std.process.Child.Term,
+    duration_ms: i64,
+) void {
+    const exit = termExitCode(term);
+    const signal = termSignal(term);
+
+    if (shell_mode) {
+        if (cmd_args.len == 0) return;
+        const cmdline = switch (cmd_args[0]) {
+            .string => |s| s,
+            else => return,
+        };
+
+        const owned_args = allocator.alloc([]const u8, cmd_args.len - 1) catch return;
+        defer allocator.free(owned_args);
+
+        for (cmd_args[1..], 0..) |arg, i| {
+            owned_args[i] = switch (arg) {
+                .string => |s| s,
+                else => return,
+            };
+        }
+
+        const payload: ExecTraceEvent = .{
+            .shell = true,
+            .cwd = cwd,
+            .cmdline = cmdline,
+            .args = owned_args,
+            .exit = exit,
+            .signal = signal,
+            .@"duration-ms" = duration_ms,
+        };
+        writeTraceEvent(payload);
+        return;
+    }
+
+    var argv_owned: ?[]const []const u8 = null;
+    defer if (argv_owned) |buf| allocator.free(buf);
+
+    const argv = argv_for_trace orelse blk: {
+        argv_owned = argvFromCmdArgsAlloc(allocator, cmd_args) catch return;
+        break :blk argv_owned.?;
+    };
+
+    const payload: ExecTraceEvent = .{
+        .shell = false,
+        .cwd = cwd,
+        .argv = argv,
+        .exit = exit,
+        .signal = signal,
+        .@"duration-ms" = duration_ms,
+    };
+    writeTraceEvent(payload);
+}
+
+fn pipeExitCode(terms: []const std.process.Child.Term) ?u8 {
+    var last_nonzero: ?u8 = null;
+    for (terms) |term| {
+        const code = switch (term) {
+            .Exited => |exit_code| exit_code,
+            else => return null,
+        };
+        if (code != 0) last_nonzero = code;
+    }
+    return last_nonzero orelse 0;
+}
+
+fn pipeSignalCode(terms: []const std.process.Child.Term) ?u32 {
+    for (terms) |term| {
+        if (termSignal(term)) |sig| return sig;
+    }
+    return null;
+}
+
+fn emitPipeTraceBestEffort(
+    allocator: std.mem.Allocator,
+    argvs: []const PipeArgv,
+    terms: []const std.process.Child.Term,
+    cwd: ?[]const u8,
+    duration_ms: i64,
+) void {
+    if (argvs.len != terms.len) return;
+
+    const stages = allocator.alloc(PipeTraceStage, argvs.len) catch return;
+    defer allocator.free(stages);
+
+    for (argvs, 0..) |owned, i| {
+        stages[i] = .{
+            .argv = owned.argv,
+            .exit = termExitCode(terms[i]),
+            .signal = termSignal(terms[i]),
+        };
+    }
+
+    const payload: PipeTraceEvent = .{
+        .cwd = cwd,
+        .stages = stages,
+        .exit = pipeExitCode(terms),
+        .signal = pipeSignalCode(terms),
+        .@"duration-ms" = duration_ms,
+    };
+    writeTraceEvent(payload);
+}
+
 fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (args.len == 0) return errors.failExpectedArity("exec", 1, null, args.len);
 
     var cwd: ?[]const u8 = activeExecCwd();
+    var trace = activeExecTrace();
     var shell_mode = false;
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
@@ -1634,6 +1843,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 &cwd,
                 &shell_mode,
                 &check_exit,
+                &trace,
                 &stdout_stream,
                 &stderr_stream,
                 &max_output_bytes,
@@ -1652,6 +1862,9 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 allocator,
                 stub_value,
                 check_exit,
+                trace,
+                shell_mode,
+                cmd_args,
                 stdout_stream,
                 stderr_stream,
                 max_output_bytes,
@@ -1877,6 +2090,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     const term = try child.wait();
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
+    if (trace) emitExecTraceBestEffort(allocator, shell_mode, cmd_args, if (shell_mode) null else argv, cwd, term, duration_ms);
+
     if (check_exit) {
         switch (term) {
             .Exited => |code| if (code != 0) return errors.failExecNonZeroExit(term),
@@ -2092,6 +2307,9 @@ fn execFromStub(
     allocator: std.mem.Allocator,
     stub_value: Value,
     check_exit: bool,
+    trace: bool,
+    shell_mode: bool,
+    cmd_args: []const Value,
     stdout_stream: ExecStream,
     stderr_stream: ExecStream,
     max_output_bytes: usize,
@@ -2124,6 +2342,8 @@ fn execFromStub(
     const stderr_bytes = try stubOutputBytes(allocator, stub_entries, "err", "err-b64", &stderr_bytes_owned);
 
     const term: std.process.Child.Term = if (signal_code) |sig| .{ .Signal = @intCast(sig) } else .{ .Exited = exit_code };
+
+    if (trace) emitExecTraceBestEffort(allocator, shell_mode, cmd_args, null, cwd, term, duration_i64);
 
     if (check_exit) {
         switch (term) {
@@ -2415,6 +2635,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (args.len < 2) return errors.failExpectedArity("pipe", 2, null, args.len);
 
     var cwd: ?[]const u8 = activeExecCwd();
+    var trace = activeExecTrace();
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
@@ -2438,6 +2659,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 options,
                 &cwd,
                 &check_exit,
+                &trace,
                 &stdout_stream,
                 &stderr_stream,
                 &max_output_bytes,
@@ -2747,6 +2969,8 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
 
+    if (trace) emitPipeTraceBestEffort(allocator, argvs, terms, cwd, duration_ms);
+
     if (check_exit) {
         if (pipeCheckError(terms)) |err| return err;
     }
@@ -2848,6 +3072,7 @@ fn applyPipeOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     check_exit: *bool,
+    trace: *bool,
     stdout_stream: *ExecStream,
     stderr_stream: *ExecStream,
     max_output_bytes: *usize,
@@ -2879,6 +3104,14 @@ fn applyPipeOptions(
 
         if (std.mem.eql(u8, key, "check")) {
             check_exit.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "trace")) {
+            trace.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -2990,6 +3223,7 @@ fn applyExecOptions(
     cwd: *?[]const u8,
     shell_mode: *bool,
     check_exit: *bool,
+    trace: *bool,
     stdout_stream: *ExecStream,
     stderr_stream: *ExecStream,
     max_output_bytes: *usize,
@@ -3029,6 +3263,14 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "check")) {
             check_exit.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "trace")) {
+            trace.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -4116,6 +4358,88 @@ test "with-exec-stub respects :check semantics" {
     try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
 }
 
+test "exec supports :trace to emit a JSON trace event" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev = setTraceWriter(&trace_out.writer);
+    defer _ = setTraceWriter(prev);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :duration-ms 123}} (exec {:trace true} \"/does/not/exist\"))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"shell\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"argv\":[\"/does/not/exist\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"exit\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"duration-ms\":123") != null);
+}
+
+test "exec :trace emits a trace event even when :check fails" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev = setTraceWriter(&trace_out.writer);
+    defer _ = setTraceWriter(prev);
+
+    _ = evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 1 :duration-ms 7}} (exec {:trace true} \"/does/not/exist\"))",
+    ) catch |err| {
+        try std.testing.expect(err == error.ExecNonZeroExit);
+        try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"exec\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"exit\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"duration-ms\":7") != null);
+        return;
+    };
+
+    try std.testing.expect(false);
+}
+
+test "with-exec supports :trace to enable tracing for nested exec calls" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev = setTraceWriter(&trace_out.writer);
+    defer _ = setTraceWriter(prev);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec {:trace true} (with-exec-stub {[\"/does/not/exist\"] {:exit 0}} (exec \"/does/not/exist\")))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"argv\":[\"/does/not/exist\"]") != null);
+}
+
 test "with-exec-stub enforces :max-output-bytes only when capturing" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -4671,6 +4995,32 @@ test "pipe runs a pipeline and returns a structured result" {
         try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage_entries, "exit"));
         try std.testing.expect(mapKeywordOptionalInt(stage_entries, "signal") == null);
     }
+}
+
+test "pipe supports :trace to emit a JSON trace event" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev = setTraceWriter(&trace_out.writer);
+    defer _ = setTraceWriter(prev);
+
+    var out = evalOne(allocator, env, "(pipe {:trace true} [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"pipe\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"argv\":[\"/bin/echo\",\"hello\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"argv\":[\"/usr/bin/tr\",\"a-z\",\"A-Z\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"exit\":0") != null);
 }
 
 test "pipe supports :stdin option" {

@@ -12,6 +12,7 @@ pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
 pub const setLoadDirFromPath = @import("lisp/eval.zig").setLoadDirFromPath;
+pub const setTraceWriter = @import("lisp/eval.zig").setTraceWriter;
 pub const writeValue = @import("lisp/printer.zig").writeValue;
 pub const valueToStringAlloc = @import("lisp/printer.zig").valueToStringAlloc;
 pub const writeError = @import("lisp/errors.zig").writeError;

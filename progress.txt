@@ -54,3 +54,4 @@
 2026-01-17 16:13 Add script args support to `zsh-lisp run` via `*args*` + tests
 2026-01-17 16:40 Make `zsh-lisp check` diagnostics include `path:line:col` spans + tests
 2026-01-17 17:15 Add runtime error stack traces (best-effort source locations) + tests
+2026-01-17 17:44 Add `:trace` for `exec`/`pipe` (and `with-exec`) to emit JSON trace events to stderr + tests
