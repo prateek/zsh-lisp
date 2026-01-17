@@ -15,6 +15,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("*", .{ .builtin = builtinMul });
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
+    try env.set("exec", .{ .builtin = builtinExec });
     try env.set("is", .{ .builtin = builtinIs });
     try env.set("list", .{ .builtin = builtinList });
 
@@ -550,6 +551,124 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     return .{ .boolean = true };
 }
 
+fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    const max_output_bytes: usize = 1024 * 1024;
+    if (args.len == 0) return error.ExpectedArity;
+
+    const argv = try allocator.alloc([]const u8, args.len);
+    defer allocator.free(argv);
+
+    for (args, 0..) |arg, i| {
+        argv[i] = switch (arg) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+    }
+
+    var timer = try std.time.Timer.start();
+    const run_result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+        .max_output_bytes = max_output_bytes,
+    });
+
+    const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
+
+    const stdout_bytes = run_result.stdout;
+    const stderr_bytes = run_result.stderr;
+
+    const out_b64 = try base64Alloc(allocator, stdout_bytes);
+    var out_b64_owned: ?[]u8 = out_b64;
+    errdefer if (out_b64_owned) |buf| allocator.free(buf);
+
+    const err_b64 = try base64Alloc(allocator, stderr_bytes);
+    var err_b64_owned: ?[]u8 = err_b64;
+    errdefer if (err_b64_owned) |buf| allocator.free(buf);
+
+    const entries = try allocator.alloc(MapEntry, 7);
+    var count: usize = 0;
+    var stdout_needs_free = true;
+    var stderr_needs_free = true;
+    errdefer {
+        if (stdout_needs_free) allocator.free(stdout_bytes);
+        if (stderr_needs_free) allocator.free(stderr_bytes);
+
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = execExitValue(run_result.term),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = execSignalValue(run_result.term),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "duration-ms"),
+        .value = .{ .integer = duration_ms },
+    };
+    count += 1;
+
+    const stdout_is_utf8 = std.unicode.utf8ValidateSlice(stdout_bytes);
+    entries[count] = .{
+        .key = try keywordValue(allocator, "out"),
+        .value = if (stdout_is_utf8) .{ .string = stdout_bytes } else .nil,
+    };
+    if (stdout_is_utf8) stdout_needs_free = false;
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "out-b64"),
+        .value = .{ .string = out_b64 },
+    };
+    out_b64_owned = null;
+    count += 1;
+
+    const stderr_is_utf8 = std.unicode.utf8ValidateSlice(stderr_bytes);
+    entries[count] = .{
+        .key = try keywordValue(allocator, "err"),
+        .value = if (stderr_is_utf8) .{ .string = stderr_bytes } else .nil,
+    };
+    if (stderr_is_utf8) stderr_needs_free = false;
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "err-b64"),
+        .value = .{ .string = err_b64 },
+    };
+    err_b64_owned = null;
+    count += 1;
+
+    if (stdout_needs_free) allocator.free(stdout_bytes);
+    if (stderr_needs_free) allocator.free(stderr_bytes);
+
+    return .{ .map = entries };
+}
+
+fn execExitValue(term: std.process.Child.Term) Value {
+    return switch (term) {
+        .Exited => |code| .{ .integer = @intCast(code) },
+        else => .nil,
+    };
+}
+
+fn execSignalValue(term: std.process.Child.Term) Value {
+    return switch (term) {
+        .Signal => |sig| .{ .integer = @intCast(sig) },
+        .Stopped => |sig| .{ .integer = @intCast(sig) },
+        else => .nil,
+    };
+}
+
 fn builtinIs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     _ = allocator;
     if (args.len != 1) return error.ExpectedArity;
@@ -740,6 +859,14 @@ fn stringValue(allocator: std.mem.Allocator, bytes: []const u8) anyerror!Value {
     return .{ .string = try allocator.dupe(u8, bytes) };
 }
 
+fn base64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    const size = encoder.calcSize(bytes.len);
+    const buf = try allocator.alloc(u8, size);
+    _ = encoder.encode(buf, bytes);
+    return buf;
+}
+
 fn rootEnv(env: *Env) *Env {
     var current = env;
     while (current.parent) |parent| current = parent;
@@ -789,6 +916,51 @@ fn evalOne(allocator: std.mem.Allocator, env: *Env, input: []const u8) anyerror!
     var ast = try @import("reader.zig").readOne(allocator, input);
     defer ast.deinit(allocator);
     return eval(allocator, env, ast);
+}
+
+fn mapKeywordValue(entries: []const MapEntry, key: []const u8) ?Value {
+    for (entries) |entry| {
+        const kw = switch (entry.key) {
+            .keyword => |name| name,
+            else => continue,
+        };
+        if (std.mem.eql(u8, kw, key)) return entry.value;
+    }
+    return null;
+}
+
+fn mapKeywordOptionalInt(entries: []const MapEntry, key: []const u8) ?i64 {
+    const value = mapKeywordValue(entries, key) orelse return null;
+    return switch (value) {
+        .integer => |v| v,
+        .nil => null,
+        else => null,
+    };
+}
+
+fn mapKeywordInt(entries: []const MapEntry, key: []const u8) ?i64 {
+    const value = mapKeywordValue(entries, key) orelse return null;
+    return switch (value) {
+        .integer => |v| v,
+        else => null,
+    };
+}
+
+fn mapKeywordOptionalString(entries: []const MapEntry, key: []const u8) ?[]const u8 {
+    const value = mapKeywordValue(entries, key) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        .nil => null,
+        else => null,
+    };
+}
+
+fn mapKeywordString(entries: []const MapEntry, key: []const u8) ?[]const u8 {
+    const value = mapKeywordValue(entries, key) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
 }
 
 test "eval supports quote, arithmetic, and let*" {
@@ -978,4 +1150,43 @@ test "deftest registers tests and run-tests reports failures" {
         try std.testing.expectEqual(@as(i64, 1), passed);
         try std.testing.expectEqual(@as(i64, 1), failed);
     }
+}
+
+test "exec runs a command and returns a structured result" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec \"/bin/echo\" \"hello\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expect(mapKeywordOptionalInt(out.map, "signal") == null);
+    try std.testing.expect(mapKeywordInt(out.map, "duration-ms") != null);
+    try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "out") orelse "");
+    try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
+    try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+    try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+}
+
+test "exec returns base64 for non-utf8 stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec \"/usr/bin/printf\" \"\\\\377\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expectEqualStrings("/w==", mapKeywordString(out.map, "out-b64") orelse "");
 }
