@@ -46,6 +46,13 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("*", .{ .builtin = builtinMul });
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
+    try env.set("count", .{ .builtin = builtinCount });
+    try env.set("first", .{ .builtin = builtinFirst });
+    try env.set("rest", .{ .builtin = builtinRest });
+    try env.set("nth", .{ .builtin = builtinNth });
+    try env.set("get", .{ .builtin = builtinGet });
+    try env.set("assoc", .{ .builtin = builtinAssoc });
+    try env.set("dissoc", .{ .builtin = builtinDissoc });
     try env.set("str", .{ .builtin = builtinStr });
     try env.set("pr-str", .{ .builtin = builtinPrStr });
     try env.set("slurp", .{ .builtin = builtinSlurp });
@@ -1496,6 +1503,214 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     }
 
     return .{ .boolean = true };
+}
+
+fn cloneValuesAlloc(allocator: std.mem.Allocator, values: []const Value) std.mem.Allocator.Error![]Value {
+    const out = try allocator.alloc(Value, values.len);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*value| value.deinit(allocator);
+        allocator.free(out);
+    }
+
+    while (i < values.len) : (i += 1) {
+        out[i] = try values[i].clone(allocator);
+    }
+
+    return out;
+}
+
+fn sequenceItemsOrEmpty(value: Value) anyerror![]const Value {
+    const empty = &[_]Value{};
+    return switch (value) {
+        .nil => empty,
+        .list => |items| items,
+        .vector => |items| items,
+        else => error.ExpectedSequence,
+    };
+}
+
+fn usizeIndexOrNull(raw_index: i64) ?usize {
+    if (raw_index < 0) return null;
+
+    const index_u64: u64 = @intCast(raw_index);
+    const max_usize_u64: u64 = @intCast(std.math.maxInt(usize));
+    if (index_u64 > max_usize_u64) return null;
+
+    return @intCast(index_u64);
+}
+
+fn builtinCount(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len != 1) return errors.failExpectedArity("count", 1, 1, args.len);
+
+    const len: usize = switch (args[0]) {
+        .nil => 0,
+        .list => |items| items.len,
+        .vector => |items| items.len,
+        .map => |entries| entries.len,
+        .set => |items| items.len,
+        .string => |buf| buf.len,
+        else => return error.ExpectedCollection,
+    };
+
+    return .{ .integer = @intCast(len) };
+}
+
+fn builtinFirst(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("first", 1, 1, args.len);
+
+    const items = try sequenceItemsOrEmpty(args[0]);
+
+    if (items.len == 0) return .nil;
+    return items[0].clone(allocator);
+}
+
+fn builtinRest(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("rest", 1, 1, args.len);
+
+    const items = try sequenceItemsOrEmpty(args[0]);
+
+    if (items.len <= 1) return .{ .list = try allocator.alloc(Value, 0) };
+    return .{ .list = try cloneValuesAlloc(allocator, items[1..]) };
+}
+
+fn builtinNth(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 2 or args.len > 3) return errors.failExpectedArity("nth", 2, 3, args.len);
+
+    const items = try sequenceItemsOrEmpty(args[0]);
+
+    const raw_index = switch (args[1]) {
+        .integer => |v| v,
+        else => return error.ExpectedInteger,
+    };
+
+    const index = usizeIndexOrNull(raw_index) orelse {
+        if (args.len == 3) return args[2].clone(allocator);
+        return error.IndexOutOfBounds;
+    };
+
+    if (index >= items.len) {
+        if (args.len == 3) return args[2].clone(allocator);
+        return error.IndexOutOfBounds;
+    }
+
+    return items[index].clone(allocator);
+}
+
+fn builtinGet(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 2 or args.len > 3) return errors.failExpectedArity("get", 2, 3, args.len);
+
+    const fallback: Value = if (args.len == 3) args[2] else .nil;
+
+    switch (args[0]) {
+        .nil => return fallback.clone(allocator),
+        .map => |entries| {
+            const needle = args[1];
+            var i = entries.len;
+            while (i > 0) {
+                i -= 1;
+                if (!Value.eql(entries[i].key, needle)) continue;
+                return entries[i].value.clone(allocator);
+            }
+            return fallback.clone(allocator);
+        },
+        .list, .vector => |items| {
+            const raw_index = switch (args[1]) {
+                .integer => |v| v,
+                else => return error.ExpectedInteger,
+            };
+            const index = usizeIndexOrNull(raw_index) orelse return fallback.clone(allocator);
+
+            if (index >= items.len) return fallback.clone(allocator);
+            return items[index].clone(allocator);
+        },
+        else => return error.ExpectedCollection,
+    }
+}
+
+fn builtinAssoc(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 3) return errors.failExpectedArity("assoc", 3, null, args.len);
+    if ((args.len - 1) % 2 != 0) return error.ExpectedEvenKeyValues;
+
+    var entries = std.array_list.Managed(MapEntry).init(allocator);
+    errdefer {
+        for (entries.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        entries.deinit();
+    }
+
+    const empty = &[_]MapEntry{};
+    const base_entries: []const MapEntry = switch (args[0]) {
+        .nil => empty,
+        .map => |items| items,
+        else => return error.ExpectedMap,
+    };
+
+    const pair_count: usize = @divExact(args.len - 1, 2);
+    try entries.ensureTotalCapacity(base_entries.len + pair_count);
+
+    for (base_entries) |entry| {
+        var key = try entry.key.clone(allocator);
+        errdefer key.deinit(allocator);
+        var value = try entry.value.clone(allocator);
+        errdefer value.deinit(allocator);
+        try entries.append(.{ .key = key, .value = value });
+    }
+
+    var idx: usize = 1;
+    while (idx + 1 < args.len) : (idx += 2) {
+        const needle_key = args[idx];
+        var new_value = try args[idx + 1].clone(allocator);
+        errdefer new_value.deinit(allocator);
+
+        const existing = findEntryIndex(entries.items, needle_key);
+        if (existing) |existing_idx| {
+            entries.items[existing_idx].value.deinit(allocator);
+            entries.items[existing_idx].value = new_value;
+            continue;
+        }
+
+        var key = try needle_key.clone(allocator);
+        errdefer key.deinit(allocator);
+        try entries.append(.{ .key = key, .value = new_value });
+    }
+
+    return .{ .map = try entries.toOwnedSlice() };
+}
+
+fn builtinDissoc(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len == 0) return errors.failExpectedArity("dissoc", 1, null, args.len);
+
+    const base_entries = switch (args[0]) {
+        .nil => return .nil,
+        .map => |entries| entries,
+        else => return error.ExpectedMap,
+    };
+
+    var out = std.array_list.Managed(MapEntry).init(allocator);
+    errdefer {
+        for (out.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        out.deinit();
+    }
+
+    const keys = args[1..];
+    for (base_entries) |entry| {
+        if (keys.len != 0 and sliceContainsValue(keys, entry.key)) continue;
+
+        var key = try entry.key.clone(allocator);
+        errdefer key.deinit(allocator);
+        var value = try entry.value.clone(allocator);
+        errdefer value.deinit(allocator);
+        try out.append(.{ .key = key, .value = value });
+    }
+
+    return .{ .map = try out.toOwnedSlice() };
 }
 
 fn builtinStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -4155,6 +4370,170 @@ test "pr-str renders values into a string" {
         var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
+}
+
+test "collection builtins: count/first/rest/nth/get/assoc/dissoc" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(count nil)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count (list 1 2 3))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count {:a 1 :b 2})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count #{1 2 3})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count \"hi\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(first nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(first [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(first (list 1 2 3))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(rest nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 0), out.list.len);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(rest [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 2), out.list.len);
+        try std.testing.expectEqual(@as(i64, 2), out.list[0].integer);
+        try std.testing.expectEqual(@as(i64, 3), out.list[1].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(nth [1 2 3] 1)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(nth [1 2 3] 99 nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    try std.testing.expectError(error.IndexOutOfBounds, evalOne(allocator, env, "(nth [1 2 3] 99)"));
+
+    {
+        var out = try evalOne(allocator, env, "(get {:a 1 :b 2} :a)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get {:a 1 :b 2} :c)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get {:a 1 :b 2} :c 123)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 123), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get (list 1 2) 0)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get [1 2] 1)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get (assoc nil :a 1) :a)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get (assoc {:a 1} :a 2) :a)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count (assoc {:a 1} :a 2))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    try std.testing.expectError(error.ExpectedEvenKeyValues, evalOne(allocator, env, "(assoc {:a 1} :b 2 :c)"));
+
+    {
+        var out = try evalOne(allocator, env, "(get (dissoc {:a 1 :b 2} :a) :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get (dissoc {:a 1 :b 2} :a) :b)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(count (dissoc {:a 1 :b 2} :a))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(dissoc nil :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
     }
 }
 

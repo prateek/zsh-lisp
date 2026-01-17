@@ -400,6 +400,8 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         error.NotCallable => try writer.writeAll("Error: Value is not callable\n"),
         error.ExpectedString => try writer.writeAll("Error: Expected string\n"),
         error.ExpectedSymbol => try writer.writeAll("Error: Expected symbol\n"),
+        error.ExpectedCollection => try writer.writeAll("Error: Expected collection\n"),
+        error.ExpectedSequence => try writer.writeAll("Error: Expected list or vector\n"),
         error.ExpectedVector => try writer.writeAll("Error: Expected vector\n"),
         error.ExpectedMap => try writer.writeAll("Error: Expected map\n"),
         error.ExpectedKeyword => try writer.writeAll("Error: Expected keyword\n"),
@@ -408,7 +410,9 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         error.ExpectedNumber => try writer.writeAll("Error: Expected number\n"),
         error.ExpectedLambda => try writer.writeAll("Error: Expected function\n"),
         error.ExpectedEvenBindings => try writer.writeAll("Error: Expected even number of binding forms\n"),
+        error.ExpectedEvenKeyValues => try writer.writeAll("Error: Expected even number of key/value forms\n"),
         error.MacroExpansionLimit => try writer.writeAll("Error: Macro expansion limit exceeded\n"),
+        error.IndexOutOfBounds => try writer.writeAll("Error: Index out of bounds\n"),
         else => try writer.print("Error: {s}\n", .{@errorName(err_any)}),
     }
 

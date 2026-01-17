@@ -608,7 +608,29 @@ const Scope = struct {
     }
 
     fn defineCore(self: *Scope) !void {
-        const core = [_][]const u8{ "+", "-", "*", "/", "=", "str", "pr-str", "slurp", "spit", "exec", "pipe", "is", "list", "*args*" };
+        const core = [_][]const u8{
+            "+",
+            "-",
+            "*",
+            "/",
+            "=",
+            "count",
+            "first",
+            "rest",
+            "nth",
+            "get",
+            "assoc",
+            "dissoc",
+            "str",
+            "pr-str",
+            "slurp",
+            "spit",
+            "exec",
+            "pipe",
+            "is",
+            "list",
+            "*args*",
+        };
         for (core) |name| try self.define(name, .{});
     }
 };
@@ -644,9 +666,12 @@ test "checkForms ignores quoted forms" {
     try std.testing.expectEqual(@as(usize, 0), diags.len);
 }
 
-test "checkForms treats str and pr-str as core symbols" {
+test "checkForms treats core builtins as defined" {
     const allocator = std.testing.allocator;
-    const forms = try readAll(allocator, "(do (str \"a\" 1) (pr-str \"a\" 1) (slurp \"a\") (spit \"a\" \"b\"))");
+    const forms = try readAll(
+        allocator,
+        "(do (count []) (first [1]) (rest [1 2]) (nth [1 2] 0) (get {:a 1} :a) (assoc {:a 1} :b 2) (dissoc {:a 1} :a) (str \"a\" 1) (pr-str \"a\" 1) (slurp \"a\") (spit \"a\" \"b\"))",
+    );
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

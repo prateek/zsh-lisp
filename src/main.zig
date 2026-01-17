@@ -2348,6 +2348,13 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "*")) return "`*` — multiply numbers.";
     if (std.mem.eql(u8, name, "/")) return "`/` — divide numbers.";
     if (std.mem.eql(u8, name, "=")) return "`=` — structural equality.";
+    if (std.mem.eql(u8, name, "count")) return "`count` — number of items in a collection.\n\nExample: `(count [1 2 3])`";
+    if (std.mem.eql(u8, name, "first")) return "`first` — first element of a list/vector, or nil.\n\nExample: `(first [1 2 3])`";
+    if (std.mem.eql(u8, name, "rest")) return "`rest` — list of all but the first element.\n\nExample: `(rest [1 2 3])`";
+    if (std.mem.eql(u8, name, "nth")) return "`nth` — element at index; throws when out of bounds unless a default is provided.\n\nExample: `(nth [1 2 3] 1)`";
+    if (std.mem.eql(u8, name, "get")) return "`get` — lookup in a map or by index in a list/vector.\n\nExample: `(get {:a 1} :a)`";
+    if (std.mem.eql(u8, name, "assoc")) return "`assoc` — return a new map with keys set.\n\nExample: `(assoc {:a 1} :b 2)`";
+    if (std.mem.eql(u8, name, "dissoc")) return "`dissoc` — return a new map with keys removed.\n\nExample: `(dissoc {:a 1 :b 2} :a)`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
     if (std.mem.eql(u8, name, "slurp")) return "`slurp` — read a file into a string.\n\nExample: `(slurp \"./file.txt\")`";
@@ -2782,7 +2789,29 @@ fn addStaticCompletionCandidates(
     allocator: std.mem.Allocator,
     candidates: *std.StringHashMapUnmanaged(void),
 ) std.mem.Allocator.Error!void {
-    const core = [_][]const u8{ "+", "-", "*", "/", "=", "str", "pr-str", "slurp", "spit", "exec", "pipe", "is", "list", "*args*" };
+    const core = [_][]const u8{
+        "+",
+        "-",
+        "*",
+        "/",
+        "=",
+        "count",
+        "first",
+        "rest",
+        "nth",
+        "get",
+        "assoc",
+        "dissoc",
+        "str",
+        "pr-str",
+        "slurp",
+        "spit",
+        "exec",
+        "pipe",
+        "is",
+        "list",
+        "*args*",
+    };
     for (core) |name| try completionCandidatesAdd(allocator, candidates, name);
 
     const special = [_][]const u8{

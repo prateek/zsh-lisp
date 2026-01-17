@@ -66,3 +66,4 @@
 2026-01-17 21:20 Add `str` and `pr-str` builtins for basic string concatenation/value stringification + update check/LSP + tests
 2026-01-17 21:44 Add `bench --check` with budget flags (`--max-startup-p95-ms`, `--max-eval-ns-per-op`) + tests
 2026-01-17 22:08 Add `slurp` and `spit` builtins for basic file I/O (`spit` supports `{:append true}`) + update check/LSP + tests
+2026-01-17 22:31 Add core collection builtins (count/first/rest/nth/get/assoc/dissoc) + tests
