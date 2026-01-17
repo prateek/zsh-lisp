@@ -8,6 +8,7 @@ pub const DiagnosticKind = enum {
     unreachable_form,
     suspicious_exec,
     unsafe_shell_exec,
+    unchecked_exit,
 };
 
 pub const Diagnostic = struct {
@@ -165,6 +166,7 @@ const Checker = struct {
 
         if (head_sym) |sym| {
             if (std.mem.eql(u8, sym, "exec")) try self.checkExec(items);
+            if (std.mem.eql(u8, sym, "pipe")) try self.checkPipe(items);
             if (std.mem.eql(u8, sym, "quote")) return;
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
@@ -205,6 +207,7 @@ const Checker = struct {
 
         var cmd_index: usize = 1;
         var shell_mode: ?bool = false;
+        var unchecked_exit_symbol: ?[]const u8 = null;
 
         switch (items[1]) {
             .map => |options| {
@@ -214,6 +217,16 @@ const Checker = struct {
                         .keyword => |kw| kw,
                         else => continue,
                     };
+                    if (std.mem.eql(u8, key_name, "check")) {
+                        switch (entry.value) {
+                            .boolean => |b| {
+                                if (!b) unchecked_exit_symbol = key_name;
+                            },
+                            else => {},
+                        }
+                        continue;
+                    }
+
                     if (!std.mem.eql(u8, key_name, "shell")) continue;
 
                     shell_mode = switch (entry.value) {
@@ -227,6 +240,9 @@ const Checker = struct {
             else => {},
         }
 
+        if (unchecked_exit_symbol) |sym| {
+            try self.diags.append(.{ .kind = .unchecked_exit, .symbol = sym });
+        }
         if (shell_mode == null) return;
         if (cmd_index >= items.len) return;
 
@@ -249,6 +265,31 @@ const Checker = struct {
 
         if (looksLikeShellCommandline(cmd_str)) {
             try self.diags.append(.{ .kind = .suspicious_exec, .symbol = cmd_str });
+        }
+    }
+
+    fn checkPipe(self: *Checker, items: []const Value) CheckError!void {
+        if (items.len < 2) return;
+
+        switch (items[1]) {
+            .map => |options| {
+                for (options) |entry| {
+                    const key_name = switch (entry.key) {
+                        .keyword => |kw| kw,
+                        else => continue,
+                    };
+                    if (!std.mem.eql(u8, key_name, "check")) continue;
+
+                    switch (entry.value) {
+                        .boolean => |b| {
+                            if (!b) try self.diags.append(.{ .kind = .unchecked_exit, .symbol = key_name });
+                        },
+                        else => {},
+                    }
+                    return;
+                }
+            },
+            else => {},
         }
     }
 
@@ -945,4 +986,43 @@ test "checkForms unsafe :shell exec diagnostic avoids synthetic quote symbol" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
     try std.testing.expectEqualStrings("mk", diags[0].symbol);
+}
+
+test "checkForms flags :check false for exec and pipe" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(exec {:check false} "echo")
+        \\(pipe {:check false} ["echo"] ["cat"])
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unchecked_exit, diags[0].kind);
+    try std.testing.expectEqualStrings("check", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.unchecked_exit, diags[1].kind);
+    try std.testing.expectEqualStrings("check", diags[1].symbol);
+}
+
+test "checkForms flags :check false even when :shell is non-boolean" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(exec {:shell \"nope\" :check false} \"echo\")");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unchecked_exit, diags[0].kind);
+    try std.testing.expectEqualStrings("check", diags[0].symbol);
 }

@@ -48,3 +48,4 @@
 2026-01-17 14:10 Add `(with-exec-stub ...)` to stub `(exec ...)` deterministically + tests
 2026-01-17 14:32 Extend `zsh-lisp check` to flag suspicious `exec` commandlines missing `:shell true` + tests
 2026-01-17 14:47 Extend `zsh-lisp check` to flag computed `:shell` exec commands (unsafe interpolation) + tests
+2026-01-17 15:11 Extend `zsh-lisp check` to flag `(exec {:check false} ...)` and `(pipe {:check false} ...)` + tests

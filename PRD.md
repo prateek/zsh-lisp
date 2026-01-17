@@ -173,6 +173,7 @@ Must:
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags unreachable `if` branches when the condition is a constant value.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags suspicious `(exec ...)` calls that look like shell commandlines without `:shell true`.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `:shell` exec calls where the command is computed (non-literal), to discourage unsafe command string interpolation.
+- Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `(exec {:check false} ...)` and `(pipe {:check false} ...)` since it disables non-zero exit checks.
 
 Should:
 - Auto-fixes where safe.
@@ -194,7 +195,7 @@ Should:
 
 Must:
 - Language server (LSP): completion, hover docs, go-to-def, rename, diagnostics.
-- Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting` + `textDocument/completion` + `textDocument/hover` + `textDocument/definition` + `textDocument/rename` (and `textDocument/prepareRename`), and publishes diagnostics (unbound symbols / unused locals) on open/edit.
+- Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting` + `textDocument/completion` + `textDocument/hover` + `textDocument/definition` + `textDocument/rename` (and `textDocument/prepareRename`), and publishes diagnostics (unbound symbols / unused locals / exec safety lints) on open/edit.
 - Syntax highlighting (tree-sitter or similar).
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 

@@ -376,6 +376,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
             .unreachable_form => stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}) catch {},
             .suspicious_exec => stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}) catch {},
             .unsafe_shell_exec => stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}) catch {},
+            .unchecked_exit => stderr.writeAll("Error: Exit checks disabled (:check false)\n") catch {},
         }
     }
     stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
@@ -1060,6 +1061,7 @@ const LspServer = struct {
                 .unreachable_form => 2,
                 .suspicious_exec => 1,
                 .unsafe_shell_exec => 1,
+                .unchecked_exit => 2,
             };
 
             const msg = switch (diag.kind) {
@@ -1076,6 +1078,7 @@ const LspServer = struct {
                     "Unsafe :shell exec command (non-literal string): {s}",
                     .{diag.symbol},
                 ),
+                .unchecked_exit => try std.fmt.allocPrint(self.allocator, "Exit checks disabled (:check false)", .{}),
             };
             try owned_messages.append(msg);
 
