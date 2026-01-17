@@ -188,7 +188,7 @@ Should:
 
 Must:
 - Language server (LSP): completion, hover docs, go-to-def, rename, diagnostics.
-- Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting` + `textDocument/completion` + `textDocument/hover` + `textDocument/definition`, and publishes diagnostics (unbound symbols / unused locals) on open/edit.
+- Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting` + `textDocument/completion` + `textDocument/hover` + `textDocument/definition` + `textDocument/rename` (and `textDocument/prepareRename`), and publishes diagnostics (unbound symbols / unused locals) on open/edit.
 - Syntax highlighting (tree-sitter or similar).
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 

@@ -569,6 +569,21 @@ const LspTextEdit = struct {
     newText: []const u8,
 };
 
+const LspWorkspaceEdit = struct {
+    uri: []const u8,
+    edits: []const LspTextEdit,
+
+    pub fn jsonStringify(self: @This(), jws: anytype) !void {
+        try jws.beginObject();
+        try jws.objectField("changes");
+        try jws.beginObject();
+        try jws.objectField(self.uri);
+        try jws.write(self.edits);
+        try jws.endObject();
+        try jws.endObject();
+    }
+};
+
 const LspDiagnostic = struct {
     range: LspRange,
     severity: u8,
@@ -600,6 +615,10 @@ const LspCompletionOptions = struct {
     resolveProvider: bool = false,
 };
 
+const LspRenameOptions = struct {
+    prepareProvider: bool = true,
+};
+
 const LspCompletionItem = struct {
     label: []const u8,
     kind: u8,
@@ -611,6 +630,7 @@ const LspInitializeCapabilities = struct {
     hoverProvider: bool = true,
     definitionProvider: bool = true,
     completionProvider: LspCompletionOptions = .{},
+    renameProvider: LspRenameOptions = .{},
 };
 
 const LspInitializeResult = struct {
@@ -703,6 +723,16 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/definition")) {
                 try self.handleDefinition(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/prepareRename")) {
+                try self.handlePrepareRename(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/rename")) {
+                try self.handleRename(id, params);
                 return null;
             }
 
@@ -1050,6 +1080,61 @@ const LspServer = struct {
             .range = .{ .start = start_pos, .end = end_pos },
         }};
         return self.sendResponse(id, locations[0..]);
+    }
+
+    fn handlePrepareRename(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const null_range = @as(?LspRange, null);
+
+        const p = params orelse return self.sendResponse(id, null_range);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, null_range);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, null_range);
+
+        const pos_obj = jsonObjectField(p, "position") orelse return self.sendResponse(id, null_range);
+        const line = jsonU32Field(pos_obj, "line") orelse return self.sendResponse(id, null_range);
+        const character = jsonU32Field(pos_obj, "character") orelse return self.sendResponse(id, null_range);
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, null_range);
+
+        const cursor_pos: LspPosition = .{ .line = line, .character = character };
+        const cursor_byte_index = lspByteIndexFromPositionUtf16(source, cursor_pos) orelse return self.sendResponse(id, null_range);
+
+        const range = (try lspPrepareRenameRangeAlloc(self.allocator, source, cursor_byte_index)) orelse {
+            return self.sendResponse(id, null_range);
+        };
+
+        return self.sendResponse(id, range);
+    }
+
+    fn handleRename(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const null_edits = @as(?LspWorkspaceEdit, null);
+
+        const p = params orelse return self.sendResponse(id, null_edits);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, null_edits);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, null_edits);
+
+        const pos_obj = jsonObjectField(p, "position") orelse return self.sendResponse(id, null_edits);
+        const line = jsonU32Field(pos_obj, "line") orelse return self.sendResponse(id, null_edits);
+        const character = jsonU32Field(pos_obj, "character") orelse return self.sendResponse(id, null_edits);
+
+        const new_name = jsonStringField(p, "newName") orelse return self.sendResponse(id, null_edits);
+        if (!lspRenameNewNameValid(new_name)) {
+            try self.sendError(id, -32602, "invalid newName");
+            return;
+        }
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, null_edits);
+
+        const cursor_pos: LspPosition = .{ .line = line, .character = character };
+        const cursor_byte_index = lspByteIndexFromPositionUtf16(source, cursor_pos) orelse return self.sendResponse(id, null_edits);
+
+        const result = (try lspRenameEditsAtCursorAlloc(self.allocator, source, cursor_byte_index, new_name)) orelse {
+            return self.sendResponse(id, null_edits);
+        };
+        defer result.deinit(self.allocator);
+
+        return self.sendResponse(id, LspWorkspaceEdit{ .uri = uri, .edits = result.edits });
     }
 
     fn publishEmptyDiagnostics(self: *LspServer, uri: []const u8) !void {
@@ -1583,6 +1668,208 @@ fn lspHoverAtCursorAlloc(
             .range = range,
         },
         .owned_markdown = owned_markdown,
+    };
+}
+
+const RenameSymbolToken = struct {
+    name: []const u8,
+    span: zsh_lisp.lisp.Span,
+};
+
+const LspRenameEdits = struct {
+    edits: []LspTextEdit,
+    owned_new_text: [][]u8,
+
+    pub fn deinit(self: LspRenameEdits, allocator: std.mem.Allocator) void {
+        for (self.owned_new_text) |buf| allocator.free(buf);
+        allocator.free(self.owned_new_text);
+        allocator.free(self.edits);
+    }
+};
+
+fn lspRenameNewNameValid(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+    return true;
+}
+
+fn symbolLocalName(name: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, name, '/')) |slash| {
+        const start = slash + 1;
+        if (start < name.len) return name[start..];
+    }
+    return name;
+}
+
+fn renamedSymbolTextAlloc(allocator: std.mem.Allocator, original: []const u8, new_local: []const u8) std.mem.Allocator.Error![]u8 {
+    if (std.mem.lastIndexOfScalar(u8, original, '/')) |slash| {
+        if (slash > 0 and (slash + 1) < original.len) {
+            return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ original[0..slash], new_local });
+        }
+    }
+    return try allocator.dupe(u8, new_local);
+}
+
+fn spanEql(a: zsh_lisp.lisp.Span, b: zsh_lisp.lisp.Span) bool {
+    return a.start == b.start and a.end == b.end;
+}
+
+fn collectSymbolTokens(
+    out: *std.array_list.Managed(RenameSymbolToken),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    value: zsh_lisp.lisp.Value,
+) std.mem.Allocator.Error!void {
+    switch (value) {
+        .symbol => |name| {
+            const span = spanForSlice(source_map, name) orelse return;
+            try out.append(.{ .name = name, .span = span });
+        },
+        .list => |items| for (items) |item| try collectSymbolTokens(out, source_map, item),
+        .vector => |items| for (items) |item| try collectSymbolTokens(out, source_map, item),
+        .map => |entries| {
+            for (entries) |entry| {
+                try collectSymbolTokens(out, source_map, entry.key);
+                try collectSymbolTokens(out, source_map, entry.value);
+            }
+        },
+        .set => |items| for (items) |item| try collectSymbolTokens(out, source_map, item),
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
+    }
+}
+
+fn lspPrepareRenameRangeAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cursor_byte_index: usize,
+) std.mem.Allocator.Error!?LspRange {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+    if (cursor_byte_index < base_offset) return null;
+
+    var source_map: zsh_lisp.lisp.SourceMap = .empty;
+    defer source_map.deinit(allocator);
+
+    var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(allocator);
+    defer {
+        for (forms.items) |*form| form.deinit(allocator);
+        forms.deinit();
+    }
+
+    var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+    while (true) {
+        const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
+        const next = maybe_next orelse break;
+        try forms.append(next);
+    }
+
+    const cursor = cursor_byte_index - base_offset;
+    const token = findTokenAtCursor(forms.items, &source_map, cursor) orelse return null;
+    const sym = switch (token) {
+        .symbol => |s| s,
+        .keyword => return null,
+    };
+
+    _ = try findDefinitionSpanAtCursor(allocator, forms.items, &source_map, cursor) orelse return null;
+
+    return .{
+        .start = lspPositionFromByteIndexUtf16(source, base_offset + sym.span.start),
+        .end = lspPositionFromByteIndexUtf16(source, base_offset + sym.span.end),
+    };
+}
+
+fn lspRenameEditsAtCursorAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cursor_byte_index: usize,
+    new_name: []const u8,
+) std.mem.Allocator.Error!?LspRenameEdits {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+    if (cursor_byte_index < base_offset) return null;
+
+    var source_map: zsh_lisp.lisp.SourceMap = .empty;
+    defer source_map.deinit(allocator);
+
+    var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(allocator);
+    defer {
+        for (forms.items) |*form| form.deinit(allocator);
+        forms.deinit();
+    }
+
+    var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+    while (true) {
+        const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
+        const next = maybe_next orelse break;
+        try forms.append(next);
+    }
+
+    const cursor = cursor_byte_index - base_offset;
+    const token = findTokenAtCursor(forms.items, &source_map, cursor) orelse return null;
+    const sym = switch (token) {
+        .symbol => |s| s,
+        .keyword => return null,
+    };
+
+    const target_def_span = try findDefinitionSpanAtCursor(allocator, forms.items, &source_map, cursor) orelse return null;
+    const old_local = symbolLocalName(sym.name);
+    if (old_local.len == 0) return null;
+
+    var tokens = std.array_list.Managed(RenameSymbolToken).init(allocator);
+    defer tokens.deinit();
+    for (forms.items) |form| try collectSymbolTokens(&tokens, &source_map, form);
+
+    std.mem.sort(RenameSymbolToken, tokens.items, {}, struct {
+        fn lessThan(_: void, a: RenameSymbolToken, b: RenameSymbolToken) bool {
+            return a.span.start < b.span.start;
+        }
+    }.lessThan);
+
+    var edits = std.array_list.Managed(LspTextEdit).init(allocator);
+    defer edits.deinit();
+
+    var owned_new_text = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (owned_new_text.items) |buf| allocator.free(buf);
+        owned_new_text.deinit();
+    }
+
+    for (tokens.items) |tok| {
+        if (!std.mem.eql(u8, symbolLocalName(tok.name), old_local)) continue;
+
+        const def_span = (try findDefinitionSpanAtCursor(allocator, forms.items, &source_map, tok.span.start)) orelse continue;
+        if (!spanEql(def_span, target_def_span)) continue;
+
+        const replacement = try renamedSymbolTextAlloc(allocator, tok.name, new_name);
+        try owned_new_text.append(replacement);
+
+        const range: LspRange = .{
+            .start = lspPositionFromByteIndexUtf16(source, base_offset + tok.span.start),
+            .end = lspPositionFromByteIndexUtf16(source, base_offset + tok.span.end),
+        };
+
+        try edits.append(.{ .range = range, .newText = replacement });
+    }
+
+    if (edits.items.len == 0) return null;
+
+    const edits_owned = try edits.toOwnedSlice();
+    errdefer allocator.free(edits_owned);
+
+    const owned_new_text_owned = try owned_new_text.toOwnedSlice();
+    errdefer {
+        for (owned_new_text_owned) |buf| allocator.free(buf);
+        allocator.free(owned_new_text_owned);
+    }
+
+    return .{
+        .edits = edits_owned,
+        .owned_new_text = owned_new_text_owned,
     };
 }
 
@@ -3465,6 +3752,34 @@ test "LspCompletionItem JSON stringifies with label and kind" {
     try std.testing.expectEqualStrings("[{\"label\":\"abc\",\"kind\":1}]", out.written());
 }
 
+test "LspWorkspaceEdit JSON stringifies with changes mapping" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const edit: LspTextEdit = .{
+        .range = .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 0, .character = 1 },
+        },
+        .newText = "y",
+    };
+
+    const we: LspWorkspaceEdit = .{
+        .uri = uri,
+        .edits = &[_]LspTextEdit{edit},
+    };
+
+    var out: std.io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const writer = &out.writer;
+
+    try std.json.Stringify.value(we, .{}, writer);
+    try std.testing.expectEqualStrings(
+        "{\"changes\":{\"file:///tmp/main.zl\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"y\"}]}}",
+        out.written(),
+    );
+}
+
 test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {
     const allocator = std.testing.allocator;
 
@@ -3643,6 +3958,101 @@ test "findDefinitionSpanAtCursor follows namespaces" {
     const cursor_qualified = usage_qualified + "foo/".len;
     const def_span_qualified = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_qualified)) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("a", source[def_span_qualified.start..def_span_qualified.end]);
+}
+
+test "lspRenameEditsAtCursorAlloc renames let* bindings without touching shadowed locals" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(let* [x 1]
+        \\  (do
+        \\    (let* [x 2] x)
+        \\    x))
+    ;
+
+    const def = std.mem.indexOfPos(u8, source, 0, "[x 1]") orelse return error.TestExpectedEqual;
+    const def_x = def + 1;
+
+    const usage = std.mem.indexOfPos(u8, source, 0, "\n    x))") orelse return error.TestExpectedEqual;
+    const usage_x = usage + "\n    ".len;
+
+    const result = (try lspRenameEditsAtCursorAlloc(allocator, source, usage_x, "y")) orelse return error.TestExpectedEqual;
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), result.edits.len);
+
+    var starts = [_]usize{0} ** 2;
+    for (result.edits, 0..) |edit, idx| {
+        const start_byte = lspByteIndexFromPositionUtf16(source, edit.range.start) orelse return error.TestExpectedEqual;
+        const end_byte = lspByteIndexFromPositionUtf16(source, edit.range.end) orelse return error.TestExpectedEqual;
+        starts[idx] = start_byte;
+
+        try std.testing.expectEqualStrings("x", source[start_byte..end_byte]);
+        try std.testing.expectEqualStrings("y", edit.newText);
+    }
+
+    std.mem.sort(usize, starts[0..], {}, struct {
+        fn lessThan(_: void, a: usize, b: usize) bool {
+            return a < b;
+        }
+    }.lessThan);
+
+    const expected = [_]usize{ def_x, usage_x };
+    try std.testing.expectEqualSlices(usize, expected[0..], starts[0..]);
+}
+
+test "lspRenameEditsAtCursorAlloc preserves namespace qualifiers" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(ns foo)
+        \\(def! a 1)
+        \\(+ a 1)
+        \\foo/a
+    ;
+
+    const usage_a = std.mem.indexOfPos(u8, source, 0, "(+ a 1)") orelse return error.TestExpectedEqual;
+    const cursor_a = usage_a + "(+ ".len;
+
+    const result = (try lspRenameEditsAtCursorAlloc(allocator, source, cursor_a, "b")) orelse return error.TestExpectedEqual;
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 3), result.edits.len);
+
+    var starts = [_]usize{0} ** 3;
+    var saw_qualified = false;
+
+    for (result.edits, 0..) |edit, idx| {
+        const start_byte = lspByteIndexFromPositionUtf16(source, edit.range.start) orelse return error.TestExpectedEqual;
+        const end_byte = lspByteIndexFromPositionUtf16(source, edit.range.end) orelse return error.TestExpectedEqual;
+        const before = source[start_byte..end_byte];
+
+        starts[idx] = start_byte;
+
+        if (std.mem.indexOfScalar(u8, before, '/') != null) {
+            saw_qualified = true;
+            try std.testing.expectEqualStrings("foo/a", before);
+            try std.testing.expectEqualStrings("foo/b", edit.newText);
+        } else {
+            try std.testing.expectEqualStrings("a", before);
+            try std.testing.expectEqualStrings("b", edit.newText);
+        }
+    }
+
+    try std.testing.expect(saw_qualified);
+
+    std.mem.sort(usize, starts[0..], {}, struct {
+        fn lessThan(_: void, a: usize, b: usize) bool {
+            return a < b;
+        }
+    }.lessThan);
+
+    const def_a = std.mem.indexOfPos(u8, source, 0, "(def! a 1)") orelse return error.TestExpectedEqual;
+    const def_a_start = def_a + "(def! ".len;
+    const qualified_a_start = std.mem.indexOfPos(u8, source, 0, "foo/a") orelse return error.TestExpectedEqual;
+
+    const expected = [_]usize{ def_a_start, cursor_a, qualified_a_start };
+    try std.testing.expectEqualSlices(usize, expected[0..], starts[0..]);
 }
 
 test "findDefinitionSpanAtCursor matches promised visibility rules" {
