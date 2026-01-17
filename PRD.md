@@ -99,6 +99,7 @@ Must:
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
 - Redirection and file descriptor control.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
+  - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
 - A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
 

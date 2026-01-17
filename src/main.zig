@@ -5,7 +5,7 @@ const help =
     \\zsh-lisp (prototype)
     \\
     \\Usage:
-    \\  zsh-lisp exec -- <cmd> [args...]
+    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... -- <cmd> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file>
@@ -74,27 +74,84 @@ fn writeHelp(file: std.fs.File) !void {
     try writer.flush();
 }
 
+fn usageError() u8 {
+    writeHelp(std.fs.File.stderr()) catch {};
+    return 2;
+}
+
 fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
-    var cmd_start: usize = 2;
-    if (args_z.len >= 3 and std.mem.eql(u8, argSlice(args_z[2]), "--")) {
-        cmd_start = 3;
-    }
-    if (args_z.len <= cmd_start) {
-        writeHelp(std.fs.File.stderr()) catch {};
-        return 2;
-    }
-
-    const argv = allocator.alloc([]const u8, args_z.len - cmd_start) catch return 1;
-    defer allocator.free(argv);
-    for (argv, 0..) |*slot, i| {
-        slot.* = argSlice(args_z[cmd_start + i]);
-    }
-
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var result = zsh_lisp.exec(allocator, argv, .{}) catch |err| {
+    var env_map: std.process.EnvMap = undefined;
+    var has_env_map = false;
+    defer if (has_env_map) env_map.deinit();
+
+    var exec_options: zsh_lisp.ExecOptions = .{};
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--cwd")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            exec_options.cwd = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--env")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+
+            const assignment = argSlice(args_z[i]);
+            const eq = std.mem.indexOfScalar(u8, assignment, '=') orelse return usageError();
+            if (eq == 0) return usageError();
+
+            if (!has_env_map) {
+                env_map = std.process.getEnvMap(allocator) catch |err| {
+                    writeJsonError(stdout, @errorName(err)) catch {};
+                    return 1;
+                };
+                has_env_map = true;
+                exec_options.env_map = &env_map;
+            }
+
+            const key = assignment[0..eq];
+            const value = assignment[(eq + 1)..];
+            env_map.put(key, value) catch |err| {
+                writeJsonError(stdout, @errorName(err)) catch {};
+                return 1;
+            };
+
+            i += 1;
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, arg, "--")) {
+            return usageError();
+        }
+
+        break;
+    }
+
+    const cmd_start = i;
+    if (args_z.len <= cmd_start) return usageError();
+
+    const argv = allocator.alloc([]const u8, args_z.len - cmd_start) catch {
+        writeJsonError(stdout, "OutOfMemory") catch {};
+        return 1;
+    };
+    defer allocator.free(argv);
+    for (argv, 0..) |*slot, idx| {
+        slot.* = argSlice(args_z[cmd_start + idx]);
+    }
+
+    var result = zsh_lisp.exec(allocator, argv, exec_options) catch |err| {
         writeJsonError(stdout, @errorName(err)) catch {};
         return 1;
     };

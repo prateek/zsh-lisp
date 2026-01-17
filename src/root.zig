@@ -6,6 +6,8 @@ pub const lisp = @import("lisp.zig");
 
 pub const ExecOptions = struct {
     max_output_bytes: usize = 1024 * 1024,
+    cwd: ?[]const u8 = null,
+    env_map: ?*const std.process.EnvMap = null,
 };
 
 pub const ExecResult = struct {
@@ -42,6 +44,8 @@ pub fn exec(allocator: std.mem.Allocator, argv: []const []const u8, options: Exe
     const run_result = try std.process.Child.run(.{
         .allocator = allocator,
         .argv = argv,
+        .cwd = options.cwd,
+        .env_map = options.env_map,
         .max_output_bytes = options.max_output_bytes,
     });
 
@@ -78,4 +82,43 @@ test "exec returns non-zero exit code" {
     defer result.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, 1), result.exitCode());
+}
+
+test "exec sets cwd" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+
+    const expected = try std.fmt.allocPrint(allocator, "{s}\n", .{cwd_abs});
+    defer allocator.free(expected);
+
+    var result = try exec(allocator, &[_][]const u8{ "/bin/pwd" }, .{ .max_output_bytes = 16 * 1024, .cwd = cwd_abs });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqualStrings(expected, result.stdout);
+}
+
+test "exec sets env var" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var env_map = try std.process.getEnvMap(allocator);
+    defer env_map.deinit();
+
+    try env_map.put("ZSH_LISP_TEST_FOO", "bar");
+
+    var result = try exec(allocator, &[_][]const u8{ "/usr/bin/env" }, .{
+        .max_output_bytes = 64 * 1024,
+        .env_map = &env_map,
+    });
+    defer result.deinit(allocator);
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "ZSH_LISP_TEST_FOO=bar\n"));
 }
