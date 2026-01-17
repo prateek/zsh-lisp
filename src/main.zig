@@ -8,7 +8,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmd> [args...]
-    \\  zsh-lisp exec --shell [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
+    \\  zsh-lisp exec --shell [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file> [-- <args...>]
@@ -21,7 +21,7 @@ const help =
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
-    \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
+    \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`). Use `--shell-rc` to allow reading zsh startup files.
     \\  - `test --json` prints a machine-readable JSON summary; `test --junit` prints a JUnit XML report.
     \\  - `test --update-snapshots` updates snapshot files for `(snapshot :key <expr>)` assertions.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
@@ -117,7 +117,9 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     var exec_options: zsh_lisp.ExecOptions = .{};
     var shell_mode = false;
-    const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
+    var shell_rc = false;
+    const shell_prefix_no_rc = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
+    const shell_prefix_rc = [_][]const u8{ "zsh", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
     var stdin_owned: ?[]u8 = null;
@@ -132,6 +134,11 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--shell")) {
             shell_mode = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--shell-rc")) {
+            shell_rc = true;
             i += 1;
             continue;
         }
@@ -210,6 +217,9 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     const cmd_start = i;
     if (args_z.len <= cmd_start) return usageError();
+
+    if (shell_rc and !shell_mode) return usageError();
+    const shell_prefix: []const []const u8 = if (shell_rc) shell_prefix_rc[0..] else shell_prefix_no_rc[0..];
 
     const argv_len: usize = if (shell_mode) shell_prefix.len + (args_z.len - cmd_start) + 1 else (args_z.len - cmd_start);
 
@@ -2045,6 +2055,7 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`/`pipe` (or default via `with-exec`).";
     if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`).";
     if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via `zsh -f -o pipefail -c`.";
+    if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading zsh startup files (omits `-f`).";
     if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
     if (std.mem.eql(u8, name, "trace")) return "`:trace` — write JSON trace events for `exec`/`pipe` to stderr.";
     if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`.";
@@ -2468,6 +2479,7 @@ fn addStaticCompletionCandidates(
         ":cwd",
         ":env",
         ":shell",
+        ":shell-rc",
         ":check",
         ":trace",
         ":stdin",

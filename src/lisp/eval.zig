@@ -1849,6 +1849,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = activeExecCwd();
     var trace = activeExecTrace();
     var shell_mode = false;
+    var shell_rc = false;
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
@@ -1856,7 +1857,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var stdin_bytes: ?[]const u8 = null;
     var stdin_owned: ?[]u8 = null;
     defer if (stdin_owned) |buf| allocator.free(buf);
-    const shell_prefix = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
+    const shell_prefix_no_rc = [_][]const u8{ "zsh", "-f", "-o", "pipefail", "-c" };
+    const shell_prefix_rc = [_][]const u8{ "zsh", "-o", "pipefail", "-c" };
     const shell_arg0 = "zsh-lisp";
 
     var env_map: std.process.EnvMap = undefined;
@@ -1874,6 +1876,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 options,
                 &cwd,
                 &shell_mode,
+                &shell_rc,
                 &check_exit,
                 &trace,
                 &stdout_stream,
@@ -1905,6 +1908,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
+    const shell_prefix: []const []const u8 = if (shell_rc) shell_prefix_rc[0..] else shell_prefix_no_rc[0..];
     const argv_len: usize = if (shell_mode) shell_prefix.len + cmd_args.len + 1 else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
@@ -3254,6 +3258,7 @@ fn applyExecOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     shell_mode: *bool,
+    shell_rc: *bool,
     check_exit: *bool,
     trace: *bool,
     stdout_stream: *ExecStream,
@@ -3287,6 +3292,14 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "shell")) {
             shell_mode.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "shell-rc")) {
+            shell_rc.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -3399,6 +3412,8 @@ fn applyExecOptions(
 
         return error.UnknownOption;
     }
+
+    if (shell_rc.* and !shell_mode.*) return error.InvalidOptionValue;
 
     if (stdio_set) {
         stdout_stream.* = stdio_value;
@@ -4746,6 +4761,73 @@ test "exec supports :shell option via zsh" {
     try std.testing.expect(std.meta.activeTag(out) == .map);
     try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
     try std.testing.expectEqualStrings("world\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "exec supports :shell-rc to allow zsh startup files" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.writeFile(.{
+        .sub_path = ".zshenv",
+        .data = "export ZSH_LISP_TEST_ZDOTDIR_MARKER=from_zshenv\n",
+    });
+
+    const cmdline = "print -r -- $ZSH_LISP_TEST_ZDOTDIR_MARKER";
+
+    const no_rc_input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:shell true :env {{:ZDOTDIR \"{s}\"}}}} \"{s}\")",
+        .{ tmp_abs, cmdline },
+    );
+    defer allocator.free(no_rc_input);
+
+    var no_rc_out = evalOne(allocator, env, no_rc_input) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer no_rc_out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(no_rc_out) == .map);
+    try std.testing.expectEqualStrings("\n", mapKeywordOptionalString(no_rc_out.map, "out") orelse "");
+
+    const rc_input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:shell true :shell-rc true :env {{:ZDOTDIR \"{s}\"}}}} \"{s}\")",
+        .{ tmp_abs, cmdline },
+    );
+    defer allocator.free(rc_input);
+
+    var rc_out = evalOne(allocator, env, rc_input) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer rc_out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(rc_out) == .map);
+    try std.testing.expectEqualStrings("from_zshenv\n", mapKeywordOptionalString(rc_out.map, "out") orelse "");
+}
+
+test "exec rejects :shell-rc without :shell true" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell-rc true} \"/bin/echo\" \"hi\")") catch |err| {
+        try std.testing.expect(err == error.InvalidOptionValue);
+        return;
+    };
+    defer out.deinit(allocator);
+    try std.testing.expect(false);
 }
 
 test "exec :shell uses pipefail for pipelines" {

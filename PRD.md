@@ -103,10 +103,10 @@ Must:
   - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
   - Status (prototype, 2026-01-17): `zsh-lisp exec -- <cmd> [args...]` runs a command and prints JSON with exit/signal, duration, and captured stdout/stderr (capture capped by default; configurable via `--max-output-bytes`).
   - Status (prototype, 2026-01-17): `zsh-lisp exec` supports `--stdin <text>` / `--stdin-b64 <b64>` to write to the child process stdin.
-  - Status (prototype, 2026-01-17): `zsh-lisp exec --shell -- <cmdline>` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection).
+  - Status (prototype, 2026-01-17): `zsh-lisp exec --shell [--shell-rc] -- <cmdline>` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection); `--shell-rc` omits `-f` to allow reading zsh startup files.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec [<opts-map>] <cmd> <args...>)` runs a command and (when successful) returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` to write to the child process stdin.
-  - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection).
+  - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true :shell-rc <bool?>} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection); `:shell-rc true` omits `-f` to allow reading zsh startup files.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdio :inherit}` / `{:stdio :ignore}` to avoid capturing stdout/stderr into memory.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:max-output-bytes <n>}` to control capture limits when `:stdio` is `:capture`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports per-stream `:stdout` / `:stderr` options, including `{:file "<path>" :append <bool?>}` to redirect output to files.
