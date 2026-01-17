@@ -6,6 +6,7 @@ pub const DiagnosticKind = enum {
     unbound_symbol,
     unused_local,
     unreachable_form,
+    suspicious_exec,
 };
 
 pub const Diagnostic = struct {
@@ -162,6 +163,7 @@ const Checker = struct {
         };
 
         if (head_sym) |sym| {
+            if (std.mem.eql(u8, sym, "exec")) try self.checkExec(items);
             if (std.mem.eql(u8, sym, "quote")) return;
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
@@ -189,6 +191,47 @@ const Checker = struct {
 
         for (items[1..]) |arg| {
             try self.checkValue(scope, arg, realized);
+        }
+    }
+
+    fn checkExec(self: *Checker, items: []const Value) CheckError!void {
+        if (items.len < 2) return;
+
+        var cmd_index: usize = 1;
+        var shell_mode: ?bool = false;
+
+        switch (items[1]) {
+            .map => |options| {
+                cmd_index = 2;
+                for (options) |entry| {
+                    const key_name = switch (entry.key) {
+                        .keyword => |kw| kw,
+                        else => continue,
+                    };
+                    if (!std.mem.eql(u8, key_name, "shell")) continue;
+
+                    shell_mode = switch (entry.value) {
+                        .nil => false,
+                        .boolean => |b| b,
+                        else => null,
+                    };
+                    if (shell_mode == null) break;
+                }
+            },
+            else => {},
+        }
+
+        if (shell_mode == null) return;
+        if (shell_mode.? == true) return;
+        if (cmd_index >= items.len) return;
+
+        const cmd_str = switch (items[cmd_index]) {
+            .string => |s| s,
+            else => return,
+        };
+
+        if (looksLikeShellCommandline(cmd_str)) {
+            try self.diags.append(.{ .kind = .suspicious_exec, .symbol = cmd_str });
         }
     }
 
@@ -406,6 +449,17 @@ fn ifCondTruthiness(value: Value) ?bool {
         },
         .builtin, .lambda, .macro => true,
     };
+}
+
+fn looksLikeShellCommandline(cmd: []const u8) bool {
+    if (std.mem.indexOfAny(u8, cmd, "|;&><\n\r") != null) return true;
+
+    const split_at = std.mem.indexOfAny(u8, cmd, " \t") orelse return false;
+    if (std.mem.startsWith(u8, cmd, "./") or std.mem.startsWith(u8, cmd, "../")) return true;
+
+    const first_word = cmd[0..split_at];
+    if (std.mem.indexOfScalar(u8, first_word, '/') != null) return false;
+    return true;
 }
 
 const Binding = struct {
@@ -746,4 +800,61 @@ test "checkForms flags unreachable if branches when condition is constant" {
     try std.testing.expectEqualStrings("if: else branch", diags[0].symbol);
     try std.testing.expectEqual(DiagnosticKind.unreachable_form, diags[1].kind);
     try std.testing.expectEqualStrings("if: then branch", diags[1].symbol);
+}
+
+test "checkForms flags suspicious exec commandlines without :shell" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(exec "echo hello")
+        \\(exec "echo hello | sed 's/hello/world/'")
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("echo hello", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[1].kind);
+    try std.testing.expectEqualStrings("echo hello | sed 's/hello/world/'", diags[1].symbol);
+}
+
+test "checkForms does not flag exec argv calls or :shell exec" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(exec "echo" "hello")
+        \\(exec {:shell true} "echo hello | sed 's/hello/world/'")
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms flags suspicious exec even when args include slashes" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(exec \"git -C /tmp status\")");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("git -C /tmp status", diags[0].symbol);
 }

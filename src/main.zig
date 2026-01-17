@@ -374,6 +374,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
             .unbound_symbol => stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}) catch {},
             .unused_local => stderr.print("Error: Unused local: {s}\n", .{diag.symbol}) catch {},
             .unreachable_form => stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}) catch {},
+            .suspicious_exec => stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}) catch {},
         }
     }
     stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
@@ -1056,12 +1057,18 @@ const LspServer = struct {
                 .unbound_symbol => 1,
                 .unused_local => 2,
                 .unreachable_form => 2,
+                .suspicious_exec => 1,
             };
 
             const msg = switch (diag.kind) {
                 .unbound_symbol => try std.fmt.allocPrint(self.allocator, "Unbound symbol: {s}", .{diag.symbol}),
                 .unused_local => try std.fmt.allocPrint(self.allocator, "Unused local: {s}", .{diag.symbol}),
                 .unreachable_form => try std.fmt.allocPrint(self.allocator, "Unreachable form: {s}", .{diag.symbol}),
+                .suspicious_exec => try std.fmt.allocPrint(
+                    self.allocator,
+                    "Suspicious exec commandline (missing :shell true?): {s}",
+                    .{diag.symbol},
+                ),
             };
             try owned_messages.append(msg);
 
