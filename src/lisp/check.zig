@@ -129,6 +129,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "quote")) return;
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "load")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
             if (std.mem.eql(u8, sym, "let*")) return self.checkLet(scope, items, realized);
             if (std.mem.eql(u8, sym, "fn*")) return self.checkFn(scope, items, realized, .delayed);
@@ -368,6 +369,20 @@ test "checkForms reports unbound symbol" {
 test "checkForms ignores quoted forms" {
     const allocator = std.testing.allocator;
     const forms = try readAll(allocator, "(quote (foo bar))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands load special form" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(load \"foo.zl\")");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

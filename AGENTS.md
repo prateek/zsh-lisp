@@ -30,6 +30,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.
+- Zig modules: if you see `file exists in modules 'root' and 'zsh_lisp'`, you’re importing the same file by path from both `src/main.zig` and the `zsh_lisp` module; export shared helpers from `src/root.zig` and reference them via `zsh_lisp.<helper>` in `src/main.zig`.
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).

@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const zsh_lisp = @import("zsh_lisp");
+const shebang = zsh_lisp.shebang;
 
 const help =
     \\zsh-lisp (prototype)
@@ -312,7 +313,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    runProgram(allocator, stripShebang(source), stdout) catch |err| {
+    runProgram(allocator, shebang.stripShebang(source), stdout) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -337,7 +338,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    const forms = zsh_lisp.lisp.readAll(allocator, stripShebang(source)) catch |err| {
+    const forms = zsh_lisp.lisp.readAll(allocator, shebang.stripShebang(source)) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -408,7 +409,7 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
 
-    const forms = zsh_lisp.lisp.readAll(allocator, stripShebang(source)) catch |err| {
+    const forms = zsh_lisp.lisp.readAll(allocator, shebang.stripShebang(source)) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -536,7 +537,7 @@ fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytyp
 }
 
 fn writeShebangIfPresent(source: []const u8, stdout: anytype) anyerror![]const u8 {
-    const parts = splitShebang(source);
+    const parts = shebang.splitShebang(source);
     const line = parts.line orelse return parts.rest;
 
     try stdout.writeAll(line);
@@ -608,26 +609,6 @@ fn writeTestFailures(stderr: *std.io.Writer, summary: zsh_lisp.lisp.Value) void 
 
         stderr.print("FAIL {s}: {s}\n", .{ name, err_name }) catch {};
     }
-}
-
-const ShebangParts = struct {
-    line: ?[]const u8,
-    rest: []const u8,
-};
-
-fn splitShebang(source: []const u8) ShebangParts {
-    if (!std.mem.startsWith(u8, source, "#!")) return .{ .line = null, .rest = source };
-    const newline_index = std.mem.indexOfScalar(u8, source, '\n') orelse {
-        return .{ .line = source, .rest = source[0..0] };
-    };
-    return .{
-        .line = source[0 .. newline_index + 1],
-        .rest = source[(newline_index + 1)..],
-    };
-}
-
-fn stripShebang(source: []const u8) []const u8 {
-    return splitShebang(source).rest;
 }
 
 fn replReadNeedsMoreInput(err: anytype, reader_index: usize, input: []const u8) bool {
@@ -1292,7 +1273,7 @@ test "stripShebang removes the first line when present" {
         \\#!/usr/bin/env zsh-lisp
         \\(+ 1 2)
     ;
-    const stripped = stripShebang(source);
+    const stripped = shebang.stripShebang(source);
     try std.testing.expectEqualStrings("(+ 1 2)", stripped);
 }
 

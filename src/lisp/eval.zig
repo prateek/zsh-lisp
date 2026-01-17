@@ -1,5 +1,6 @@
 const builtin_mod = @import("builtin");
 const std = @import("std");
+const shebang = @import("../shebang.zig");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
 const Lambda = @import("value.zig").Lambda;
@@ -52,6 +53,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "quote")) return evalQuote(allocator, items);
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
+    if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
@@ -100,6 +102,27 @@ fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 
 fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     return evalForms(allocator, env, items[1..]);
+}
+
+fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 2) return error.ExpectedArity;
+
+    const path = switch (items[1]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const max_bytes = 16 * 1024 * 1024;
+    const source = try std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+    defer allocator.free(source);
+
+    const forms = try @import("reader.zig").readAll(allocator, shebang.stripShebang(source));
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    return evalForms(allocator, rootEnv(env), forms);
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -1840,4 +1863,39 @@ test "exec supports :max-output-bytes for captured output" {
     const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
     try std.testing.expectEqual(bytes, stdout.len);
     try std.testing.expect(mapKeywordString(out.map, "out-b64") != null);
+}
+
+test "load evaluates a file (ignores shebang) and returns the last value" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "lib.zl",
+        .data =
+        \\#!/usr/bin/env zsh-lisp
+        \\(def! loaded 41)
+        \\(+ loaded 1)
+        \\
+        ,
+    });
+
+    const lib_path = try tmp.dir.realpathAlloc(allocator, "lib.zl");
+    defer allocator.free(lib_path);
+
+    const load_expr = try std.fmt.allocPrint(allocator, "(load \"{s}\")", .{lib_path});
+    defer allocator.free(load_expr);
+
+    var out = try evalOne(allocator, env, load_expr);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), out.integer);
+
+    var loaded = try evalOne(allocator, env, "loaded");
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 41), loaded.integer);
 }

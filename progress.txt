@@ -25,3 +25,4 @@
 2026-01-17 03:57 Add `--max-output-bytes` / `:max-output-bytes` to `exec` to control capture limits + tests
 2026-01-17 04:23 Add focused test runs via `run-tests {:filter ...}` + `zsh-lisp test --filter`
 2026-01-17 04:48 Add stdin support to `exec` (`--stdin`/`--stdin-b64`, `:stdin`/`:stdin-b64`) + tests
+2026-01-17 05:14 Add `(load "<path>")` special form to evaluate another file (ignores shebang) + tests
