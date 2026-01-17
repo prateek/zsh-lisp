@@ -38,3 +38,4 @@
 2026-01-17 09:36 Add `(require "...")` (load-once) + file-relative `load`/`require` resolution + tests
 2026-01-17 10:07 Add `zsh-lisp test --json` machine-readable JSON test summary output + tests
 2026-01-17 10:27 Add LSP diagnostics (`textDocument/publishDiagnostics`) for unbound symbols and unused locals (span-tracked reader + existing check)
+2026-01-17 10:58 Add LSP go-to-definition (`textDocument/definition`) for `def!`/`defmacro!`/`deftest` + `let*` + `fn*` params (namespace-aware) + tests

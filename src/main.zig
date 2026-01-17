@@ -23,7 +23,7 @@ const help =
     \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` with `$0` set to `zsh-lisp` (args start at `$1`).
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
-    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + diagnostics).
+    \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + diagnostics + go-to-definition).
     \\  - `fmt` prints formatted source to stdout.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
@@ -581,9 +581,15 @@ const LspPublishDiagnosticsParams = struct {
     diagnostics: []const LspDiagnostic,
 };
 
+const LspLocation = struct {
+    uri: []const u8,
+    range: LspRange,
+};
+
 const LspInitializeCapabilities = struct {
     textDocumentSync: u8 = 1,
     documentFormattingProvider: bool = true,
+    definitionProvider: bool = true,
 };
 
 const LspInitializeResult = struct {
@@ -661,6 +667,11 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/formatting")) {
                 try self.handleFormatting(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/definition")) {
+                try self.handleDefinition(id, params);
                 return null;
             }
 
@@ -855,6 +866,54 @@ const LspServer = struct {
         });
     }
 
+    fn handleDefinition(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const empty_locations: []const LspLocation = &[_]LspLocation{};
+
+        const p = params orelse return self.sendResponse(id, empty_locations);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, empty_locations);
+
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, empty_locations);
+
+        const pos_obj = jsonObjectField(p, "position") orelse return self.sendResponse(id, empty_locations);
+
+        const line = jsonU32Field(pos_obj, "line") orelse return self.sendResponse(id, empty_locations);
+        const character = jsonU32Field(pos_obj, "character") orelse return self.sendResponse(id, empty_locations);
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, empty_locations);
+
+        const cursor_pos: LspPosition = .{ .line = line, .character = character };
+        const cursor_byte_index = lspByteIndexFromPositionUtf16(source, cursor_pos) orelse return self.sendResponse(id, empty_locations);
+
+        const parts = shebang.splitShebang(source);
+        const base_offset = @intFromPtr(parts.rest.ptr) - @intFromPtr(source.ptr);
+        if (cursor_byte_index < base_offset) {
+            return self.sendResponse(id, empty_locations);
+        }
+
+        var parsed = zsh_lisp.lisp.readAllWithSourceMap(self.allocator, parts.rest) catch {
+            return self.sendResponse(id, empty_locations);
+        };
+        defer {
+            for (parsed.forms) |*form| form.deinit(self.allocator);
+            self.allocator.free(parsed.forms);
+            parsed.source_map.deinit(self.allocator);
+        }
+
+        const cursor = cursor_byte_index - base_offset;
+        const span = findDefinitionSpanAtCursor(self.allocator, parsed.forms, &parsed.source_map, cursor) catch {
+            return self.sendResponse(id, empty_locations);
+        } orelse return self.sendResponse(id, empty_locations);
+
+        const start_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.start);
+        const end_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.end);
+
+        const locations = [_]LspLocation{.{
+            .uri = uri,
+            .range = .{ .start = start_pos, .end = end_pos },
+        }};
+        return self.sendResponse(id, locations[0..]);
+    }
+
     fn publishEmptyDiagnostics(self: *LspServer, uri: []const u8) !void {
         const publish_method = "textDocument/publishDiagnostics";
         const empty: []const LspDiagnostic = &[_]LspDiagnostic{};
@@ -998,6 +1057,17 @@ fn jsonStringField(value: std.json.Value, key: []const u8) ?[]const u8 {
     };
 }
 
+fn jsonU32Field(value: std.json.Value, key: []const u8) ?u32 {
+    const field = jsonObjectField(value, key) orelse return null;
+    const int_value = switch (field) {
+        .integer => |i| i,
+        else => return null,
+    };
+    if (int_value < 0) return null;
+    if (int_value > std.math.maxInt(u32)) return null;
+    return @intCast(int_value);
+}
+
 fn lspDocEndPositionUtf16(text: []const u8) LspPosition {
     var line: u32 = 0;
     var character: u32 = 0;
@@ -1102,6 +1172,586 @@ fn lspPositionFromByteIndexUtf16(text: []const u8, byte_index: usize) LspPositio
     }
 
     return .{ .line = line, .character = character };
+}
+
+fn lspByteIndexFromPositionUtf16(text: []const u8, pos: LspPosition) ?usize {
+    var line: u32 = 0;
+    var i: usize = 0;
+
+    while (line < pos.line) : (line += 1) {
+        const nl = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse return null;
+        i = nl + 1;
+    }
+
+    var character: u32 = 0;
+    while (i < text.len) {
+        if (character >= pos.character) return i;
+        if (text[i] == '\n') return i;
+
+        const len_u3 = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            character += 1;
+            i += 1;
+            continue;
+        };
+        const len: usize = @intCast(len_u3);
+        if (i + len > text.len) return text.len;
+
+        const slice = text[i .. i + len];
+        const cp: u21 = switch (len) {
+            1 => slice[0],
+            2 => std.unicode.utf8Decode2(slice[0..2].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            3 => std.unicode.utf8Decode3(slice[0..3].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            4 => std.unicode.utf8Decode4(slice[0..4].*) catch {
+                character += 1;
+                i += 1;
+                continue;
+            },
+            else => unreachable,
+        };
+
+        const u16_len: u32 = @intCast(std.unicode.utf16CodepointSequenceLength(cp) catch 1);
+        if (character + u16_len > pos.character) return i;
+
+        character += u16_len;
+        i += len;
+    }
+
+    return i;
+}
+
+const DefinitionBinding = struct {
+    def_span: ?zsh_lisp.lisp.Span = null,
+};
+
+const DefinitionScope = struct {
+    allocator: std.mem.Allocator,
+    parent: ?*DefinitionScope,
+    bindings: std.StringHashMapUnmanaged(DefinitionBinding) = .empty,
+
+    fn init(allocator: std.mem.Allocator, parent: ?*DefinitionScope) DefinitionScope {
+        return .{ .allocator = allocator, .parent = parent };
+    }
+
+    fn deinit(self: *DefinitionScope) void {
+        self.bindings.deinit(self.allocator);
+        self.bindings = .empty;
+    }
+
+    fn root(self: *DefinitionScope) *DefinitionScope {
+        var current: *DefinitionScope = self;
+        while (current.parent) |p| current = p;
+        return current;
+    }
+
+    fn define(self: *DefinitionScope, name: []const u8, binding: DefinitionBinding) !void {
+        try self.bindings.put(self.allocator, name, binding);
+    }
+
+    fn lookup(self: *DefinitionScope, name: []const u8) ?DefinitionBinding {
+        var current: ?*DefinitionScope = self;
+        while (current) |scope| {
+            if (scope.bindings.get(name)) |binding| return binding;
+            current = scope.parent;
+        }
+        return null;
+    }
+
+    fn defineCore(self: *DefinitionScope) !void {
+        const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list" };
+        for (core) |name| {
+            try self.define(name, .{ .def_span = null });
+        }
+    }
+};
+
+const Promise = struct {
+    name: []const u8,
+    def_span: zsh_lisp.lisp.Span,
+};
+
+fn promiseIndex(promises: []const Promise, name: []const u8, realized: usize) ?usize {
+    const limit = @min(realized, promises.len);
+    var idx: usize = limit;
+    while (idx > 0) {
+        idx -= 1;
+        if (std.mem.eql(u8, promises[idx].name, name)) return idx;
+    }
+    return null;
+}
+
+fn spanForSlice(source_map: *const zsh_lisp.lisp.SourceMap, slice: []const u8) ?zsh_lisp.lisp.Span {
+    return source_map.get(.{ .ptr = @intFromPtr(slice.ptr), .len = slice.len });
+}
+
+fn cursorInSpan(cursor: usize, span: zsh_lisp.lisp.Span) bool {
+    return cursor >= span.start and cursor < span.end;
+}
+
+fn qualifiedNameOwned(
+    allocator: std.mem.Allocator,
+    owned_names: *std.array_list.Managed([]u8),
+    current_ns: ?[]const u8,
+    name: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
+    const ns = current_ns orelse return name;
+
+    const owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ns, name });
+    errdefer allocator.free(owned);
+    try owned_names.append(owned);
+    return owned;
+}
+
+fn qualifiedLookupAlloc(allocator: std.mem.Allocator, current_ns: ?[]const u8, name: []const u8) std.mem.Allocator.Error!?[]u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
+    const ns = current_ns orelse return null;
+    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ns, name });
+}
+
+fn resolveDefinitionSpan(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    promises: []const Promise,
+    realized: usize,
+    current_ns: ?[]const u8,
+    name: []const u8,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (promiseIndex(promises, name, realized)) |idx| return promises[idx].def_span;
+    if (scope.lookup(name)) |binding| return binding.def_span;
+
+    const qualified = try qualifiedLookupAlloc(allocator, current_ns, name) orelse return null;
+    defer allocator.free(qualified);
+
+    if (promiseIndex(promises, qualified, realized)) |idx| return promises[idx].def_span;
+    if (scope.lookup(qualified)) |binding| return binding.def_span;
+    return null;
+}
+
+fn findDefinitionSpanAtCursor(
+    allocator: std.mem.Allocator,
+    forms: []const zsh_lisp.lisp.Value,
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    cursor: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    var owned_names = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (owned_names.items) |buf| allocator.free(buf);
+        owned_names.deinit();
+    }
+
+    var promises = std.array_list.Managed(Promise).init(allocator);
+    defer promises.deinit();
+
+    var current_ns: ?[]const u8 = null;
+
+    var root_scope = DefinitionScope.init(allocator, null);
+    defer root_scope.deinit();
+    try root_scope.defineCore();
+
+    for (forms) |form| {
+        if (try findDefinitionInValue(
+            allocator,
+            &root_scope,
+            &owned_names,
+            &promises,
+            source_map,
+            &current_ns,
+            form,
+            cursor,
+            0,
+        )) |span| return span;
+    }
+
+    return null;
+}
+
+fn findDefinitionInValue(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    value: zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    switch (value) {
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => return null,
+        .symbol => |name| {
+            const span = spanForSlice(source_map, name) orelse return null;
+            if (!cursorInSpan(cursor, span)) return null;
+            return try resolveDefinitionSpan(allocator, scope, promises.items, realized, current_ns.*, name);
+        },
+        .list => |items| return findDefinitionInList(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized),
+        .vector => |items| {
+            for (items) |item| {
+                if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, item, cursor, realized)) |span| return span;
+            }
+            return null;
+        },
+        .map => |entries| {
+            for (entries) |entry| {
+                if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, entry.key, cursor, realized)) |span| return span;
+                if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, entry.value, cursor, realized)) |span| return span;
+            }
+            return null;
+        },
+        .set => |items| {
+            for (items) |item| {
+                if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, item, cursor, realized)) |span| return span;
+            }
+            return null;
+        },
+    }
+}
+
+fn findDefinitionInList(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len == 0) return null;
+
+    const head_sym = switch (items[0]) {
+        .symbol => |sym| sym,
+        else => null,
+    };
+
+    if (head_sym) |sym| {
+        if (std.mem.eql(u8, sym, "quote")) return null;
+        if (std.mem.eql(u8, sym, "if")) return findDefinitionInIf(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "do")) return findDefinitionInDo(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "ns")) return findDefinitionInNs(current_ns, items);
+        if (std.mem.eql(u8, sym, "load")) return findDefinitionInDo(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "require")) return findDefinitionInDo(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "def!")) return findDefinitionInDefLike(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "let*")) return findDefinitionInLet(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "fn*")) return findDefinitionInFn(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized, .delayed);
+        if (std.mem.eql(u8, sym, "defmacro!")) return findDefinitionInDefLike(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "deftest")) return findDefinitionInDeftest(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "macroexpand")) return findDefinitionInMacroexpand(allocator, scope, owned_names, promises, source_map, current_ns, items, cursor, realized);
+        if (std.mem.eql(u8, sym, "run-tests")) return null;
+    }
+
+    const op = items[0];
+    if (fnLiteralList(op)) |fn_items| {
+        if (try findDefinitionInFn(allocator, scope, owned_names, promises, source_map, current_ns, fn_items, cursor, realized, .immediate_call)) |span| return span;
+    } else {
+        if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, op, cursor, realized)) |span| return span;
+    }
+
+    for (items[1..]) |arg| {
+        if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, arg, cursor, realized)) |span| return span;
+    }
+
+    return null;
+}
+
+fn findDefinitionInDo(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    for (items[1..]) |form| {
+        if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, form, cursor, realized)) |span| return span;
+    }
+    return null;
+}
+
+fn findDefinitionInNs(current_ns: *?[]const u8, items: []const zsh_lisp.lisp.Value) ?zsh_lisp.lisp.Span {
+    if (items.len < 2) return null;
+    current_ns.* = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => null,
+    };
+    return null;
+}
+
+fn findDefinitionInMacroexpand(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len < 2) return null;
+    return findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[1], cursor, realized);
+}
+
+fn findDefinitionInDefLike(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len < 3) return null;
+
+    const raw_name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return null,
+    };
+
+    const def_span = spanForSlice(source_map, raw_name) orelse return null;
+    if (cursorInSpan(cursor, def_span)) return def_span;
+
+    const name = try qualifiedNameOwned(allocator, owned_names, current_ns.*, raw_name);
+
+    const previous_promises_len = promises.items.len;
+    try promises.append(.{ .name = name, .def_span = def_span });
+    defer promises.items = promises.items[0..previous_promises_len];
+
+    const value_span = try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[2], cursor, realized);
+    try scope.define(name, .{ .def_span = def_span });
+    return value_span;
+}
+
+fn findDefinitionInDeftest(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    _ = realized;
+    if (items.len < 3) return null;
+
+    const raw_name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return null,
+    };
+
+    const def_span = spanForSlice(source_map, raw_name) orelse return null;
+    if (cursorInSpan(cursor, def_span)) return def_span;
+
+    const name = try qualifiedNameOwned(allocator, owned_names, current_ns.*, raw_name);
+
+    const previous_promises_len = promises.items.len;
+    try promises.append(.{ .name = name, .def_span = def_span });
+    defer promises.items = promises.items[0..previous_promises_len];
+
+    var test_scope = DefinitionScope.init(allocator, scope);
+    defer test_scope.deinit();
+
+    const body_realized = promises.items.len;
+    const body_span = try findDefinitionInFnBody(allocator, &test_scope, owned_names, promises, source_map, current_ns, items[2..], cursor, body_realized);
+
+    try scope.root().define(name, .{ .def_span = def_span });
+    return body_span;
+}
+
+fn findDefinitionInLet(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len < 3) return null;
+
+    const bindings = switch (items[1]) {
+        .vector => |vec| vec,
+        else => return null,
+    };
+
+    var child = DefinitionScope.init(allocator, scope);
+    defer child.deinit();
+
+    var i: usize = 0;
+    while (i + 1 < bindings.len) : (i += 2) {
+        const raw_name = switch (bindings[i]) {
+            .symbol => |sym| sym,
+            else => continue,
+        };
+
+        const def_span = spanForSlice(source_map, raw_name) orelse continue;
+        if (cursorInSpan(cursor, def_span)) return def_span;
+
+        const previous_promises_len = promises.items.len;
+        try promises.append(.{ .name = raw_name, .def_span = def_span });
+        defer promises.items = promises.items[0..previous_promises_len];
+
+        if (try findDefinitionInValue(allocator, &child, owned_names, promises, source_map, current_ns, bindings[i + 1], cursor, realized)) |span| return span;
+
+        try child.define(raw_name, .{ .def_span = def_span });
+    }
+
+    for (items[2..]) |form| {
+        if (try findDefinitionInValue(allocator, &child, owned_names, promises, source_map, current_ns, form, cursor, realized)) |span| return span;
+    }
+
+    return null;
+}
+
+const FnBodyMode = enum { delayed, immediate_call };
+
+fn findDefinitionInFn(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+    mode: FnBodyMode,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len < 3) return null;
+
+    const params_vec = switch (items[1]) {
+        .vector => |vec| vec,
+        else => return null,
+    };
+
+    var fn_scope = DefinitionScope.init(allocator, scope);
+    defer fn_scope.deinit();
+
+    for (params_vec) |param| {
+        const name = switch (param) {
+            .symbol => |sym| sym,
+            else => continue,
+        };
+
+        const def_span = spanForSlice(source_map, name) orelse continue;
+        if (cursorInSpan(cursor, def_span)) return def_span;
+        try fn_scope.define(name, .{ .def_span = def_span });
+    }
+
+    const body_realized = switch (mode) {
+        .delayed => promises.items.len,
+        .immediate_call => realized,
+    };
+
+    return findDefinitionInFnBody(allocator, &fn_scope, owned_names, promises, source_map, current_ns, items[2..], cursor, body_realized);
+}
+
+fn findDefinitionInFnBody(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    body: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    for (body) |form| {
+        if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, form, cursor, realized)) |span| return span;
+    }
+    return null;
+}
+
+fn findDefinitionInIf(
+    allocator: std.mem.Allocator,
+    scope: *DefinitionScope,
+    owned_names: *std.array_list.Managed([]u8),
+    promises: *std.array_list.Managed(Promise),
+    source_map: *const zsh_lisp.lisp.SourceMap,
+    current_ns: *?[]const u8,
+    items: []const zsh_lisp.lisp.Value,
+    cursor: usize,
+    realized: usize,
+) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
+    if (items.len < 2) return null;
+
+    const cond = items[1];
+    if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, cond, cursor, realized)) |span| return span;
+
+    const truthy = ifCondTruthiness(cond) orelse {
+        if (items.len >= 3) {
+            if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[2], cursor, realized)) |span| return span;
+        }
+        if (items.len >= 4) {
+            if (try findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[3], cursor, realized)) |span| return span;
+        }
+        return null;
+    };
+
+    if (truthy) {
+        if (items.len >= 3) return findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[2], cursor, realized);
+        return null;
+    }
+
+    if (items.len >= 4) return findDefinitionInValue(allocator, scope, owned_names, promises, source_map, current_ns, items[3], cursor, realized);
+    return null;
+}
+
+fn fnLiteralList(value: zsh_lisp.lisp.Value) ?[]const zsh_lisp.lisp.Value {
+    const items = switch (value) {
+        .list => |list_items| list_items,
+        else => return null,
+    };
+    if (items.len == 0) return null;
+    return switch (items[0]) {
+        .symbol => |sym| if (std.mem.eql(u8, sym, "fn*")) items else null,
+        else => null,
+    };
+}
+
+fn isFalseyValue(value: zsh_lisp.lisp.Value) bool {
+    return switch (value) {
+        .nil => true,
+        .boolean => |b| !b,
+        else => false,
+    };
+}
+
+fn ifCondTruthiness(value: zsh_lisp.lisp.Value) ?bool {
+    return switch (value) {
+        .nil => false,
+        .boolean => |b| b,
+        .integer, .float, .string, .keyword, .vector, .map, .set => true,
+        .symbol => null,
+        .list => |items| {
+            if (items.len != 2) return null;
+            const head = switch (items[0]) {
+                .symbol => |sym| sym,
+                else => return null,
+            };
+            if (!std.mem.eql(u8, head, "quote")) return null;
+            return !isFalseyValue(items[1]);
+        },
+        .builtin, .lambda, .macro => true,
+    };
 }
 
 const init_readme =
@@ -2213,6 +2863,120 @@ test "lspPositionFromByteIndexUtf16 matches lspDocEndPositionUtf16 for prefixes"
         const text = "a\n😀";
         const prefix_len = "a\n".len;
         try std.testing.expectEqual(lspDocEndPositionUtf16(text[0..prefix_len]), lspPositionFromByteIndexUtf16(text, prefix_len));
+    }
+}
+
+test "lspByteIndexFromPositionUtf16 reverses lspPositionFromByteIndexUtf16" {
+    const text = "a😀b\nc";
+    var i: usize = 0;
+    while (i <= text.len) {
+        const pos = lspPositionFromByteIndexUtf16(text, i);
+        const back = lspByteIndexFromPositionUtf16(text, pos) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(i, back);
+        const seq_len: usize = blk: {
+            if (i == text.len) break :blk 1;
+            const len_u3 = std.unicode.utf8ByteSequenceLength(text[i]) catch break :blk 1;
+            break :blk @intCast(len_u3);
+        };
+        i += seq_len;
+    }
+
+    {
+        const pos: LspPosition = .{ .line = 0, .character = 100 };
+        const clamped = lspByteIndexFromPositionUtf16("hi\n", pos) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(usize, 2), clamped);
+    }
+}
+
+test "findDefinitionSpanAtCursor resolves let* and def! bindings" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(do
+        \\  (def! f (fn* [] f))
+        \\  (let* [x 1]
+        \\    (+ x f)))
+    ;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, source);
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const usage_f = std.mem.indexOfPos(u8, source, 0, "(+ x f") orelse return error.TestExpectedEqual;
+    const cursor_f = usage_f + "(+ x ".len;
+    const def_span_f = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_f)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("f", source[def_span_f.start..def_span_f.end]);
+
+    const usage_x = std.mem.indexOfPos(u8, source, 0, "(+ x f") orelse return error.TestExpectedEqual;
+    const cursor_x = usage_x + "(+ ".len;
+    const def_span_x = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_x)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("x", source[def_span_x.start..def_span_x.end]);
+}
+
+test "findDefinitionSpanAtCursor follows namespaces" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(ns foo)
+        \\(def! a 1)
+        \\(+ a 1)
+        \\foo/a
+    ;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, source);
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const usage_a = std.mem.indexOfPos(u8, source, 0, "(+ a 1)") orelse return error.TestExpectedEqual;
+    const cursor_a = usage_a + "(+ ".len;
+    const def_span_a = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_a)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("a", source[def_span_a.start..def_span_a.end]);
+
+    const usage_qualified = std.mem.indexOfPos(u8, source, 0, "foo/a") orelse return error.TestExpectedEqual;
+    const cursor_qualified = usage_qualified + "foo/".len;
+    const def_span_qualified = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_qualified)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("a", source[def_span_qualified.start..def_span_qualified.end]);
+}
+
+test "findDefinitionSpanAtCursor matches promised visibility rules" {
+    const allocator = std.testing.allocator;
+
+    {
+        const source = "(let* [x x] x)";
+        var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, source);
+        defer {
+            for (parsed.forms) |*form| form.deinit(allocator);
+            allocator.free(parsed.forms);
+            parsed.source_map.deinit(allocator);
+        }
+
+        const init_x = std.mem.indexOfPos(u8, source, 0, "[x x]") orelse return error.TestExpectedEqual;
+        const cursor_init = init_x + "[x ".len;
+        try std.testing.expectEqual(@as(?zsh_lisp.lisp.Span, null), try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_init));
+
+        const body_x = std.mem.lastIndexOfScalar(u8, source, 'x') orelse return error.TestExpectedEqual;
+        const cursor_body = body_x;
+        const body_span = (try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, cursor_body)) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("x", source[body_span.start..body_span.end]);
+    }
+
+    {
+        const source = "(def! f ((fn* [] f)))";
+        var parsed = try zsh_lisp.lisp.readAllWithSourceMap(allocator, source);
+        defer {
+            for (parsed.forms) |*form| form.deinit(allocator);
+            allocator.free(parsed.forms);
+            parsed.source_map.deinit(allocator);
+        }
+
+        const inner_f = std.mem.lastIndexOfScalar(u8, source, 'f') orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(?zsh_lisp.lisp.Span, null), try findDefinitionSpanAtCursor(allocator, parsed.forms, &parsed.source_map, inner_f));
     }
 }
 
