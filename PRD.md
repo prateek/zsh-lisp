@@ -85,6 +85,7 @@ Must:
 - Modules/namespaces (a stable import story).
 - Status (prototype, 2026-01-17): Add `(ns <name>)` for basic namespaces; `def!`/`defmacro!`/`deftest` define `<ns>/<sym>` by default, and unqualified symbol lookup falls back to the current namespace.
 - Status (prototype, 2026-01-17): Add `(load "<path>")` to evaluate another file in the root environment (leading shebang line is ignored).
+- Status (prototype, 2026-01-17): Add `(require "<path>")` to load a file at most once (canonicalizes paths); `load`/`require` resolve relative paths against the current file directory when available.
 - Ergonomic error model (stack traces, source spans, causal chains).
 - Status (prototype, 2026-01-17): REPL and script mode print friendlier error messages for common failures (unbound symbols, wrong arity, exec non-zero exits, and output exceeding `:max-output-bytes`).
 

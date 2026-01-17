@@ -9,6 +9,9 @@ const Value = @import("value.zig").Value;
 
 const test_registry_name = "__zsh_lisp_tests__";
 const namespace_binding_name = "__zsh_lisp_ns__";
+const load_dir_binding_name = "__zsh_lisp_load_dir__";
+const require_set_binding_name = "__zsh_lisp_required__";
+const max_load_bytes = 16 * 1024 * 1024;
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
@@ -25,6 +28,15 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("list", .{ .builtin = builtinList });
 
     return env;
+}
+
+pub fn setLoadDirFromPath(allocator: std.mem.Allocator, env: *Env, path: []const u8) anyerror!void {
+    const root = rootEnv(env);
+    const abs_path = try std.fs.cwd().realpathAlloc(allocator, path);
+    defer allocator.free(abs_path);
+
+    const dir = std.fs.path.dirname(abs_path) orelse return error.InvalidPath;
+    try setLoadDirOwned(allocator, root, dir);
 }
 
 pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value {
@@ -59,6 +71,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "ns")) return evalNs(allocator, env, items);
     if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
+    if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
@@ -140,8 +153,22 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     defer prev_ns.deinit(allocator);
     errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
 
-    const max_bytes = 16 * 1024 * 1024;
-    const source = try std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+    var prev_load_dir: Value = .nil;
+    var had_prev_load_dir = false;
+    if (root.get(load_dir_binding_name)) |dir_value| {
+        prev_load_dir = try dir_value.clone(allocator);
+        had_prev_load_dir = true;
+    }
+    defer prev_load_dir.deinit(allocator);
+    errdefer restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
+
+    const resolved_path = try resolveLoadPathAlloc(allocator, root, path);
+    defer allocator.free(resolved_path);
+
+    const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
+    try setLoadDirOwned(allocator, root, resolved_dir);
+
+    const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
     defer allocator.free(source);
 
     const forms = try @import("reader.zig").readAll(allocator, shebang.stripShebang(source));
@@ -154,8 +181,81 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     errdefer out.deinit(allocator);
 
     try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+    try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
 
     return out;
+}
+
+fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 2) return errors.failExpectedArity("require", 1, 1, items.len - 1);
+
+    const path = switch (items[1]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const root = rootEnv(env);
+    const resolved_path = try resolveLoadPathAlloc(allocator, root, path);
+    defer allocator.free(resolved_path);
+
+    if (isAlreadyRequired(root, resolved_path)) return .nil;
+
+    const existing_require_set = root.get(require_set_binding_name);
+
+    var prev_require_set: Value = .nil;
+    var had_prev_require_set = false;
+    if (existing_require_set) |v| {
+        prev_require_set = try v.clone(allocator);
+        had_prev_require_set = true;
+    }
+    defer prev_require_set.deinit(allocator);
+
+    var did_update_require_set = false;
+    errdefer if (did_update_require_set) restoreRequireSetAfterFailureBestEffort(root, had_prev_require_set, &prev_require_set);
+
+    {
+        const updated_set = try appendStringToSetValueAlloc(allocator, existing_require_set, resolved_path);
+        try root.setOwned(require_set_binding_name, updated_set);
+        did_update_require_set = true;
+    }
+
+    var prev_ns: Value = .nil;
+    var had_prev_ns = false;
+    if (root.get(namespace_binding_name)) |ns_value| {
+        prev_ns = try ns_value.clone(allocator);
+        had_prev_ns = true;
+    }
+    defer prev_ns.deinit(allocator);
+    errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
+
+    var prev_load_dir: Value = .nil;
+    var had_prev_load_dir = false;
+    if (root.get(load_dir_binding_name)) |dir_value| {
+        prev_load_dir = try dir_value.clone(allocator);
+        had_prev_load_dir = true;
+    }
+    defer prev_load_dir.deinit(allocator);
+    errdefer restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
+
+    const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
+    try setLoadDirOwned(allocator, root, resolved_dir);
+
+    const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
+    defer allocator.free(source);
+
+    const forms = try @import("reader.zig").readAll(allocator, shebang.stripShebang(source));
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    var out = try evalForms(allocator, root, forms);
+    defer out.deinit(allocator);
+
+    try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+    try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
+
+    return .nil;
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -459,6 +559,15 @@ fn currentNamespace(env: *Env) ?[]const u8 {
     };
 }
 
+fn currentLoadDir(root: *Env) ?[]const u8 {
+    const value = root.get(load_dir_binding_name) orelse return null;
+    return switch (value) {
+        .nil => null,
+        .string => |s| s,
+        else => null,
+    };
+}
+
 fn qualifiedNameAlloc(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?[]u8 {
     if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
     const ns = currentNamespace(env) orelse return null;
@@ -509,6 +618,120 @@ fn restoreNamespaceAfterLoadBestEffort(
     }
 }
 
+fn restoreLoadDirAfterLoad(
+    allocator: std.mem.Allocator,
+    root: *Env,
+    had_prev_load_dir: bool,
+    prev_load_dir: *Value,
+) anyerror!void {
+    _ = allocator;
+    if (had_prev_load_dir) {
+        try root.setOwned(load_dir_binding_name, prev_load_dir.*);
+        prev_load_dir.* = .nil;
+        return;
+    }
+
+    if (root.get(load_dir_binding_name) != null) {
+        try root.setOwned(load_dir_binding_name, .nil);
+    }
+}
+
+fn restoreLoadDirAfterLoadBestEffort(
+    allocator: std.mem.Allocator,
+    root: *Env,
+    had_prev_load_dir: bool,
+    prev_load_dir: Value,
+) void {
+    if (had_prev_load_dir) {
+        var restored = prev_load_dir.clone(allocator) catch return;
+        root.setOwned(load_dir_binding_name, restored) catch {
+            restored.deinit(allocator);
+        };
+        return;
+    }
+
+    if (root.get(load_dir_binding_name) != null) {
+        root.setOwned(load_dir_binding_name, .nil) catch {};
+    }
+}
+
+fn restoreRequireSetAfterFailureBestEffort(
+    root: *Env,
+    had_prev_require_set: bool,
+    prev_require_set: *Value,
+) void {
+    if (had_prev_require_set) {
+        root.setOwned(require_set_binding_name, prev_require_set.*) catch return;
+        prev_require_set.* = .nil;
+        return;
+    }
+
+    if (root.get(require_set_binding_name) != null) {
+        root.setOwned(require_set_binding_name, .nil) catch {};
+    }
+}
+
+fn setLoadDirOwned(allocator: std.mem.Allocator, root: *Env, dir: []const u8) anyerror!void {
+    const owned = try allocator.dupe(u8, dir);
+    errdefer allocator.free(owned);
+    try root.setOwned(load_dir_binding_name, .{ .string = owned });
+}
+
+fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const u8) anyerror![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        return std.fs.cwd().realpathAlloc(allocator, path);
+    }
+
+    const base_dir = currentLoadDir(root);
+    if (base_dir) |dir| {
+        const joined = try std.fs.path.join(allocator, &[_][]const u8{ dir, path });
+        defer allocator.free(joined);
+        return std.fs.cwd().realpathAlloc(allocator, joined);
+    }
+
+    return std.fs.cwd().realpathAlloc(allocator, path);
+}
+
+fn isAlreadyRequired(root: *Env, resolved_path: []const u8) bool {
+    const value = root.get(require_set_binding_name) orelse return false;
+    const items = switch (value) {
+        .set => |set_items| set_items,
+        else => return false,
+    };
+
+    for (items) |item| {
+        const s = switch (item) {
+            .string => |str| str,
+            else => continue,
+        };
+        if (std.mem.eql(u8, s, resolved_path)) return true;
+    }
+    return false;
+}
+
+fn appendStringToSetValueAlloc(allocator: std.mem.Allocator, prev: ?Value, item: []const u8) anyerror!Value {
+    const prev_items: []const Value = if (prev) |v| switch (v) {
+        .set => |set_items| set_items,
+        else => &[_]Value{},
+    } else &[_]Value{};
+
+    const out = try allocator.alloc(Value, prev_items.len + 1);
+    var i: usize = 0;
+    errdefer {
+        for (out[0..i]) |*v| v.deinit(allocator);
+        allocator.free(out);
+    }
+
+    for (prev_items) |v| {
+        out[i] = try v.clone(allocator);
+        i += 1;
+    }
+    out[i] = .{ .string = try allocator.dupe(u8, item) };
+    i += 1;
+
+    return .{ .set = out };
+}
+
 fn sliceContainsValue(haystack: []const Value, needle: Value) bool {
     for (haystack) |item| {
         if (Value.eql(item, needle)) return true;
@@ -529,6 +752,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "do") or
         isSymbol(value, "ns") or
         isSymbol(value, "load") or
+        isSymbol(value, "require") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
         isSymbol(value, "defmacro!") or
@@ -1442,7 +1666,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     const argvs = try allocator.alloc(PipeArgv, stage_count);
     var argvs_built: usize = 0;
-    errdefer {
+    defer {
         for (argvs[0..argvs_built]) |owned| allocator.free(owned.argv);
         allocator.free(argvs);
     }
@@ -3465,4 +3689,97 @@ test "load restores the previous namespace on error" {
     defer out.deinit(allocator);
 
     try std.testing.expect(false);
+}
+
+test "load resolves relative paths against __zsh_lisp_load_dir__ and restores it" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("a");
+    try tmp.dir.makePath("b");
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "a/nested.zl",
+        .data =
+        \\42
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "a/lib.zl",
+        .data =
+        \\(load "nested.zl")
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(.{
+        .sub_path = "b/main.zl",
+        .data =
+        \\nil
+        \\
+        ,
+    });
+
+    const main_path = try tmp.dir.realpathAlloc(allocator, "b/main.zl");
+    defer allocator.free(main_path);
+    const main_dir = std.fs.path.dirname(main_path) orelse return error.InvalidPath;
+
+    try setLoadDirOwned(allocator, rootEnv(env), main_dir);
+
+    var out = try evalOne(allocator, env, "(load \"../a/lib.zl\")");
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), out.integer);
+
+    var load_dir = try evalOne(allocator, env, "__zsh_lisp_load_dir__");
+    defer load_dir.deinit(allocator);
+    try std.testing.expectEqualStrings(main_dir, load_dir.string);
+}
+
+test "require loads a file once (canonicalizes paths)" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const marker_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "marker.txt" });
+    defer allocator.free(marker_path);
+    try tmp.dir.writeFile(.{ .sub_path = "marker.txt", .data = "" });
+
+    const lib_source = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:stdout {{:file \"{s}\" :append true}}}} \"/bin/echo\" \"loaded\")\n",
+        .{marker_path},
+    );
+    defer allocator.free(lib_source);
+    try tmp.dir.writeFile(.{ .sub_path = "lib.zl", .data = lib_source });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(require \"lib.zl\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "(require \"./lib.zl\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "marker.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("loaded\n", contents);
 }

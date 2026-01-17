@@ -325,7 +325,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    runProgram(allocator, shebang.stripShebang(source), stdout) catch |err| {
+    runProgram(allocator, shebang.stripShebang(source), path, stdout) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -421,6 +421,11 @@ fn runTest(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
+
+    zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path_slice) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
 
     const forms = zsh_lisp.lisp.readAll(allocator, shebang.stripShebang(source)) catch |err| {
         writeReplError(stderr, err);
@@ -1123,9 +1128,13 @@ fn makeRunTestsForm(allocator: std.mem.Allocator, filter: ?[]const u8) !zsh_lisp
     return .{ .list = items };
 }
 
-fn runProgram(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
+fn runProgram(allocator: std.mem.Allocator, source: []const u8, source_path: ?[]const u8, stdout: anytype) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
+
+    if (source_path) |path| {
+        try zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path);
+    }
 
     const forms = try zsh_lisp.lisp.readAll(allocator, source);
     defer {
@@ -1863,7 +1872,7 @@ test "runProgram evaluates forms and prints results" {
     var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
 
-    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", out.writer());
+    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, out.writer());
     try std.testing.expectEqualStrings("3\n7\n", out.items);
 }
 

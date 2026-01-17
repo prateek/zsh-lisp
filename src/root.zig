@@ -230,3 +230,95 @@ test "exec sets env var" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "ZSH_LISP_TEST_FOO=bar\n"));
 }
+
+fn evalOne(allocator: std.mem.Allocator, env: *lisp.Env, source: []const u8) !lisp.Value {
+    const forms = try lisp.readAll(allocator, source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    var last: lisp.Value = .nil;
+    errdefer last.deinit(allocator);
+
+    for (forms) |form| {
+        const next = try lisp.eval(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
+    }
+
+    return last;
+}
+
+test "load resolves relative paths against __zsh_lisp_load_dir__" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("a");
+    try tmp.dir.makePath("b");
+
+    try tmp.dir.writeFile(.{ .sub_path = "a/nested.zl", .data = "42\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "a/lib.zl", .data = "(load \"nested.zl\")\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "b/main.zl", .data = "nil\n" });
+
+    const main_path = try tmp.dir.realpathAlloc(allocator, "b/main.zl");
+    defer allocator.free(main_path);
+    try lisp.setLoadDirFromPath(allocator, env, main_path);
+
+    var out = try evalOne(allocator, env, "(load \"../a/lib.zl\")");
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), out.integer);
+}
+
+test "require loads a file once and returns nil" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "nil\n" });
+    const main_path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(main_path);
+    try lisp.setLoadDirFromPath(allocator, env, main_path);
+
+    const marker_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "marker.txt" });
+    defer allocator.free(marker_path);
+    try tmp.dir.writeFile(.{ .sub_path = "marker.txt", .data = "" });
+
+    const lib_source = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:stdout {{:file \"{s}\" :append true}}}} \"/bin/echo\" \"loaded\")\n",
+        .{marker_path},
+    );
+    defer allocator.free(lib_source);
+    try tmp.dir.writeFile(.{ .sub_path = "lib.zl", .data = lib_source });
+
+    {
+        var out = try evalOne(allocator, env, "(require \"lib.zl\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(require \"./lib.zl\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "marker.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("loaded\n", contents);
+}

@@ -24,6 +24,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Lisp can run zsh commandlines: `(exec {:shell true} "echo hello | sed 's/hello/world/'")`
 - `exec` capture is capped by default; override with `zig build run -- exec --max-output-bytes 2000000 -- <cmd> ...` or `(exec {:max-output-bytes 2000000} <cmd> ...)`.
 - Run a Lisp script: `zig build run -- run <file>` (shebang `#!...` line is ignored)
+- File-relative loading: `load`/`require` resolve relative paths against the current script/test file’s directory (and nested `load`/`require` update it while evaluating the loaded file).
 - Run Lisp tests: `zig build run -- test <file>`
 - Focus Lisp tests: `zig build run -- test <file> --filter <substring>`
 - Formatter prints to stdout; for in-place formatting: `zsh-lisp fmt <file> > <file>.tmp && mv <file>.tmp <file>` (don’t redirect to the same file).
