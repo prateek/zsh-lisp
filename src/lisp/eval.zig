@@ -46,6 +46,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("*", .{ .builtin = builtinMul });
     try env.set("/", .{ .builtin = builtinDiv });
     try env.set("=", .{ .builtin = builtinEql });
+    try env.set("str", .{ .builtin = builtinStr });
+    try env.set("pr-str", .{ .builtin = builtinPrStr });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("is", .{ .builtin = builtinIs });
@@ -1492,6 +1494,35 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     }
 
     return .{ .boolean = true };
+}
+
+fn builtinStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    const writer = out.writer();
+    for (args) |arg| {
+        switch (arg) {
+            .nil => {},
+            .string => |buf| try writer.writeAll(buf),
+            else => try printer.writeValue(writer, arg),
+        }
+    }
+
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    const writer = out.writer();
+    for (args, 0..) |arg, i| {
+        if (i > 0) try writer.writeByte(' ');
+        try printer.writeValue(writer, arg);
+    }
+
+    return .{ .string = try out.toOwnedSlice() };
 }
 
 const ExecFileRedirect = struct {
@@ -4009,6 +4040,42 @@ test "initCoreEnv defines *args* as empty vector" {
     defer out.deinit(allocator);
     try std.testing.expect(std.meta.activeTag(out) == .vector);
     try std.testing.expectEqual(@as(usize, 0), out.vector.len);
+}
+
+test "str concatenates values into a string" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(str)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(str nil \"a\" 1 'b)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("a1b", out.string);
+    }
+}
+
+test "pr-str renders values into a string" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
 }
 
 test "eval supports set literals" {

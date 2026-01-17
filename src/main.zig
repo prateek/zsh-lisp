@@ -2247,6 +2247,8 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "*")) return "`*` — multiply numbers.";
     if (std.mem.eql(u8, name, "/")) return "`/` — divide numbers.";
     if (std.mem.eql(u8, name, "=")) return "`=` — structural equality.";
+    if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
+    if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
 
     if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
     if (std.mem.eql(u8, name, "is")) return "`is` — assertion for tests.";
@@ -2677,7 +2679,7 @@ fn addStaticCompletionCandidates(
     allocator: std.mem.Allocator,
     candidates: *std.StringHashMapUnmanaged(void),
 ) std.mem.Allocator.Error!void {
-    const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list", "*args*" };
+    const core = [_][]const u8{ "+", "-", "*", "/", "=", "str", "pr-str", "exec", "pipe", "is", "list", "*args*" };
     for (core) |name| try completionCandidatesAdd(allocator, candidates, name);
 
     const special = [_][]const u8{
@@ -2868,7 +2870,7 @@ const DefinitionScope = struct {
     }
 
     fn defineCore(self: *DefinitionScope) !void {
-        const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list" };
+        const core = [_][]const u8{ "+", "-", "*", "/", "=", "str", "pr-str", "exec", "pipe", "is", "list" };
         for (core) |name| {
             try self.define(name, .{ .def_span = null });
         }

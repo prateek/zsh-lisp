@@ -94,6 +94,7 @@ Must:
 Should:
 - Persistent/immutable data structures by default.
 - A small, principled stdlib (collections, strings, paths, time, concurrency primitives).
+- Status (prototype, 2026-01-17): Add `str` and `pr-str` for basic string concatenation and value stringification.
 - Deterministic printing/serialization for stable tests and tooling.
 
 ### 8.2 Shell integration (zsh-first)

@@ -608,7 +608,7 @@ const Scope = struct {
     }
 
     fn defineCore(self: *Scope) !void {
-        const core = [_][]const u8{ "+", "-", "*", "/", "=", "exec", "pipe", "is", "list", "*args*" };
+        const core = [_][]const u8{ "+", "-", "*", "/", "=", "str", "pr-str", "exec", "pipe", "is", "list", "*args*" };
         for (core) |name| try self.define(name, .{});
     }
 };
@@ -633,6 +633,20 @@ test "checkForms reports unbound symbol" {
 test "checkForms ignores quoted forms" {
     const allocator = std.testing.allocator;
     const forms = try readAll(allocator, "(quote (foo bar))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms treats str and pr-str as core symbols" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(do (str \"a\" 1) (pr-str \"a\" 1))");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
