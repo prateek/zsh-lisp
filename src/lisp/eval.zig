@@ -555,10 +555,26 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     const max_output_bytes: usize = 1024 * 1024;
     if (args.len == 0) return error.ExpectedArity;
 
-    const argv = try allocator.alloc([]const u8, args.len);
+    var cwd: ?[]const u8 = null;
+
+    var env_map: std.process.EnvMap = undefined;
+    var has_env_map = false;
+    defer if (has_env_map) env_map.deinit();
+
+    var cmd_args: []const Value = args;
+    switch (args[0]) {
+        .map => |options| {
+            cmd_args = args[1..];
+            if (cmd_args.len == 0) return error.ExpectedArity;
+            try applyExecOptions(allocator, options, &cwd, &env_map, &has_env_map);
+        },
+        else => {},
+    }
+
+    const argv = try allocator.alloc([]const u8, cmd_args.len);
     defer allocator.free(argv);
 
-    for (args, 0..) |arg, i| {
+    for (cmd_args, 0..) |arg, i| {
         argv[i] = switch (arg) {
             .string => |s| s,
             else => return error.ExpectedString,
@@ -569,6 +585,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     const run_result = try std.process.Child.run(.{
         .allocator = allocator,
         .argv = argv,
+        .cwd = cwd,
+        .env_map = if (has_env_map) &env_map else null,
         .max_output_bytes = max_output_bytes,
     });
 
@@ -652,6 +670,63 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (stderr_needs_free) allocator.free(stderr_bytes);
 
     return .{ .map = entries };
+}
+
+fn applyExecOptions(
+    allocator: std.mem.Allocator,
+    options: []const MapEntry,
+    cwd: *?[]const u8,
+    env_map: *std.process.EnvMap,
+    has_env_map: *bool,
+) anyerror!void {
+    for (options) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => return error.ExpectedKeyword,
+        };
+
+        if (std.mem.eql(u8, key, "cwd")) {
+            cwd.* = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "env")) {
+            const env_entries = switch (entry.value) {
+                .map => |entries| entries,
+                else => return error.ExpectedMap,
+            };
+
+            if (!has_env_map.*) {
+                env_map.* = try std.process.getEnvMap(allocator);
+                has_env_map.* = true;
+            }
+
+            for (env_entries) |env_entry| {
+                const env_key = try envKeySlice(env_entry.key);
+                const env_value = switch (env_entry.value) {
+                    .string => |s| s,
+                    else => return error.ExpectedString,
+                };
+                try env_map.put(env_key, env_value);
+            }
+
+            continue;
+        }
+
+        return error.UnknownOption;
+    }
+}
+
+fn envKeySlice(value: Value) anyerror![]const u8 {
+    return switch (value) {
+        .string => |s| s,
+        .keyword => |kw| kw,
+        .symbol => |sym| sym,
+        else => error.ExpectedString,
+    };
 }
 
 fn execExitValue(term: std.process.Child.Term) Value {
@@ -1189,4 +1264,47 @@ test "exec returns base64 for non-utf8 stdout" {
 
     try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
     try std.testing.expectEqualStrings("/w==", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "exec supports :cwd option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+
+    const expected = try std.fmt.allocPrint(allocator, "{s}\n", .{cwd_abs});
+    defer allocator.free(expected);
+
+    const input = try std.fmt.allocPrint(allocator, "(exec {{:cwd \"{s}\"}} \"/usr/bin/env\" \"pwd\")", .{cwd_abs});
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings(expected, mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "exec supports :env option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:env {:ZSH_LISP_TEST_FOO \"bar\"}} \"/usr/bin/env\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout, 1, "ZSH_LISP_TEST_FOO=bar\n"));
 }

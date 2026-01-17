@@ -11,3 +11,4 @@
 2026-01-16 19:00 Add `zsh-lisp check <file>` (unbound symbol linter) + tests
 2026-01-16 19:16 Add `zsh-lisp exec` options: `--cwd` and `--env` + tests
 2026-01-16 19:33 Add Lisp builtin `exec` to run external commands (structured result map) + tests
+2026-01-17 00:50 Add `:cwd`/`:env` options to Lisp builtin `exec` + tests

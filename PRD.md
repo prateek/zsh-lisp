@@ -1,7 +1,7 @@
 # PRD: zsh-lisp (working name)
 
 Status: Draft  
-Last updated: 2026-01-16  
+Last updated: 2026-01-17  
 
 ## 1) Summary
 
@@ -93,7 +93,7 @@ Must:
 - Execute external commands with structured results:
   - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
   - Status (prototype, 2026-01-16): `zsh-lisp exec -- <cmd> [args...]` runs a command and prints JSON with exit/signal, duration, and captured stdout/stderr.
-  - Status (prototype, 2026-01-16): Lisp builtin `(exec <cmd> <args...>)` runs a command and returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
+  - Status (prototype, 2026-01-17): Lisp builtin `(exec [<opts-map>] <cmd> <args...>)` runs a command and returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
@@ -101,6 +101,7 @@ Must:
 - Redirection and file descriptor control.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
+  - Status (prototype, 2026-01-17): Lisp builtin `(exec {:cwd <dir> :env <map>} ...)` supports `:cwd` and `:env` overrides.
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
 - A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
 
