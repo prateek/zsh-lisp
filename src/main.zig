@@ -23,7 +23,7 @@ const help =
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `fmt` prints formatted source to stdout.
-    \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`.
+    \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\
 ;
 
@@ -497,6 +497,63 @@ const init_tests_basic =
     \\
 ;
 
+const init_gitignore =
+    \\# zsh-lisp
+    \\*.zl.tmp
+    \\*.tmp
+    \\.DS_Store
+    \\.zig-cache/
+    \\zig-out/
+    \\
+;
+
+const init_ci_yml =
+    \\name: CI
+    \\
+    \\on: [push, pull_request]
+    \\
+    \\jobs:
+    \\  test:
+    \\    runs-on: ubuntu-latest
+    \\
+    \\    steps:
+    \\      - name: Checkout
+    \\        uses: actions/checkout@v4
+    \\
+    \\      - name: Install zsh
+    \\        run: sudo apt-get update && sudo apt-get install -y zsh
+    \\
+    \\      - name: Check for zsh-lisp
+    \\        id: zsh_lisp
+    \\        run: |
+    \\          if command -v zsh-lisp >/dev/null 2>&1; then
+    \\            echo "available=true" >> "$GITHUB_OUTPUT"
+    \\          else
+    \\            echo "::notice::zsh-lisp is not installed; skipping fmt/check/test."
+    \\            echo "::notice::Install zsh-lisp on the runner to enable this workflow."
+    \\            echo "available=false" >> "$GITHUB_OUTPUT"
+    \\          fi
+    \\
+    \\      - name: Format check
+    \\        if: steps.zsh_lisp.outputs.available == 'true'
+    \\        run: |
+    \\          zsh-lisp fmt main.zl > main.zl.fmt
+    \\          diff -u main.zl main.zl.fmt
+    \\          zsh-lisp fmt tests/basic.zl > tests/basic.zl.fmt
+    \\          diff -u tests/basic.zl tests/basic.zl.fmt
+    \\
+    \\      - name: Lint
+    \\        if: steps.zsh_lisp.outputs.available == 'true'
+    \\        run: |
+    \\          zsh-lisp check main.zl
+    \\          zsh-lisp check tests/basic.zl
+    \\
+    \\      - name: Test
+    \\        if: steps.zsh_lisp.outputs.available == 'true'
+    \\        run: zsh-lisp test tests/basic.zl
+    \\
+;
+
 fn runInit(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     _ = allocator;
 
@@ -545,7 +602,15 @@ fn initProject(dir: std.fs.Dir) !void {
     try initProjectPreflight(dir);
 
     try writeFileExclusive(dir, "README.md", init_readme);
+    try writeFileExclusive(dir, ".gitignore", init_gitignore);
     try writeFileExclusive(dir, "main.zl", init_main);
+
+    try dir.makePath(".github/workflows");
+    var github_dir = try dir.openDir(".github", .{ .no_follow = true });
+    defer github_dir.close();
+    var workflows_dir = try github_dir.openDir("workflows", .{ .no_follow = true });
+    defer workflows_dir.close();
+    try writeFileExclusive(workflows_dir, "ci.yml", init_ci_yml);
 
     try dir.makePath("tests");
     var tests_dir = try dir.openDir("tests", .{ .no_follow = true });
@@ -556,16 +621,42 @@ fn initProject(dir: std.fs.Dir) !void {
 fn initProjectPreflight(dir: std.fs.Dir) !void {
     try requirePathAbsent(dir, "README.md");
     try requirePathAbsent(dir, "main.zl");
+    try requirePathAbsent(dir, ".gitignore");
 
-    var tests_dir = dir.openDir("tests", .{ .no_follow = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
+    const maybe_tests_dir = dir.openDir("tests", .{ .no_follow = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
         error.NotDir => return error.InitTargetExists,
         error.SymLinkLoop => return error.InitTargetExists,
         else => return err,
     };
-    defer tests_dir.close();
+    if (maybe_tests_dir) |tests_dir| {
+        var tests_dir_copy = tests_dir;
+        defer tests_dir_copy.close();
+        try requirePathAbsent(tests_dir_copy, "basic.zl");
+    }
 
-    try requirePathAbsent(tests_dir, "basic.zl");
+    const maybe_github_dir = dir.openDir(".github", .{ .no_follow = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.NotDir => return error.InitTargetExists,
+        error.SymLinkLoop => return error.InitTargetExists,
+        else => return err,
+    };
+    if (maybe_github_dir) |github_dir| {
+        var github_dir_copy = github_dir;
+        defer github_dir_copy.close();
+
+        const maybe_workflows_dir = github_dir_copy.openDir("workflows", .{ .no_follow = true }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            error.NotDir => return error.InitTargetExists,
+            error.SymLinkLoop => return error.InitTargetExists,
+            else => return err,
+        };
+        if (maybe_workflows_dir) |workflows_dir| {
+            var workflows_dir_copy = workflows_dir;
+            defer workflows_dir_copy.close();
+            try requirePathAbsent(workflows_dir_copy, "ci.yml");
+        }
+    }
 }
 
 fn requirePathAbsent(dir: std.fs.Dir, path: []const u8) !void {
@@ -1496,6 +1587,14 @@ test "initProject creates a minimal project scaffold" {
     const readme = try tmp.dir.readFileAlloc(allocator, "README.md", 1024 * 1024);
     defer allocator.free(readme);
     try std.testing.expect(std.mem.indexOf(u8, readme, "zsh-lisp run main.zl") != null);
+
+    const gitignore = try tmp.dir.readFileAlloc(allocator, ".gitignore", 1024 * 1024);
+    defer allocator.free(gitignore);
+    try std.testing.expect(std.mem.indexOf(u8, gitignore, "*.zl.tmp") != null);
+
+    const ci_yml = try tmp.dir.readFileAlloc(allocator, ".github/workflows/ci.yml", 1024 * 1024);
+    defer allocator.free(ci_yml);
+    try std.testing.expect(std.mem.indexOf(u8, ci_yml, "zsh-lisp test tests/basic.zl") != null);
 
     const main_source = try tmp.dir.readFileAlloc(allocator, "main.zl", 1024 * 1024);
     defer allocator.free(main_source);

@@ -199,7 +199,7 @@ Should:
 Must:
 - Single fast CLI with subcommands (`run`, `repl`, `test`, `fmt`, `check`, `lsp`, `init`).
   - Status (prototype, 2026-01-16): Zig project scaffolding exists; `zsh-lisp` currently implements `exec`, `check`, `fmt`, `run`, `test`, `repl`, and `--help`.
-  - Status (prototype, 2026-01-17): `zsh-lisp init [<dir>]` creates `README.md`, `main.zl`, and `tests/basic.zl`.
+  - Status (prototype, 2026-01-17): `zsh-lisp init [<dir>]` creates `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, and `.github/workflows/ci.yml`.
 - Fast installs and updates (one command, deterministic, minimal deps).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Clear caching model (build cache, dependency cache, compiled artifacts).
@@ -207,7 +207,7 @@ Must:
 
 Should:
 - `zsh-lisp init` generates a project with sensible defaults (tests, config, CI hints).
-  - Status (prototype, 2026-01-17): `init` scaffolds a minimal runnable script + a basic test file (no config/CI templates yet).
+  - Status (prototype, 2026-01-17): `init` scaffolds a minimal runnable script + a basic test file + `.gitignore` + a GitHub Actions CI template.
 - Reproducible builds + pinned toolchain versions (lockfile for language deps, and for toolchain if needed).
 
 ## 9) MVP scope (v0)
