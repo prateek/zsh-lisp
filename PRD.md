@@ -190,6 +190,7 @@ Must:
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `:shell` exec calls where the command is computed (non-literal), to discourage unsafe command string interpolation.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `(exec {:check false} ...)` and `(pipe {:check false} ...)` since it disables non-zero exit checks.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` reports `path:line:col` for diagnostics when spans are available.
+- Status (prototype, 2026-01-18): `zsh-lisp check <file>` reuses the on-disk reader parse cache (`.zsh-lisp/cache/parse/`) for faster repeated runs.
 
 Should:
 - Auto-fixes where safe.

@@ -773,6 +773,17 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     }
 
     const path = argSlice(args_z[2]);
+    const abs_path = std.fs.cwd().realpathAlloc(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => {
+            writeReplError(stderr, err);
+            return 1;
+        },
+        else => null,
+    };
+    defer if (abs_path) |buf| allocator.free(buf);
+
+    const cache_key = abs_path orelse path;
+
     const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
         writeReplError(stderr, err);
         return 1;
@@ -782,7 +793,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
-    var parsed = zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest) catch |err| {
+    var parsed = zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, null) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };

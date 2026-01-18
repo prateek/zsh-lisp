@@ -81,3 +81,4 @@
 2026-01-18 02:54 Extend `load`/`require` to accept module symbols (`foo.bar` => `foo/bar.zl`) + tests
 2026-01-18 03:22 Add stdin-from-file support (CLI --stdin-file, Lisp :stdin-file for exec/pipe) + tests
 2026-01-18 03:43 Add default `bench --check` budgets (startup p95 + eval ns/op) + tests
+2026-01-18 04:02 Reuse on-disk parse cache for `zsh-lisp check`
