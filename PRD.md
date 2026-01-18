@@ -32,6 +32,7 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 - Status (prototype, 2026-01-17): `zsh-lisp run <file> [-- <args...>]` forwards script args and exposes them as `*args*` (vector of strings).
 - Smooth install/update story and good cross-platform support.
 - Great docs, koans/katas, and a playground for learning.
+- Status (prototype, 2026-01-18): Add a root `README.md` with a quickstart for building, running, and using the CLI.
 
 ## 4) Non-goals (initially)
 
