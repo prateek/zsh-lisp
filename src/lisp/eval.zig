@@ -43,41 +43,52 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
     errdefer env.deinit();
 
-    try env.set("+", .{ .builtin = builtinAdd });
-    try env.set("-", .{ .builtin = builtinSub });
-    try env.set("*", .{ .builtin = builtinMul });
-    try env.set("/", .{ .builtin = builtinDiv });
-    try env.set("=", .{ .builtin = builtinEql });
-    try env.set("count", .{ .builtin = builtinCount });
-    try env.set("first", .{ .builtin = builtinFirst });
-    try env.set("rest", .{ .builtin = builtinRest });
-    try env.set("nth", .{ .builtin = builtinNth });
-    try env.set("get", .{ .builtin = builtinGet });
-    try env.set("assoc", .{ .builtin = builtinAssoc });
-    try env.set("dissoc", .{ .builtin = builtinDissoc });
-    try env.set("conj", .{ .builtin = builtinConj });
-    try env.set("map", .{ .builtin = builtinMap });
-    try env.set("filter", .{ .builtin = builtinFilter });
-    try env.set("str", .{ .builtin = builtinStr });
-    try env.set("pr-str", .{ .builtin = builtinPrStr });
-    try env.set("slurp", .{ .builtin = builtinSlurp });
-    try env.set("spit", .{ .builtin = builtinSpit });
-    try env.set("path/join", .{ .builtin = builtinPathJoin });
-    try env.set("path/dirname", .{ .builtin = builtinPathDirname });
-    try env.set("path/basename", .{ .builtin = builtinPathBasename });
-    try env.set("time/now-ms", .{ .builtin = builtinTimeNowMs });
-    try env.set("time/sleep-ms", .{ .builtin = builtinTimeSleepMs });
-    try env.set("env/get", .{ .builtin = builtinEnvGet });
-    try env.set("zsh/glob", .{ .builtin = builtinZshGlob });
-    try env.set("exec", .{ .builtin = builtinExec });
-    try env.set("pipe", .{ .builtin = builtinPipe });
-    try env.set("kill", .{ .builtin = builtinKill });
-    try env.set("is", .{ .builtin = builtinIs });
-    try env.set("list", .{ .builtin = builtinList });
+    const BuiltinFn = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
+    const CoreBuiltin = struct {
+        name: []const u8,
+        func: BuiltinFn,
+    };
+    const core_builtins = [_]CoreBuiltin{
+        .{ .name = "+", .func = builtinAdd },
+        .{ .name = "-", .func = builtinSub },
+        .{ .name = "*", .func = builtinMul },
+        .{ .name = "/", .func = builtinDiv },
+        .{ .name = "=", .func = builtinEql },
+        .{ .name = "count", .func = builtinCount },
+        .{ .name = "first", .func = builtinFirst },
+        .{ .name = "rest", .func = builtinRest },
+        .{ .name = "nth", .func = builtinNth },
+        .{ .name = "get", .func = builtinGet },
+        .{ .name = "assoc", .func = builtinAssoc },
+        .{ .name = "dissoc", .func = builtinDissoc },
+        .{ .name = "conj", .func = builtinConj },
+        .{ .name = "map", .func = builtinMap },
+        .{ .name = "filter", .func = builtinFilter },
+        .{ .name = "str", .func = builtinStr },
+        .{ .name = "pr-str", .func = builtinPrStr },
+        .{ .name = "slurp", .func = builtinSlurp },
+        .{ .name = "spit", .func = builtinSpit },
+        .{ .name = "path/join", .func = builtinPathJoin },
+        .{ .name = "path/dirname", .func = builtinPathDirname },
+        .{ .name = "path/basename", .func = builtinPathBasename },
+        .{ .name = "time/now-ms", .func = builtinTimeNowMs },
+        .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
+        .{ .name = "env/get", .func = builtinEnvGet },
+        .{ .name = "zsh/glob", .func = builtinZshGlob },
+        .{ .name = "exec", .func = builtinExec },
+        .{ .name = "pipe", .func = builtinPipe },
+        .{ .name = "kill", .func = builtinKill },
+        .{ .name = "is", .func = builtinIs },
+        .{ .name = "list", .func = builtinList },
+    };
+
+    try env.ensureTotalCapacity(core_builtins.len + 1);
+    inline for (core_builtins) |builtin| {
+        try env.setOwnedStatic(builtin.name, .{ .builtin = builtin.func });
+    }
 
     const args_items = try allocator.alloc(Value, 0);
-    errdefer allocator.free(args_items);
-    try env.setOwned("*args*", .{ .vector = args_items });
+    try env.setOwnedStatic("*args*", .{ .vector = args_items });
 
     return env;
 }

@@ -71,6 +71,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig modules: if you see `file exists in modules 'root' and 'zsh_lisp'`, you’re importing the same file by path from both `src/main.zig` and the `zsh_lisp` module; export shared helpers from `src/root.zig` and reference them via `zsh_lisp.<helper>` in `src/main.zig`.
 - Windows cross-compilation: `std.posix.Sigaction` is `void`; gate `std.posix.*` usage with `if (builtin.os.tag != .windows)`.
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
+- Zig 0.15: avoid referencing nested types like `Value.BuiltinFn` from other files (can trigger a dependency loop); prefer a local alias like `const BuiltinFn = *const fn (std.mem.Allocator, []const Value) anyerror!Value`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).
 - Zig multiline strings (`\\...`) are raw (no escape processing); if embedding shell scripts, write backslash escapes literally (e.g. `printf '%s\0'`, not `printf '%s\\0'`).
