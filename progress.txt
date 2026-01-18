@@ -108,3 +108,4 @@
 2026-01-18 15:29 Speed up cold startup by storing core builtin names as static Env keys (avoid per-builtin string duplication/freeing) + tests
 2026-01-18 15:48 Add root README.md quickstart documentation
 2026-01-18 16:10 Extend `(ns ...)` to support inline `(require ...)` / `(load ...)` directives (including `:as` aliases) + tests + LSP hover update
+2026-01-18 16:40 Add LSP `textDocument/codeAction` quick-fix for suspicious `exec` (missing `:shell true`) + tests

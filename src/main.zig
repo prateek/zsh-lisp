@@ -2325,10 +2325,18 @@ const LspWorkspaceEdit = struct {
     }
 };
 
+const LspCodeAction = struct {
+    title: []const u8,
+    kind: []const u8 = "quickfix",
+    edit: LspWorkspaceEdit,
+    isPreferred: bool = true,
+};
+
 const LspDiagnostic = struct {
     range: LspRange,
     severity: u8,
     source: []const u8 = "zsh-lisp",
+    code: ?[]const u8 = null,
     message: []const u8,
 };
 
@@ -2383,6 +2391,7 @@ const LspInitializeCapabilities = struct {
     definitionProvider: bool = true,
     completionProvider: LspCompletionOptions = .{},
     renameProvider: LspRenameOptions = .{},
+    codeActionProvider: bool = true,
 };
 
 const LspInitializeResult = struct {
@@ -2571,6 +2580,11 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/rename")) {
                 try self.handleRename(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/codeAction")) {
+                try self.handleCodeAction(id, params);
                 return null;
             }
 
@@ -2922,6 +2936,39 @@ const LspServer = struct {
         defer result.deinit(self.allocator);
 
         return self.sendResponse(id, LspWorkspaceEdit{ .uri = uri, .edits = result.edits });
+    }
+
+    fn handleCodeAction(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const empty_actions: []const LspCodeAction = &[_]LspCodeAction{};
+
+        const p = params orelse return self.sendResponse(id, empty_actions);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, empty_actions);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, empty_actions);
+
+        const range_obj = jsonObjectField(p, "range") orelse return self.sendResponse(id, empty_actions);
+        const start_obj = jsonObjectField(range_obj, "start") orelse return self.sendResponse(id, empty_actions);
+        const end_obj = jsonObjectField(range_obj, "end") orelse return self.sendResponse(id, empty_actions);
+
+        const start_line = jsonU32Field(start_obj, "line") orelse return self.sendResponse(id, empty_actions);
+        const start_character = jsonU32Field(start_obj, "character") orelse return self.sendResponse(id, empty_actions);
+        const end_line = jsonU32Field(end_obj, "line") orelse return self.sendResponse(id, empty_actions);
+        const end_character = jsonU32Field(end_obj, "character") orelse return self.sendResponse(id, empty_actions);
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, empty_actions);
+
+        const uri_path = lspUriToPathAlloc(self.allocator, uri) catch null;
+        defer if (uri_path) |buf| self.allocator.free(buf);
+
+        const request_range: LspRange = .{
+            .start = .{ .line = start_line, .character = start_character },
+            .end = .{ .line = end_line, .character = end_character },
+        };
+
+        const result = try lspCodeActionsAlloc(self.allocator, uri, source, if (uri_path) |p2| p2 else null, request_range);
+        defer result.deinit(self.allocator);
+
+        return self.sendResponse(id, result.actions);
     }
 
     fn publishEmptyDiagnostics(self: *LspServer, uri: []const u8) !void {
@@ -3616,6 +3663,7 @@ fn lspDiagnosticsAlloc(
             try diagnostics.append(.{
                 .range = .{ .start = start_pos, .end = end_pos },
                 .severity = severity,
+                .code = @tagName(diag.kind),
                 .message = msg,
             });
         }
@@ -3633,6 +3681,286 @@ fn lspDiagnosticsAlloc(
     return .{
         .diagnostics = diags_owned,
         .owned_messages = owned_messages_owned,
+    };
+}
+
+const LspCodeActionsResult = struct {
+    actions: []const LspCodeAction,
+    owned_edits: []const []LspTextEdit,
+
+    pub fn deinit(self: @This(), allocator: std.mem.Allocator) void {
+        for (self.owned_edits) |edits| allocator.free(edits);
+        if (self.owned_edits.len != 0) allocator.free(@constCast(self.owned_edits));
+        if (self.actions.len != 0) allocator.free(@constCast(self.actions));
+    }
+};
+
+fn skipLispTrivia(source: []const u8, start: usize) usize {
+    var i = @min(start, source.len);
+    while (i < source.len) {
+        switch (source[i]) {
+            ' ', '\t', '\r', '\n' => i += 1,
+            ';' => {
+                i += 1;
+                while (i < source.len and source[i] != '\n') i += 1;
+            },
+            else => break,
+        }
+    }
+    return i;
+}
+
+fn findMatchingCloseBrace(source: []const u8, open_index: usize) ?usize {
+    if (open_index >= source.len or source[open_index] != '{') return null;
+
+    var i = open_index + 1;
+    var depth: usize = 1;
+    var in_string = false;
+
+    while (i < source.len) {
+        const ch = source[i];
+
+        if (in_string) {
+            switch (ch) {
+                '\\' => {
+                    i += 1;
+                    if (i < source.len) i += 1;
+                    continue;
+                },
+                '"' => {
+                    in_string = false;
+                    i += 1;
+                    continue;
+                },
+                else => {
+                    i += 1;
+                    continue;
+                },
+            }
+        }
+
+        switch (ch) {
+            '"' => {
+                in_string = true;
+                i += 1;
+                continue;
+            },
+            ';' => {
+                i += 1;
+                while (i < source.len and source[i] != '\n') i += 1;
+                continue;
+            },
+            '{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            },
+            '}' => {
+                depth -= 1;
+                if (depth == 0) return i;
+                i += 1;
+                continue;
+            },
+            else => {
+                i += 1;
+                continue;
+            },
+        }
+    }
+
+    return null;
+}
+
+fn selectionIntersects(start: usize, end: usize, span_start: usize, span_end: usize) bool {
+    if (start == end) {
+        return start >= span_start and start < span_end;
+    }
+    return start < span_end and end > span_start;
+}
+
+fn findExecCallForCommandToken(value: zsh_lisp.lisp.Value, cmd_token: []const u8) ?[]const zsh_lisp.lisp.Value {
+    switch (value) {
+        .list => |items| {
+            if (items.len >= 2) {
+                const head = switch (items[0]) {
+                    .symbol => |sym| sym,
+                    else => null,
+                };
+                if (head) |sym| {
+                    if (std.mem.eql(u8, sym, "exec")) {
+                        const cmd_index: usize = switch (items[1]) {
+                            .map => 2,
+                            else => 1,
+                        };
+                        if (cmd_index < items.len) {
+                            const cmd_str = switch (items[cmd_index]) {
+                                .string => |s| s,
+                                else => null,
+                            };
+                            if (cmd_str) |s| {
+                                if (s.ptr == cmd_token.ptr and s.len == cmd_token.len) return items;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (items) |item| {
+                if (findExecCallForCommandToken(item, cmd_token)) |found| return found;
+            }
+            return null;
+        },
+        .vector => |items| {
+            for (items) |item| {
+                if (findExecCallForCommandToken(item, cmd_token)) |found| return found;
+            }
+            return null;
+        },
+        .map => |entries| {
+            for (entries) |entry| {
+                if (findExecCallForCommandToken(entry.key, cmd_token)) |found| return found;
+                if (findExecCallForCommandToken(entry.value, cmd_token)) |found| return found;
+            }
+            return null;
+        },
+        .set => |items| {
+            for (items) |item| {
+                if (findExecCallForCommandToken(item, cmd_token)) |found| return found;
+            }
+            return null;
+        },
+        .nil, .boolean, .integer, .float, .string, .symbol, .keyword, .builtin, .lambda, .macro => return null,
+    }
+}
+
+fn lspCodeActionsAlloc(
+    allocator: std.mem.Allocator,
+    uri: []const u8,
+    source: []const u8,
+    source_path: ?[]const u8,
+    request_range: LspRange,
+) std.mem.Allocator.Error!LspCodeActionsResult {
+    const empty_actions: []const LspCodeAction = &[_]LspCodeAction{};
+    const empty_owned_edits: []const []LspTextEdit = &[_][]LspTextEdit{};
+
+    const request_start = lspByteIndexFromPositionUtf16(source, request_range.start) orelse {
+        return .{ .actions = empty_actions, .owned_edits = empty_owned_edits };
+    };
+    const request_end = lspByteIndexFromPositionUtf16(source, request_range.end) orelse {
+        return .{ .actions = empty_actions, .owned_edits = empty_owned_edits };
+    };
+
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var source_map: zsh_lisp.lisp.SourceMap = .empty;
+    defer source_map.deinit(allocator);
+
+    var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(allocator);
+    defer {
+        for (forms.items) |*form| form.deinit(allocator);
+        forms.deinit();
+    }
+
+    var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+    while (true) {
+        const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                zsh_lisp.lisp.clearReaderErrorContext();
+                break;
+            },
+        };
+        const next = maybe_next orelse break;
+        try forms.append(next);
+    }
+
+    const maybe_diags: ?[]zsh_lisp.lisp.Diagnostic = zsh_lisp.lisp.checkFormsWithSourcePath(allocator, forms.items, source_path) catch null;
+    defer if (maybe_diags) |diags| allocator.free(diags);
+
+    const diags = maybe_diags orelse {
+        return .{ .actions = empty_actions, .owned_edits = empty_owned_edits };
+    };
+
+    var actions = std.array_list.Managed(LspCodeAction).init(allocator);
+    errdefer actions.deinit();
+
+    var owned_edits = std.array_list.Managed([]LspTextEdit).init(allocator);
+    errdefer {
+        for (owned_edits.items) |edits| allocator.free(edits);
+        owned_edits.deinit();
+    }
+
+    for (diags) |diag| {
+        if (diag.kind != .suspicious_exec) continue;
+
+        const cmd_span = spanForSlice(&source_map, diag.symbol) orelse continue;
+        const span_start = base_offset + cmd_span.start;
+        const span_end = base_offset + cmd_span.end;
+        if (!selectionIntersects(request_start, request_end, span_start, span_end)) continue;
+
+        var found_items: ?[]const zsh_lisp.lisp.Value = null;
+        for (forms.items) |form| {
+            found_items = findExecCallForCommandToken(form, diag.symbol);
+            if (found_items != null) break;
+        }
+        const items = found_items orelse continue;
+        if (items.len < 2) continue;
+
+        const exec_sym = switch (items[0]) {
+            .symbol => |s| s,
+            else => continue,
+        };
+        const exec_span = spanForSlice(&source_map, exec_sym) orelse continue;
+
+        const has_options_map = switch (items[1]) {
+            .map => true,
+            else => false,
+        };
+
+        var insert_at: usize = base_offset + exec_span.end;
+        if (has_options_map) {
+            const map_open = skipLispTrivia(parts.rest, exec_span.end);
+            if (map_open >= parts.rest.len or parts.rest[map_open] != '{') continue;
+            const map_close = findMatchingCloseBrace(parts.rest, map_open) orelse continue;
+            insert_at = base_offset + map_close;
+        }
+
+        const insert_pos = lspPositionFromByteIndexUtf16(source, insert_at);
+        const title = if (has_options_map) "Add `:shell true` to `exec` options" else "Add `{:shell true}` to `exec`";
+        const new_text = if (has_options_map) " :shell true" else " {:shell true}";
+
+        const edits = try allocator.alloc(LspTextEdit, 1);
+        edits[0] = .{
+            .range = .{ .start = insert_pos, .end = insert_pos },
+            .newText = new_text,
+        };
+        try owned_edits.append(edits);
+
+        try actions.append(.{
+            .title = title,
+            .edit = .{ .uri = uri, .edits = edits },
+        });
+    }
+
+    if (actions.items.len == 0) {
+        actions.deinit();
+        owned_edits.deinit();
+        return .{ .actions = empty_actions, .owned_edits = empty_owned_edits };
+    }
+
+    const owned_edits_slice = try owned_edits.toOwnedSlice();
+    errdefer {
+        for (owned_edits_slice) |edits| allocator.free(edits);
+        allocator.free(owned_edits_slice);
+    }
+
+    const actions_slice = try actions.toOwnedSlice();
+    errdefer allocator.free(actions_slice);
+
+    return .{
+        .actions = actions_slice,
+        .owned_edits = owned_edits_slice,
     };
 }
 
@@ -6543,6 +6871,78 @@ test "lspDiagnosticsAlloc includes check diagnostics even with trailing parse er
 
     try std.testing.expect(saw_unbound);
     try std.testing.expect(saw_parse_error);
+}
+
+test "lspCodeActionsAlloc offers quickfix for suspicious exec (add {:shell true})" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(exec \"echo hello | sed 's/hello/world/'\")";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.actions.len);
+    try std.testing.expectEqualStrings(uri, result.actions[0].edit.uri);
+    try std.testing.expectEqual(@as(usize, 1), result.actions[0].edit.edits.len);
+
+    const edit = result.actions[0].edit.edits[0];
+    const start_byte = lspByteIndexFromPositionUtf16(source, edit.range.start) orelse return error.TestExpectedEqual;
+    const end_byte = lspByteIndexFromPositionUtf16(source, edit.range.end) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(start_byte, end_byte);
+
+    const fixed = try std.fmt.allocPrint(
+        allocator,
+        "{s}{s}{s}",
+        .{ source[0..start_byte], edit.newText, source[end_byte..] },
+    );
+    defer allocator.free(fixed);
+
+    try std.testing.expectEqualStrings("(exec {:shell true} \"echo hello | sed 's/hello/world/'\")", fixed);
+}
+
+test "lspCodeActionsAlloc offers quickfix for suspicious exec with options map (append :shell true)" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(exec {:cwd \"/tmp\"} \"echo hello | sed 's/hello/world/'\")";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.actions.len);
+    const edit = result.actions[0].edit.edits[0];
+
+    const start_byte = lspByteIndexFromPositionUtf16(source, edit.range.start) orelse return error.TestExpectedEqual;
+    const end_byte = lspByteIndexFromPositionUtf16(source, edit.range.end) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(start_byte, end_byte);
+
+    const fixed = try std.fmt.allocPrint(
+        allocator,
+        "{s}{s}{s}",
+        .{ source[0..start_byte], edit.newText, source[end_byte..] },
+    );
+    defer allocator.free(fixed);
+
+    try std.testing.expectEqualStrings("(exec {:cwd \"/tmp\" :shell true} \"echo hello | sed 's/hello/world/'\")", fixed);
+}
+
+test "lspCodeActionsAlloc does not offer quickfix when exec already uses :shell true" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(exec {:shell true} \"echo hello | sed 's/hello/world/'\")";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), result.actions.len);
 }
 
 test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {
