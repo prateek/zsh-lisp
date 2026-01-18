@@ -183,6 +183,7 @@ Should:
 - Fuzzing for the reader/parser + compiler front-end.
 - Status (prototype, 2026-01-18): Add a Zig fuzz-style unit test that feeds random bytes into the reader to ensure it fails safely (no crashes/leaks).
 - Conformance suite borrowing ideas from MAL’s stepwise tests (adapted to this language).
+- Status (prototype, 2026-01-18): Add a MAL-inspired conformance test suite (table-driven Zig tests) for core eval/print semantics.
 
 ### 8.4 Formatting (gofmt-like)
 

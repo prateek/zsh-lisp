@@ -122,3 +122,4 @@
 2026-01-18 21:04 Speed up `run` by evaluating scripts under an arena allocator (especially parse-cache hits)
 2026-01-18 21:25 Add zsh-lisp run --trace (enable exec/pipe JSON trace events by default)
 2026-01-18 21:47 Add `zsh-lisp fmt --check` and `--write` (gofmt-style workflows) + tests
+2026-01-18 22:12 Add MAL-inspired conformance suite (table-driven Zig tests) + fix let* env ref-count cycle leak

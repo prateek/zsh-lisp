@@ -58,6 +58,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 treats unused function parameters as an error; remove them or rename to `_`.
 - Zig 0.15: avoid `_ = param;` if you still use `param` later (errors with “pointless discard of function parameter”).
 - `Env.replaceOwned(name, value)` replaces a binding without cloning and returns the previous `Value` (caller must `deinit` it).
+- Ref-count cycles: avoid storing a lambda in the same `Env` it captures; `let*` uses an env chain (store each binding in a new child env) to prevent leaks.
 - Zig: if you need `errdefer value.deinit(allocator)`, the value must be `var` (since `deinit` takes `*Value`).
 - Zig 0.15 errors on name shadowing; avoid reusing top-level names in nested scopes (e.g. prefer `builtin_mod` over `builtin`).
 - Zig 0.15: if you hit `comptime-only type 'comptime_int' depends on runtime control flow`, cast `if` branches to a runtime int type (e.g. `const n: usize = if (cond) 2 else 0`).

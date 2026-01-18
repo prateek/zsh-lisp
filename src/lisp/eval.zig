@@ -928,8 +928,8 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     };
     if (bindings.len % 2 != 0) return error.ExpectedEvenBindings;
 
-    const child = try Env.create(allocator, env);
-    defer child.deinit();
+    var current = try Env.create(allocator, env);
+    defer current.deinit();
 
     var i: usize = 0;
     while (i < bindings.len) : (i += 2) {
@@ -938,12 +938,19 @@ fn evalLet(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
             else => return error.ExpectedSymbol,
         };
 
-        var value = try eval(allocator, child, bindings[i + 1]);
+        var value = try eval(allocator, current, bindings[i + 1]);
         defer value.deinit(allocator);
-        try child.set(name, value);
+
+        const next = try Env.create(allocator, current);
+        errdefer next.deinit();
+        try next.set(name, value);
+
+        const prev = current;
+        current = next;
+        prev.deinit();
     }
 
-    return evalForms(allocator, child, items[2..]);
+    return evalForms(allocator, current, items[2..]);
 }
 
 fn evalMacroExpand(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -1223,8 +1230,8 @@ fn evalLetCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.
         else => return error.ExpectedVector,
     };
 
-    const child = try Env.create(allocator, env);
-    defer child.deinit();
+    var current = try Env.create(allocator, env);
+    defer current.deinit();
 
     var i: usize = 0;
     while (i < bindings_raw.len) : (i += 2) {
@@ -1233,12 +1240,19 @@ fn evalLetCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.
             else => return error.ExpectedSymbol,
         };
 
-        var value = try evalCompiled(allocator, child, bindings_compiled[i + 1]);
+        var value = try evalCompiled(allocator, current, bindings_compiled[i + 1]);
         defer value.deinit(allocator);
-        try child.set(name, value);
+
+        const next = try Env.create(allocator, current);
+        errdefer next.deinit();
+        try next.set(name, value);
+
+        const prev = current;
+        current = next;
+        prev.deinit();
     }
 
-    return evalCompiledForms(allocator, child, list.compiled_items[2..]);
+    return evalCompiledForms(allocator, current, list.compiled_items[2..]);
 }
 
 fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {

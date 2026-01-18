@@ -35,3 +35,9 @@ pub const Diagnostic = @import("lisp/check.zig").Diagnostic;
 pub const DiagnosticKind = @import("lisp/check.zig").DiagnosticKind;
 pub const checkForms = @import("lisp/check.zig").checkForms;
 pub const checkFormsWithSourcePath = @import("lisp/check.zig").checkFormsWithSourcePath;
+
+comptime {
+    if (@import("builtin").is_test) {
+        _ = @import("lisp/conformance.zig");
+    }
+}
