@@ -65,6 +65,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("path/basename", .{ .builtin = builtinPathBasename });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
+    try env.set("kill", .{ .builtin = builtinKill });
     try env.set("is", .{ .builtin = builtinIs });
     try env.set("list", .{ .builtin = builtinList });
 
@@ -2305,6 +2306,50 @@ fn emitExecTraceBestEffort(
         .@"duration-ms" = duration_ms,
     };
     writeTraceEvent(payload);
+}
+
+fn killSignalFromValue(signal_value: Value) anyerror!u8 {
+    return switch (signal_value) {
+        .integer => |sig_i64| std.math.cast(u8, sig_i64) orelse return error.InvalidSignal,
+        .keyword => |kw| {
+            if (std.mem.eql(u8, kw, "term")) return 15;
+            if (std.mem.eql(u8, kw, "kill")) return 9;
+            if (std.mem.eql(u8, kw, "int")) return 2;
+            if (std.mem.eql(u8, kw, "hup")) return 1;
+            if (std.mem.eql(u8, kw, "quit")) return 3;
+            if (std.mem.eql(u8, kw, "pipe")) return 13;
+            if (std.mem.eql(u8, kw, "alrm")) return 14;
+            return error.UnknownSignal;
+        },
+        else => return error.ExpectedSignal,
+    };
+}
+
+fn builtinKill(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (builtin_mod.os.tag == .windows) return error.KillUnsupported;
+    if (args.len < 1 or args.len > 2) return errors.failExpectedArity("kill", 1, 2, args.len);
+
+    const pid_i64 = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.ExpectedInteger,
+    };
+    const pid: std.posix.pid_t = std.math.cast(std.posix.pid_t, pid_i64) orelse return error.InvalidPid;
+
+    const sig: u8 = if (args.len == 2) try killSignalFromValue(args[1]) else 15;
+    try posixKillChecked(pid, sig);
+
+    return .nil;
+}
+
+fn posixKillChecked(pid: std.posix.pid_t, sig: u8) anyerror!void {
+    switch (std.posix.errno(std.posix.system.kill(pid, sig))) {
+        .SUCCESS => return,
+        .INVAL => return error.InvalidSignal,
+        .PERM => return error.PermissionDenied,
+        .SRCH => return error.ProcessNotFound,
+        else => |err| return std.posix.unexpectedErrno(err),
+    }
 }
 
 fn pipeExitCode(terms: []const std.process.Child.Term) ?u8 {
@@ -5239,6 +5284,54 @@ test "use-fixtures runs :before-each and :after-each for each test" {
         "before\nafter\nbefore\nafter\n",
         mapKeywordOptionalString(out.map, "out") orelse "",
     );
+}
+
+test "kill sends a signal to a process" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var child = std.process.Child.init(&.{ "/bin/sleep", "60" }, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    errdefer {
+        _ = child.kill() catch {};
+        _ = child.wait() catch {};
+    }
+
+    const pid: i64 = @intCast(child.id);
+    const source = try std.fmt.allocPrint(allocator, "(kill {d} :term)", .{pid});
+    defer allocator.free(source);
+
+    var out = try evalOne(allocator, env, source);
+    defer out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .nil);
+
+    const term = try child.wait();
+    switch (term) {
+        .Signal => |sig| try std.testing.expectEqual(@as(u32, 15), sig),
+        else => return error.UnexpectedTerm,
+    }
+}
+
+test "kill errors on invalid signal integers" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    _ = evalOne(allocator, env, "(kill 0 200)") catch |err| {
+        try std.testing.expect(err == error.InvalidSignal);
+        return;
+    };
+    try std.testing.expect(false);
 }
 
 test "exec runs a command and returns a structured result" {

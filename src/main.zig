@@ -3045,6 +3045,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 
     if (std.mem.eql(u8, name, "exec")) return "`exec` — run an external command.\n\nExample: `(exec {:shell true} \"echo hello\")`";
     if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nExample: `(pipe [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
+    if (std.mem.eql(u8, name, "kill")) return "`kill` — send a signal to a pid.\n\nExample: `(kill 1234 :term)`";
 
     if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
     if (std.mem.eql(u8, name, "if")) return "`if` — conditional evaluation.";
@@ -3494,6 +3495,7 @@ fn addStaticCompletionCandidates(
         "path/basename",
         "exec",
         "pipe",
+        "kill",
         "is",
         "list",
         "*args*",

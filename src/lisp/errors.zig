@@ -408,11 +408,16 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         error.ExpectedBoolean => try writer.writeAll("Error: Expected boolean\n"),
         error.ExpectedInteger => try writer.writeAll("Error: Expected integer\n"),
         error.ExpectedNumber => try writer.writeAll("Error: Expected number\n"),
+        error.ExpectedSignal => try writer.writeAll("Error: Expected signal (integer or keyword)\n"),
         error.ExpectedLambda => try writer.writeAll("Error: Expected function\n"),
         error.ExpectedEvenBindings => try writer.writeAll("Error: Expected even number of binding forms\n"),
         error.ExpectedEvenKeyValues => try writer.writeAll("Error: Expected even number of key/value forms\n"),
         error.MacroExpansionLimit => try writer.writeAll("Error: Macro expansion limit exceeded\n"),
         error.IndexOutOfBounds => try writer.writeAll("Error: Index out of bounds\n"),
+        error.InvalidPid => try writer.writeAll("Error: Invalid pid\n"),
+        error.InvalidSignal => try writer.writeAll("Error: Invalid signal\n"),
+        error.UnknownSignal => try writer.writeAll("Error: Unknown signal\n"),
+        error.KillUnsupported => try writer.writeAll("Error: kill is unsupported on this platform\n"),
         else => try writer.print("Error: {s}\n", .{@errorName(err_any)}),
     }
 

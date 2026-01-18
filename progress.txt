@@ -77,3 +77,4 @@
 2026-01-18 01:23 Sync special-form tooling: LSP completion/hover for `with-exec-stub` + macroexpand treats `use-fixtures` as a special form
 2026-01-18 01:39 Add core path helpers (`path/join`, `path/dirname`, `path/basename`) + tests + check/LSP wiring
 2026-01-18 02:03 Add `zsh-lisp update` (GitHub Releases self-update) + tests
+2026-01-18 02:29 Add core `(kill <pid> [<signal>])` builtin (signals) + check/LSP wiring + tests
