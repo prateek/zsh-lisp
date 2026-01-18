@@ -3422,6 +3422,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "conj")) return "`conj` — add items to a collection (list/vector/set).\n\nExamples: `(conj [1 2] 3)` `(conj (list 2 3) 1)`";
     if (std.mem.eql(u8, name, "map")) return "`map` — apply a function to each element of a list/vector, returning a list.\n\nExample: `(map (fn* [x] (+ x 1)) [1 2 3])`";
     if (std.mem.eql(u8, name, "filter")) return "`filter` — return the items where the predicate is truthy.\n\nExample: `(filter (fn* [x] (= x 2)) [1 2 3])`";
+    if (std.mem.eql(u8, name, "reduce")) return "`reduce` — fold a function over a list/vector.\n\nExamples: `(reduce + [1 2 3])` `(reduce + 10 [1 2 3])`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
     if (std.mem.eql(u8, name, "print")) return "`print` — write values to stdout (strings are written as-is).";
@@ -4318,6 +4319,7 @@ fn addStaticCompletionCandidates(
         "conj",
         "map",
         "filter",
+        "reduce",
         "str",
         "pr-str",
         "print",

@@ -1154,6 +1154,7 @@ const Scope = struct {
             "conj",
             "map",
             "filter",
+            "reduce",
             "str",
             "pr-str",
             "print",

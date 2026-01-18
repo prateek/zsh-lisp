@@ -78,6 +78,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "conj", .func = builtinConj },
         .{ .name = "map", .func = builtinMap },
         .{ .name = "filter", .func = builtinFilter },
+        .{ .name = "reduce", .func = builtinReduce },
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
         .{ .name = "print", .func = builtinPrint },
@@ -2730,6 +2731,42 @@ fn builtinFilter(allocator: std.mem.Allocator, args: []const Value) anyerror!Val
     }
 
     return .{ .list = try out.toOwnedSlice() };
+}
+
+fn builtinReduce(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 2 and args.len != 3) return errors.failExpectedArity("reduce", 2, 3, args.len);
+
+    const op = args[0];
+    if (args.len == 3) {
+        const items = try sequenceItemsOrEmpty(args[2]);
+
+        var acc = try args[1].clone(allocator);
+        errdefer acc.deinit(allocator);
+
+        for (items) |item| {
+            const call_args = [_]Value{ acc, item };
+            const next = try callCallableValue(allocator, op, &call_args);
+            acc.deinit(allocator);
+            acc = next;
+        }
+
+        return acc;
+    }
+
+    const items = try sequenceItemsOrEmpty(args[1]);
+    if (items.len == 0) return callCallableValue(allocator, op, &[_]Value{});
+
+    var acc = try items[0].clone(allocator);
+    errdefer acc.deinit(allocator);
+
+    for (items[1..]) |item| {
+        const call_args = [_]Value{ acc, item };
+        const next = try callCallableValue(allocator, op, &call_args);
+        acc.deinit(allocator);
+        acc = next;
+    }
+
+    return acc;
 }
 
 fn builtinStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -6843,6 +6880,58 @@ test "collection builtins: filter" {
 
     try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(filter 1 [1])"));
     try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(filter is2 {:a 1})"));
+}
+
+test "collection builtins: reduce" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + (list 1 2 3))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + [])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + nil)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + 10 [])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 10), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce + [42])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(reduce (fn* [a b] (+ a b)) 10 [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 16), out.integer);
+    }
+
+    try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(reduce 1 [1 2])"));
+    try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(reduce + {:a 1})"));
+    try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reduce +)"));
 }
 
 test "slurp reads file contents" {
