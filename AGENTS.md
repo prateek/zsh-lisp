@@ -14,6 +14,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 
 - Toolchain: Zig >= 0.15.2 (see `.minimum_zig_version` in `build.zig.zon`)
 - Build: `zig build` (outputs `zig-out/bin/zsh-lisp`)
+- Install (copy binary into a bin dir): `zig-out/bin/zsh-lisp install` (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`; override with `--bin-dir <dir>`)
 - Test: `zig build test`
 - Dist (release artifacts): `zig build dist` (writes `zig-out/dist/<target>/zsh-lisp[.exe]`)
 - CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).

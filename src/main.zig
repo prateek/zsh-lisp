@@ -20,6 +20,7 @@ const help =
     \\  zsh-lisp cache clear [--dir <dir>] [--parse] [--deps] [--all]
     \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
+    \\  zsh-lisp install [--bin-dir <dir>] [--name <file>]
     \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-eval-ns-per-op <n>]
     \\
     \\Notes:
@@ -37,6 +38,7 @@ const help =
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
+    \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
     \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` to enforce budgets (budget flags require `--check`).
     \\
 ;
@@ -98,6 +100,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "init")) {
         return runInit(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "install")) {
+        return runInstall(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "bench")) {
@@ -1017,6 +1023,18 @@ fn runCache(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return runCacheWithIo(allocator, args_z, stdout, stderr);
 }
 
+fn runInstall(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    return runInstallWithIo(allocator, args_z, stdout, stderr);
+}
+
 fn failWithError(stderr: *std.io.Writer, err: anyerror) u8 {
     stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
     stderr.flush() catch {};
@@ -1135,6 +1153,132 @@ fn runCacheWithIo(
             stdout.flush() catch return 1;
             return 0;
         },
+    }
+}
+
+fn runInstallWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    var bin_dir_arg: ?[]const u8 = null;
+    var name_arg: ?[]const u8 = null;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--bin-dir")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            bin_dir_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--name")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            name_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        return usageError();
+    }
+
+    const src_path = std.fs.selfExePathAlloc(allocator) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(src_path);
+
+    var bin_dir_owned: ?[]u8 = null;
+    defer if (bin_dir_owned) |buf| allocator.free(buf);
+
+    const bin_dir_input: []const u8 = bin_dir_arg orelse blk: {
+        const xdg_bin_home = std.process.getEnvVarOwned(allocator, "XDG_BIN_HOME") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => null,
+            else => return failWithError(stderr, err),
+        };
+        if (xdg_bin_home) |dir_path| {
+            bin_dir_owned = dir_path;
+            break :blk bin_dir_owned.?;
+        }
+
+        const home = std.process.getEnvVarOwned(allocator, "HOME") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => return failWithMessage(stderr, "Error: no default bin dir (set $XDG_BIN_HOME or $HOME, or pass --bin-dir)\n"),
+            else => return failWithError(stderr, err),
+        };
+        defer allocator.free(home);
+
+        bin_dir_owned = std.fs.path.join(allocator, &.{ home, ".local", "bin" }) catch |err| {
+            return failWithError(stderr, err);
+        };
+        break :blk bin_dir_owned.?;
+    };
+
+    std.fs.cwd().makePath(bin_dir_input) catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    const bin_dir_abs = std.fs.cwd().realpathAlloc(allocator, bin_dir_input) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(bin_dir_abs);
+
+    const name = name_arg orelse std.fs.path.basename(src_path);
+    if (name.len == 0) return usageError();
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return usageError();
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return usageError();
+    if (std.mem.indexOfScalar(u8, name, '\\') != null) return usageError();
+
+    const dest_path = std.fs.path.join(allocator, &.{ bin_dir_abs, name }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(dest_path);
+
+    if (std.mem.eql(u8, src_path, dest_path)) {
+        stdout.print("Already installed: {s}\n", .{dest_path}) catch return 1;
+        stdout.flush() catch return 1;
+        return 0;
+    }
+
+    var src_file = std.fs.openFileAbsolute(src_path, .{}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer src_file.close();
+
+    var dest_dir = std.fs.openDirAbsolute(bin_dir_abs, .{}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer dest_dir.close();
+
+    var atomic_buf: [4096]u8 = undefined;
+    var atomic_file = dest_dir.atomicFile(name, .{
+        .mode = if (builtin.os.tag == .windows) 0 else 0o755,
+        .make_path = false,
+        .write_buffer = atomic_buf[0..],
+    }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer atomic_file.deinit();
+
+    copyFileAll(src_file, &atomic_file.file_writer.interface) catch |err| {
+        return failWithError(stderr, err);
+    };
+    atomic_file.finish() catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    stdout.print("Installed: {s}\n", .{dest_path}) catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+fn copyFileAll(src_file: std.fs.File, dst: *std.io.Writer) !void {
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = try src_file.read(buf[0..]);
+        if (n == 0) break;
+        try dst.writeAll(buf[0..n]);
     }
 }
 
@@ -5810,6 +5954,105 @@ test "initProject creates a minimal project scaffold" {
     try std.testing.expect(std.mem.indexOf(u8, tests_source, "(deftest") != null);
 
     try std.testing.expectError(error.InitTargetExists, initProject(tmp.dir));
+}
+
+test "install copies the current executable to a bin dir" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("bin");
+    const bin_abs = try tmp.dir.realpathAlloc(allocator, "bin");
+    defer allocator.free(bin_abs);
+
+    const name = if (builtin.os.tag == .windows) "zsh-lisp-test-install.exe" else "zsh-lisp-test-install";
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "install");
+    defer allocator.free(arg1_z);
+    const bin_dir_flag_z = try allocator.dupeZ(u8, "--bin-dir");
+    defer allocator.free(bin_dir_flag_z);
+    const bin_dir_z = try allocator.dupeZ(u8, bin_abs);
+    defer allocator.free(bin_dir_z);
+    const name_flag_z = try allocator.dupeZ(u8, "--name");
+    defer allocator.free(name_flag_z);
+    const name_z = try allocator.dupeZ(u8, name);
+    defer allocator.free(name_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, bin_dir_flag_z, bin_dir_z, name_flag_z, name_z };
+
+    {
+        var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stdout_alloc.deinit();
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const code = runInstallWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "Installed:") != null);
+    }
+
+    const dest_rel = try std.fs.path.join(allocator, &.{ "bin", name });
+    defer allocator.free(dest_rel);
+
+    const src_path = try std.fs.selfExePathAlloc(allocator);
+    defer allocator.free(src_path);
+    var src_file = try std.fs.openFileAbsolute(src_path, .{});
+    defer src_file.close();
+    const src_stat = try src_file.stat();
+
+    var dest_file = try tmp.dir.openFile(dest_rel, .{});
+    defer dest_file.close();
+    const dest_stat = try dest_file.stat();
+
+    try std.testing.expectEqual(src_stat.size, dest_stat.size);
+
+    {
+        var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stdout_alloc.deinit();
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const code = runInstallWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "Installed:") != null);
+    }
+}
+
+test "install is a no-op when destination matches source" {
+    const allocator = std.testing.allocator;
+
+    const src_path = try std.fs.selfExePathAlloc(allocator);
+    defer allocator.free(src_path);
+
+    const src_dir = std.fs.path.dirname(src_path) orelse return error.SkipZigTest;
+    const src_name = std.fs.path.basename(src_path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "install");
+    defer allocator.free(arg1_z);
+    const bin_dir_flag_z = try allocator.dupeZ(u8, "--bin-dir");
+    defer allocator.free(bin_dir_flag_z);
+    const bin_dir_z = try allocator.dupeZ(u8, src_dir);
+    defer allocator.free(bin_dir_z);
+    const name_flag_z = try allocator.dupeZ(u8, "--name");
+    defer allocator.free(name_flag_z);
+    const name_z = try allocator.dupeZ(u8, src_name);
+    defer allocator.free(name_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, bin_dir_flag_z, bin_dir_z, name_flag_z, name_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runInstallWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "Already installed:") != null);
 }
 
 test "deps installs git and path deps and writes deps.lock.zl" {

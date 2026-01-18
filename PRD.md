@@ -229,6 +229,7 @@ Must:
   - Status (prototype, 2026-01-17): Zig project scaffolding exists; `zsh-lisp` implements `exec`, `check`, `fmt`, `run`, `test`, `repl`, `lsp`, `init`, and `--help`.
   - Status (prototype, 2026-01-17): `zsh-lisp init [<dir>]` creates `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, and `.github/workflows/ci.yml`.
 - Fast installs and updates (one command, deterministic, minimal deps).
+- Status (prototype, 2026-01-18): Add `zsh-lisp install` to copy the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Status (prototype, 2026-01-17): Add `zsh-lisp deps` to sync `deps.zl` (git/path deps) into `.zsh-lisp/deps/` and write a pinned `deps.lock.zl`; `load`/`require` also resolve paths under `.zsh-lisp/deps/`.
 - Clear caching model (build cache, dependency cache, compiled artifacts).
