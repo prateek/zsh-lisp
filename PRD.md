@@ -132,6 +132,7 @@ Must:
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:cwd <dir> :env <map>} ...)` supports `:cwd` and `:env` overrides.
   - Status (prototype, 2026-01-17): Add `(with-exec {:cwd <dir?> :env <map?>} <forms...>)` to scope default `:cwd`/`:env` for nested `exec` and `pipe` calls.
+  - Status (prototype, 2026-01-18): Add core builtin `(env/get <key> [<default>])` to read environment variables (including `with-exec {:env ...}` overrides).
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
 - A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
   - Status (prototype, 2026-01-17): Add a minimal `ShellBackend` abstraction with a `ZshBackend` implementation, and centralize shell-mode `exec` argv construction on it (CLI + Lisp builtin).

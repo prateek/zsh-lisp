@@ -63,6 +63,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("path/join", .{ .builtin = builtinPathJoin });
     try env.set("path/dirname", .{ .builtin = builtinPathDirname });
     try env.set("path/basename", .{ .builtin = builtinPathBasename });
+    try env.set("env/get", .{ .builtin = builtinEnvGet });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("kill", .{ .builtin = builtinKill });
@@ -2065,6 +2066,37 @@ fn builtinPathBasename(allocator: std.mem.Allocator, args: []const Value) anyerr
 
     const base = std.fs.path.basename(path);
     return .{ .string = try allocator.dupe(u8, base) };
+}
+
+fn builtinEnvGet(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 1 or args.len > 2) return errors.failExpectedArity("env/get", 1, 2, args.len);
+
+    const key = try envKeySlice(args[0]);
+    const fallback: Value = if (args.len == 2) args[1] else .nil;
+
+    if (builtin_mod.os.tag == .windows and !std.unicode.wtf8ValidateSlice(key)) return error.InvalidWtf8;
+
+    const env_name_ctx = std.process.EnvMap.EnvNameHashContext{};
+    var ctx = active_exec_context;
+    while (ctx) |node| : (ctx = node.prev) {
+        const entries = node.env_entries orelse continue;
+
+        for (entries) |entry| {
+            const env_key = try envKeySlice(entry.key);
+            if (builtin_mod.os.tag == .windows and !std.unicode.wtf8ValidateSlice(env_key)) return error.InvalidWtf8;
+            if (!env_name_ctx.eql(env_key, key)) continue;
+            switch (entry.value) {
+                .string => return entry.value.clone(allocator),
+                else => return error.ExpectedString,
+            }
+        }
+    }
+
+    const value = std.process.getEnvVarOwned(allocator, key) catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return fallback.clone(allocator),
+        else => return err,
+    };
+    return .{ .string = value };
 }
 
 const ExecFileRedirect = struct {
@@ -5195,6 +5227,38 @@ test "path builtins: join/dirname/basename" {
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .string);
         try std.testing.expectEqualStrings(".", out.string);
+    }
+}
+
+test "env/get reads env vars and supports default" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const missing_key = "ZSH_LISP_TEST_ENV_GET_MISSING_0D9E1775C6374C7FB2B8570F9426E2B1";
+
+    {
+        var out = try evalOne(allocator, env, "(env/get \"" ++ missing_key ++ "\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(env/get \"" ++ missing_key ++ "\" \"fallback\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings("fallback", out.string);
+    }
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-exec {:env {\"ZSH_LISP_TEST_ENV_GET_OVERRIDE\" \"overridden\"}} (env/get \"ZSH_LISP_TEST_ENV_GET_OVERRIDE\"))",
+        );
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings("overridden", out.string);
     }
 }
 

@@ -83,3 +83,4 @@
 2026-01-18 03:43 Add default `bench --check` budgets (startup p95 + eval ns/op) + tests
 2026-01-18 04:02 Reuse on-disk parse cache for `zsh-lisp check`
 2026-01-18 04:36 Improve reader/parse error messages with file/line/col + tests
+2026-01-18 05:09 Add core `env/get` builtin (environment variables) + check/LSP wiring + tests

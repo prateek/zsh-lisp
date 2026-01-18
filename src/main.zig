@@ -3106,6 +3106,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "path/join")) return "`path/join` — join path segments.\n\nExample: `(path/join \"foo\" \"bar\" \"baz.txt\")`";
     if (std.mem.eql(u8, name, "path/dirname")) return "`path/dirname` — directory portion of a path (\".\" when no parent).\n\nExample: `(path/dirname (path/join \"foo\" \"bar\" \"baz.txt\"))`";
     if (std.mem.eql(u8, name, "path/basename")) return "`path/basename` — last path component.\n\nExample: `(path/basename (path/join \"foo\" \"bar\" \"baz.txt\"))`";
+    if (std.mem.eql(u8, name, "env/get")) return "`env/get` — read an environment variable (respects `with-exec :env`).\n\nExamples: `(env/get \"HOME\")` `(env/get \"HOME\" \"/tmp\")`";
 
     if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
     if (std.mem.eql(u8, name, "is")) return "`is` — assertion for tests.";
@@ -3571,6 +3572,7 @@ fn addStaticCompletionCandidates(
         "path/join",
         "path/dirname",
         "path/basename",
+        "env/get",
         "exec",
         "pipe",
         "kill",
