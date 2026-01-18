@@ -139,6 +139,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
     if (isSymbol(items[0], "with-exec")) return evalWithExec(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
+    if (isSymbol(items[0], "set!")) return evalSetBang(allocator, env, items);
     if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
     if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
     if (isSymbol(items[0], "snapshot")) return evalSnapshot(allocator, env, items);
@@ -643,6 +644,23 @@ fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerr
     return value;
 }
 
+fn evalSetBang(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len != 3) return errors.failExpectedArity("set!", 2, 2, items.len - 1);
+
+    const name = switch (items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    var target = try resolveSetBangTarget(allocator, env, name) orelse return errors.failUnboundSymbol(name);
+    defer target.deinit(allocator);
+
+    var value = try eval(allocator, env, items[2]);
+    errdefer value.deinit(allocator);
+    try target.env.set(target.name, value);
+    return value;
+}
+
 const TestFixtures = struct {
     before_each: ?Value = null,
     after_each: ?Value = null,
@@ -1018,6 +1036,7 @@ fn compileListKind(items: []const Value) Lambda.ListKind {
     if (std.mem.eql(u8, head, "with-exec-stub")) return .with_exec_stub;
     if (std.mem.eql(u8, head, "with-exec")) return .with_exec;
     if (std.mem.eql(u8, head, "def!")) return .def;
+    if (std.mem.eql(u8, head, "set!")) return .set_bang;
     if (std.mem.eql(u8, head, "deftest")) return .deftest;
     if (std.mem.eql(u8, head, "use-fixtures")) return .use_fixtures;
     if (std.mem.eql(u8, head, "snapshot")) return .snapshot;
@@ -1479,6 +1498,48 @@ fn aliasedQualifiedNameAlloc(allocator: std.mem.Allocator, env: *Env, name: []co
     return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ target_ns, member });
 }
 
+const SetBangTarget = struct {
+    env: *Env,
+    name: []const u8,
+    owned_name: ?[]u8 = null,
+
+    fn deinit(self: *SetBangTarget, allocator: std.mem.Allocator) void {
+        if (self.owned_name) |buf| allocator.free(buf);
+        self.* = undefined;
+    }
+};
+
+fn envContainingBinding(env: *Env, name: []const u8) ?*Env {
+    var current: ?*Env = env;
+    while (current) |scope| {
+        if (scope.bindings.getEntry(name) != null) return scope;
+        current = scope.parent;
+    }
+    return null;
+}
+
+fn resolveSetBangTarget(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?SetBangTarget {
+    if (envContainingBinding(env, name)) |target_env| {
+        return .{ .env = target_env, .name = name };
+    }
+
+    if (try aliasedQualifiedNameAlloc(allocator, env, name)) |aliased| {
+        if (envContainingBinding(env, aliased)) |target_env| {
+            return .{ .env = target_env, .name = aliased, .owned_name = aliased };
+        }
+        allocator.free(aliased);
+    }
+
+    if (try qualifiedNameAlloc(allocator, env, name)) |qualified| {
+        if (envContainingBinding(env, qualified)) |target_env| {
+            return .{ .env = target_env, .name = qualified, .owned_name = qualified };
+        }
+        allocator.free(qualified);
+    }
+
+    return null;
+}
+
 fn resolveSymbol(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?Value {
     if (env.get(name)) |bound| return bound;
 
@@ -1835,6 +1896,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "with-exec-stub") or
         isSymbol(value, "with-exec") or
         isSymbol(value, "def!") or
+        isSymbol(value, "set!") or
         isSymbol(value, "deftest") or
         isSymbol(value, "use-fixtures") or
         isSymbol(value, "snapshot") or
@@ -5602,6 +5664,32 @@ test "eval supports quote, arithmetic, and let*" {
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 3), out.integer);
     }
+}
+
+test "eval supports set!" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(do (def! x 1) (set! x 2) x)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [x 1] (do (set! x 2) x))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(do (ns foo) (def! x 1) (set! x 2) x)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    try std.testing.expectError(error.UnboundSymbol, evalOne(allocator, env, "(set! y 1)"));
 }
 
 test "initCoreEnv defines *args* as empty vector" {

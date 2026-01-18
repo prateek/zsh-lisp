@@ -99,3 +99,4 @@
 2026-01-18 11:15 Make `pipe` default to `:stdio :inherit` (streaming); use `{:stdio :capture}` to capture output + update tests/docs
 2026-01-18 11:48 Add `require :as` namespace aliases for module symbols + check support + tests
 2026-01-18 12:10 Document + test `pipe` stdout/stderr file redirection (`:stdout`/`:stderr`) + shared redirect target handling
+2026-01-18 12:32 Add `set!` special form (mutate existing bindings) + check/LSP wiring + tests

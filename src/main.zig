@@ -3285,6 +3285,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "with-exec-stub")) return "`with-exec-stub` — temporarily stub `exec` results during tests.";
     if (std.mem.eql(u8, name, "with-exec")) return "`with-exec` — scope default exec options for nested `exec`/`pipe` (e.g. `:cwd`, `:env`, `:trace`).";
     if (std.mem.eql(u8, name, "def!")) return "`def!` — define a var in the current namespace.";
+    if (std.mem.eql(u8, name, "set!")) return "`set!` — update an existing binding.\n\nExample: `(let* [x 1] (set! x 2) x)`";
     if (std.mem.eql(u8, name, "let*")) return "`let*` — bind locals.";
     if (std.mem.eql(u8, name, "fn*")) return "`fn*` — create a function.";
     if (std.mem.eql(u8, name, "defmacro!")) return "`defmacro!` — define a macro.";
@@ -3754,6 +3755,7 @@ fn addStaticCompletionCandidates(
         "with-exec-stub",
         "with-exec",
         "def!",
+        "set!",
         "let*",
         "fn*",
         "defmacro!",

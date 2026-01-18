@@ -447,6 +447,18 @@ const Checker = struct {
         return scope.markUsed(name);
     }
 
+    fn isDefinedOrPromised(self: *Checker, scope: *Scope, name: []const u8, realized: usize) bool {
+        if (self.promisedIndex(name, realized) != null) return true;
+
+        var current: ?*Scope = scope;
+        while (current) |s| {
+            if (s.bindings.getPtr(name) != null) return true;
+            current = s.parent;
+        }
+
+        return false;
+    }
+
     fn pushPromised(self: *Checker, name: []const u8) CheckError!usize {
         const previous_len = self.promised.items.len;
         try self.promised.append(name);
@@ -550,6 +562,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "with-exec-stub")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
+            if (std.mem.eql(u8, sym, "set!")) return self.checkSetBang(scope, items, realized);
             if (std.mem.eql(u8, sym, "let*")) return self.checkLet(scope, items, realized);
             if (std.mem.eql(u8, sym, "fn*")) return self.checkFn(scope, items, realized, .delayed);
             if (std.mem.eql(u8, sym, "defmacro!")) return self.checkDefmacro(scope, items, realized);
@@ -843,6 +856,36 @@ const Checker = struct {
         for (items[1..]) |arg| try self.checkValue(scope, arg, realized);
     }
 
+    fn checkSetBang(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len < 3) return;
+
+        const name = switch (items[1]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+
+        var bound = self.isDefinedOrPromised(scope, name, realized);
+        if (!bound) {
+            if (std.mem.indexOfScalar(u8, name, '/') != null) {
+                if (try self.aliasedLookupAlloc(name)) |aliased| {
+                    defer self.allocator.free(aliased);
+                    bound = self.isDefinedOrPromised(scope, aliased, realized);
+                }
+            } else {
+                if (try self.qualifiedLookupAlloc(name)) |qualified| {
+                    defer self.allocator.free(qualified);
+                    bound = self.isDefinedOrPromised(scope, qualified, realized);
+                }
+            }
+        }
+
+        if (!bound) {
+            try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
+        }
+
+        try self.checkValue(scope, items[2], realized);
+    }
+
     fn checkDef(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len < 3) return;
 
@@ -1132,6 +1175,38 @@ test "checkForms reports unbound symbol" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.unbound_symbol, diags[0].kind);
     try std.testing.expectEqualStrings("foo", diags[0].symbol);
+}
+
+test "checkForms treats set! as a special form" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(let* [x 1] (set! x 2) x)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms reports unbound symbol for set! target" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(set! x 1)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unbound_symbol, diags[0].kind);
+    try std.testing.expectEqualStrings("x", diags[0].symbol);
 }
 
 test "checkForms ignores quoted forms" {
