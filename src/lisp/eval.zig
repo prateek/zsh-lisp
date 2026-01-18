@@ -1419,6 +1419,29 @@ fn resolveDepsPathAlloc(allocator: std.mem.Allocator, start_dir: []const u8, pat
     return null;
 }
 
+fn resolveLoadPathFromEnvAlloc(allocator: std.mem.Allocator, path: []const u8) anyerror!?[]u8 {
+    const load_path = std.process.getEnvVarOwned(allocator, "ZSH_LISP_PATH") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableNotFound => return null,
+        else => return null,
+    };
+    defer allocator.free(load_path);
+
+    const delimiter: u8 = if (builtin_mod.os.tag == .windows) ';' else ':';
+    var it = std.mem.splitScalar(u8, load_path, delimiter);
+    while (it.next()) |segment| {
+        const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+        if (trimmed.len == 0) continue;
+
+        const joined = try std.fs.path.join(allocator, &[_][]const u8{ trimmed, path });
+        defer allocator.free(joined);
+
+        if (try realpathAllocOrNull(allocator, joined)) |resolved| return resolved;
+    }
+
+    return null;
+}
+
 fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const u8) anyerror![]u8 {
     if (std.fs.path.isAbsolute(path)) {
         return std.fs.cwd().realpathAlloc(allocator, path);
@@ -1430,6 +1453,7 @@ fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const 
         defer allocator.free(joined);
         if (try realpathAllocOrNull(allocator, joined)) |resolved| return resolved;
         if (try resolveDepsPathAlloc(allocator, dir, path)) |resolved| return resolved;
+        if (try resolveLoadPathFromEnvAlloc(allocator, path)) |resolved| return resolved;
         return std.fs.cwd().realpathAlloc(allocator, joined);
     }
 
@@ -1438,6 +1462,7 @@ fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const 
     const cwd_abs = try std.fs.cwd().realpathAlloc(allocator, ".");
     defer allocator.free(cwd_abs);
     if (try resolveDepsPathAlloc(allocator, cwd_abs, path)) |resolved| return resolved;
+    if (try resolveLoadPathFromEnvAlloc(allocator, path)) |resolved| return resolved;
 
     return std.fs.cwd().realpathAlloc(allocator, path);
 }
@@ -7517,6 +7542,79 @@ test "load/require accept module symbols (foo.bar => foo/bar.zl)" {
     }
     {
         var out = try evalOne(allocator, env, "(require foo.bar.zl)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "foo.bar/meaning");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "load/require resolve paths under $ZSH_LISP_PATH" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+    if (!builtin_mod.link_libc) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const env_var_name: [:0]const u8 = "ZSH_LISP_PATH";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("app");
+    try tmp.dir.makePath("libroot/foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "libroot/foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! meaning 42)
+        \\
+        ,
+    });
+
+    const app_abs = try tmp.dir.realpathAlloc(allocator, "app");
+    defer allocator.free(app_abs);
+
+    const libroot_abs = try tmp.dir.realpathAlloc(allocator, "libroot");
+    defer allocator.free(libroot_abs);
+
+    var prev_z: ?[:0]u8 = null;
+    defer if (prev_z) |z| allocator.free(z);
+
+    const prev_owned = std.process.getEnvVarOwned(allocator, env_var_name[0..env_var_name.len]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (prev_owned) |buf| {
+        defer allocator.free(buf);
+        prev_z = try allocator.dupeZ(u8, buf);
+    }
+
+    defer {
+        if (prev_z) |z| {
+            _ = setenv(env_var_name.ptr, z.ptr, 1);
+        } else {
+            _ = unsetenv(env_var_name.ptr);
+        }
+    }
+
+    const libroot_z = try allocator.dupeZ(u8, libroot_abs);
+    defer allocator.free(libroot_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), setenv(env_var_name.ptr, libroot_z.ptr, 1));
+
+    try setLoadDirOwned(allocator, rootEnv(env), app_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(require foo.bar)");
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
     }

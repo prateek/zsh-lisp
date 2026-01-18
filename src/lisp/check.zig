@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const shebang = @import("../shebang.zig");
 const Value = @import("value.zig").Value;
 const readAll = @import("reader.zig").readAll;
@@ -225,6 +226,29 @@ const Checker = struct {
         return null;
     }
 
+    fn resolveLoadPathFromEnvAlloc(self: *Checker, path: []const u8) CheckError!?[]u8 {
+        const load_path = std.process.getEnvVarOwned(self.allocator, "ZSH_LISP_PATH") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EnvironmentVariableNotFound => return null,
+            else => return null,
+        };
+        defer self.allocator.free(load_path);
+
+        const delimiter: u8 = if (builtin.os.tag == .windows) ';' else ':';
+        var it = std.mem.splitScalar(u8, load_path, delimiter);
+        while (it.next()) |segment| {
+            const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+            if (trimmed.len == 0) continue;
+
+            const joined = try std.fs.path.join(self.allocator, &[_][]const u8{ trimmed, path });
+            defer self.allocator.free(joined);
+
+            if (try self.realpathAllocOrNull(joined)) |resolved| return resolved;
+        }
+
+        return null;
+    }
+
     fn resolveLoadPathAlloc(self: *Checker, base_dir: []const u8, path: []const u8) CheckError!?[]u8 {
         if (std.fs.path.isAbsolute(path)) {
             return self.realpathAllocOrNull(path);
@@ -235,6 +259,7 @@ const Checker = struct {
 
         if (try self.realpathAllocOrNull(joined)) |resolved| return resolved;
         if (try self.resolveDepsPathAlloc(base_dir, path)) |resolved| return resolved;
+        if (try self.resolveLoadPathFromEnvAlloc(path)) |resolved| return resolved;
 
         return self.realpathAllocOrNull(path);
     }
@@ -1600,6 +1625,79 @@ test "checkFormsWithSourcePath treats defs from required modules as bound" {
     const main_source =
         \\(require foo.bar)
         \\(foo.bar/baz 1)
+    ;
+    const forms = try readAll(allocator, main_source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkFormsWithSourcePath(allocator, forms, main_path);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "checkFormsWithSourcePath resolves required modules under $ZSH_LISP_PATH" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!builtin.link_libc) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env_var_name: [:0]const u8 = "ZSH_LISP_PATH";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("app");
+    try tmp.dir.makePath("libroot/foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "libroot/foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! meaning 42)
+        ,
+    });
+
+    const app_abs = try tmp.dir.realpathAlloc(allocator, "app");
+    defer allocator.free(app_abs);
+    const libroot_abs = try tmp.dir.realpathAlloc(allocator, "libroot");
+    defer allocator.free(libroot_abs);
+
+    var prev_z: ?[:0]u8 = null;
+    defer if (prev_z) |z| allocator.free(z);
+
+    const prev_owned = std.process.getEnvVarOwned(allocator, env_var_name[0..env_var_name.len]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (prev_owned) |buf| {
+        defer allocator.free(buf);
+        prev_z = try allocator.dupeZ(u8, buf);
+    }
+
+    defer {
+        if (prev_z) |z| {
+            _ = setenv(env_var_name.ptr, z.ptr, 1);
+        } else {
+            _ = unsetenv(env_var_name.ptr);
+        }
+    }
+
+    const libroot_z = try allocator.dupeZ(u8, libroot_abs);
+    defer allocator.free(libroot_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), setenv(env_var_name.ptr, libroot_z.ptr, 1));
+
+    const main_path = try std.fs.path.join(allocator, &[_][]const u8{ app_abs, "main.zl" });
+    defer allocator.free(main_path);
+
+    const main_source =
+        \\(require foo.bar)
+        \\foo.bar/meaning
     ;
     const forms = try readAll(allocator, main_source);
     defer {

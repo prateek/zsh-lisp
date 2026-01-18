@@ -92,3 +92,4 @@
 2026-01-18 07:45 Add REPL `:sh <cmdline>` shortcut for running shell commandlines (`exec {:shell true :stdio :inherit :check false}`) + tests
 2026-01-18 08:05 Add core collection builtin `filter` + check/LSP wiring + tests
 2026-01-18 08:36 Make `check`/LSP preload defs from `(require ...)` / `(load ...)` targets so qualified symbols from dependencies don’t get flagged as unbound + tests
+2026-01-18 09:11 Add `$ZSH_LISP_PATH` search paths for load/require resolution (runtime + check)
