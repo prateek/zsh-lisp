@@ -715,6 +715,7 @@ const Scope = struct {
             "dissoc",
             "conj",
             "map",
+            "filter",
             "str",
             "pr-str",
             "slurp",

@@ -56,6 +56,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("dissoc", .{ .builtin = builtinDissoc });
     try env.set("conj", .{ .builtin = builtinConj });
     try env.set("map", .{ .builtin = builtinMap });
+    try env.set("filter", .{ .builtin = builtinFilter });
     try env.set("str", .{ .builtin = builtinStr });
     try env.set("pr-str", .{ .builtin = builtinPrStr });
     try env.set("slurp", .{ .builtin = builtinSlurp });
@@ -2255,6 +2256,34 @@ fn builtinMap(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
         var mapped = try callCallableValue(allocator, op, &call_args);
         errdefer mapped.deinit(allocator);
         try out.append(mapped);
+    }
+
+    return .{ .list = try out.toOwnedSlice() };
+}
+
+fn builtinFilter(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 2) return errors.failExpectedArity("filter", 2, 2, args.len);
+
+    const predicate = args[0];
+    const items = try sequenceItemsOrEmpty(args[1]);
+    if (items.len == 0) return .{ .list = try allocator.alloc(Value, 0) };
+
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    try out.ensureTotalCapacity(items.len);
+    for (items) |item| {
+        const call_args = [_]Value{item};
+        var keep = try callCallableValue(allocator, predicate, &call_args);
+        defer keep.deinit(allocator);
+        if (!isTruthy(keep)) continue;
+
+        var cloned = try item.clone(allocator);
+        errdefer cloned.deinit(allocator);
+        try out.append(cloned);
     }
 
     return .{ .list = try out.toOwnedSlice() };
@@ -5457,6 +5486,43 @@ test "collection builtins: map" {
 
     try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(map 1 [1])"));
     try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(map inc {:a 1})"));
+}
+
+test "collection builtins: filter" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(def! is2 (fn* [x] (= x 2)))");
+        defer out.deinit(allocator);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(filter is2 [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 1), out.list.len);
+        try std.testing.expectEqual(@as(i64, 2), out.list[0].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(filter is2 (list 1 2 3))");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 1), out.list.len);
+        try std.testing.expectEqual(@as(i64, 2), out.list[0].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(filter is2 nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 0), out.list.len);
+    }
+
+    try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(filter 1 [1])"));
+    try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(filter is2 {:a 1})"));
 }
 
 test "slurp reads file contents" {

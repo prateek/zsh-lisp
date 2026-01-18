@@ -90,3 +90,4 @@
 2026-01-18 06:46 Extend `zsh-lisp check` to flag suspicious `pipe` stages/args (shell-like commandlines and glob/tilde expansions) + tests
 2026-01-18 07:16 Add best-effort callsite (path/line/col) to `:trace` events for `exec`/`pipe` + tests
 2026-01-18 07:45 Add REPL `:sh <cmdline>` shortcut for running shell commandlines (`exec {:shell true :stdio :inherit :check false}`) + tests
+2026-01-18 08:05 Add core collection builtin `filter` + check/LSP wiring + tests
