@@ -3,7 +3,6 @@ const std = @import("std");
 const lisp = @import("lisp.zig");
 const shebang = @import("shebang.zig");
 const errors = @import("lisp/errors.zig");
-const Lambda = @import("lisp/value.zig").Lambda;
 
 const max_source_bytes = 16 * 1024 * 1024;
 
@@ -103,7 +102,7 @@ pub const Runtime = struct {
     pub fn callValue(self: *Runtime, callee_name: ?[]const u8, callee: lisp.Value, args: []const lisp.Value) anyerror!lisp.Value {
         return switch (callee) {
             .builtin => |func| try func(self.allocator, args),
-            .lambda, .macro => |func| try callLambda(self.allocator, callee_name, func, args),
+            .lambda, .macro => |func| try lisp.callLambda(self.allocator, callee_name, func, args),
             else => error.NotCallable,
         };
     }
@@ -127,25 +126,6 @@ fn evalForms(allocator: std.mem.Allocator, env: *lisp.Env, forms: []const lisp.V
     }
 
     return last;
-}
-
-fn callLambda(
-    allocator: std.mem.Allocator,
-    callee_name: ?[]const u8,
-    func: *Lambda,
-    args: []const lisp.Value,
-) anyerror!lisp.Value {
-    if (args.len != func.params.len) return errors.failExpectedArity(callee_name, func.params.len, func.params.len, args.len);
-
-    const captured_env: *lisp.Env = @ptrCast(@alignCast(func.env_ptr));
-    const call_env = try lisp.Env.create(allocator, captured_env);
-    defer call_env.deinit();
-
-    for (func.params, args) |name, arg| {
-        try call_env.set(name, arg);
-    }
-
-    return evalForms(allocator, call_env, func.body);
 }
 
 test "Runtime evaluates source (ignores shebang) and can call functions" {

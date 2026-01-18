@@ -203,6 +203,7 @@ Should:
 
 Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
+- Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
 - Fast startup for scripts (compile cache + prelude snapshots).
 - Status (prototype, 2026-01-17): Add an on-disk reader parse cache for file evaluation (`run`/`load`/`require`) under `.zsh-lisp/cache/parse/` (stores forms + SourceMap spans; invalidated by content hash).
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).

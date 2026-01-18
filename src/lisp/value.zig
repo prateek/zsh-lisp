@@ -13,6 +13,65 @@ pub const Lambda = struct {
     env_release: *const fn (*anyopaque) void,
     params: [][]u8,
     body: []Value,
+    compiled: ?Compiled = null,
+
+    pub const ListKind = enum(u8) {
+        call,
+        quote,
+        if_,
+        do,
+        ns,
+        load,
+        require,
+        with_exec_stub,
+        with_exec,
+        def,
+        deftest,
+        use_fixtures,
+        snapshot,
+        defmacro,
+        let_,
+        fn_,
+        macroexpand,
+        run_tests,
+    };
+
+    pub const CompiledList = struct {
+        kind: ListKind,
+        items: []const Value,
+        compiled_items: []CompiledExpr,
+        head_token: ?[]const u8,
+    };
+
+    pub const CompiledMapEntry = struct {
+        key: CompiledExpr,
+        value: CompiledExpr,
+    };
+
+    pub const CompiledExpr = union(enum) {
+        nil,
+        boolean: bool,
+        integer: i64,
+        float: f64,
+        string: []const u8,
+        symbol: []const u8,
+        keyword: []const u8,
+        list: CompiledList,
+        vector: []CompiledExpr,
+        map: []CompiledMapEntry,
+        set: []CompiledExpr,
+        raw: *const Value,
+    };
+
+    pub const Compiled = struct {
+        arena: std.heap.ArenaAllocator,
+        body: []CompiledExpr,
+
+        pub fn deinit(self: *Compiled) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -86,6 +145,11 @@ pub const Lambda = struct {
         const allocator = self.allocator;
         const env_ptr = self.env_ptr;
         const env_release = self.env_release;
+
+        if (self.compiled) |*compiled| {
+            compiled.deinit();
+            self.compiled = null;
+        }
 
         for (self.params) |param| allocator.free(param);
         allocator.free(self.params);

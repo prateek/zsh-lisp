@@ -11,6 +11,7 @@ pub const ReadAllWithSourceMapResult = @import("lisp/reader.zig").ReadAllWithSou
 pub const readAllWithSourceMapCached = @import("lisp/parse_cache.zig").readAllWithSourceMapCached;
 pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
+pub const callLambda = @import("lisp/eval.zig").callLambda;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
 pub const setLoadDirFromPath = @import("lisp/eval.zig").setLoadDirFromPath;
 pub const setTraceWriter = @import("lisp/eval.zig").setTraceWriter;

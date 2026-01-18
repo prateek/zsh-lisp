@@ -150,7 +150,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     switch (op) {
         .macro => |func| {
-            var expanded = try callLambda(allocator, func, items[1..]);
+            var expanded = try callLambda(allocator, null, func, items[1..]);
             defer expanded.deinit(allocator);
             return eval(allocator, env, expanded);
         },
@@ -162,7 +162,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     return switch (op) {
         .builtin => |func| try func(allocator, args),
-        .lambda => |func| try callLambda(allocator, func, args),
+        .lambda => |func| try callLambda(allocator, null, func, args),
         else => error.NotCallable,
     };
 }
@@ -579,7 +579,7 @@ fn ownedTestFixtures(allocator: std.mem.Allocator, root: *Env) anyerror!OwnedTes
 
 fn callCallable0Discard(allocator: std.mem.Allocator, callable: Value) anyerror!void {
     var out = switch (callable) {
-        .lambda => |func| try callLambda(allocator, func, &.{}),
+        .lambda => |func| try callLambda(allocator, null, func, &.{}),
         .builtin => |func| try func(allocator, &.{}),
         else => return error.NotCallable,
     };
@@ -603,6 +603,8 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 
     var fn_value: Value = .{ .lambda = lambda };
     errdefer fn_value.deinit(allocator);
+
+    try compileLambdaBody(lambda);
 
     const root = rootEnv(env);
     try root.set(qualified_name, fn_value);
@@ -773,7 +775,7 @@ fn macroExpandAll(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror
             else => break,
         };
 
-        var expanded = try callLambda(allocator, func, list_items[1..]);
+        var expanded = try callLambda(allocator, null, func, list_items[1..]);
         errdefer expanded.deinit(allocator);
 
         current.deinit(allocator);
@@ -798,6 +800,332 @@ fn evalForms(allocator: std.mem.Allocator, env: *Env, forms: []const Value) anye
     }
 
     return last;
+}
+
+fn compileLambdaBody(func: *Lambda) std.mem.Allocator.Error!void {
+    if (func.compiled != null) return;
+
+    const allocator = func.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const compiled_body = try compileExprSlice(a, func.body);
+
+    func.compiled = .{
+        .arena = arena,
+        .body = compiled_body,
+    };
+}
+
+fn compileExprSlice(allocator: std.mem.Allocator, items: []const Value) std.mem.Allocator.Error![]Lambda.CompiledExpr {
+    const out = try allocator.alloc(Lambda.CompiledExpr, items.len);
+    for (items, 0..) |_, i| out[i] = try compileExpr(allocator, &items[i]);
+    return out;
+}
+
+fn compileExpr(allocator: std.mem.Allocator, value: *const Value) std.mem.Allocator.Error!Lambda.CompiledExpr {
+    return switch (value.*) {
+        .nil => .nil,
+        .boolean => |b| .{ .boolean = b },
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        .string => |buf| .{ .string = buf },
+        .symbol => |buf| .{ .symbol = buf },
+        .keyword => |buf| .{ .keyword = buf },
+        .list => |items| blk: {
+            const compiled_items = try compileExprSlice(allocator, items);
+
+            const head_token: ?[]const u8 = if (items.len == 0) null else switch (items[0]) {
+                .symbol => |sym| sym,
+                else => null,
+            };
+
+            break :blk .{
+                .list = .{
+                    .kind = compileListKind(items),
+                    .items = items,
+                    .compiled_items = compiled_items,
+                    .head_token = head_token,
+                },
+            };
+        },
+        .vector => |items| blk: {
+            break :blk .{ .vector = try compileExprSlice(allocator, items) };
+        },
+        .set => |items| blk: {
+            break :blk .{ .set = try compileExprSlice(allocator, items) };
+        },
+        .map => |entries| blk: {
+            const out = try allocator.alloc(Lambda.CompiledMapEntry, entries.len);
+            for (entries, 0..) |entry, i| {
+                out[i] = .{
+                    .key = try compileExpr(allocator, &entry.key),
+                    .value = try compileExpr(allocator, &entry.value),
+                };
+            }
+            break :blk .{ .map = out };
+        },
+        else => .{ .raw = value },
+    };
+}
+
+fn compileListKind(items: []const Value) Lambda.ListKind {
+    if (items.len == 0) return .call;
+    const head = switch (items[0]) {
+        .symbol => |sym| sym,
+        else => return .call,
+    };
+
+    if (std.mem.eql(u8, head, "quote")) return .quote;
+    if (std.mem.eql(u8, head, "if")) return .if_;
+    if (std.mem.eql(u8, head, "do")) return .do;
+    if (std.mem.eql(u8, head, "ns")) return .ns;
+    if (std.mem.eql(u8, head, "load")) return .load;
+    if (std.mem.eql(u8, head, "require")) return .require;
+    if (std.mem.eql(u8, head, "with-exec-stub")) return .with_exec_stub;
+    if (std.mem.eql(u8, head, "with-exec")) return .with_exec;
+    if (std.mem.eql(u8, head, "def!")) return .def;
+    if (std.mem.eql(u8, head, "deftest")) return .deftest;
+    if (std.mem.eql(u8, head, "use-fixtures")) return .use_fixtures;
+    if (std.mem.eql(u8, head, "snapshot")) return .snapshot;
+    if (std.mem.eql(u8, head, "defmacro!")) return .defmacro;
+    if (std.mem.eql(u8, head, "let*")) return .let_;
+    if (std.mem.eql(u8, head, "fn*")) return .fn_;
+    if (std.mem.eql(u8, head, "macroexpand")) return .macroexpand;
+    if (std.mem.eql(u8, head, "run-tests")) return .run_tests;
+
+    return .call;
+}
+
+fn evalCompiledForms(allocator: std.mem.Allocator, env: *Env, forms: []const Lambda.CompiledExpr) anyerror!Value {
+    var last: Value = .nil;
+    errdefer last.deinit(allocator);
+
+    for (forms) |form| {
+        const next = try evalCompiled(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
+    }
+
+    return last;
+}
+
+fn evalCompiled(allocator: std.mem.Allocator, env: *Env, form: Lambda.CompiledExpr) anyerror!Value {
+    errors.clearContext();
+    return switch (form) {
+        .nil => .nil,
+        .boolean => |b| .{ .boolean = b },
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        .string => |buf| blk: {
+            const owned = try allocator.dupe(u8, buf);
+            errors.propagateSpanForClone(allocator, buf, owned);
+            break :blk .{ .string = owned };
+        },
+        .keyword => |buf| blk: {
+            const owned = try allocator.dupe(u8, buf);
+            errors.propagateSpanForClone(allocator, buf, owned);
+            break :blk .{ .keyword = owned };
+        },
+        .symbol => |name| {
+            const bound = try resolveSymbol(allocator, env, name) orelse {
+                const pushed = errors.pushTraceFrame(name, name);
+                defer if (pushed) errors.popTraceFrame();
+                errdefer errors.captureTraceIfEmpty();
+                return errors.failUnboundSymbol(name);
+            };
+            return try bound.clone(allocator);
+        },
+        .list => |list| try evalCompiledList(allocator, env, &list),
+        .vector => |items| .{ .vector = try evalCompiledValues(allocator, env, items) },
+        .map => |entries| .{ .map = try evalCompiledEntries(allocator, env, entries) },
+        .set => |items| .{ .set = try evalCompiledSetValues(allocator, env, items) },
+        .raw => |value_ptr| try eval(allocator, env, value_ptr.*),
+    };
+}
+
+fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len == 0) return .{ .list = try allocator.alloc(Value, 0) };
+
+    const compiled = switch (list.kind) {
+        .quote, .if_, .do, .def, .let_, .call => true,
+        else => false,
+    };
+
+    if (!compiled) return eval(allocator, env, .{ .list = @constCast(list.items) });
+
+    const head_token = list.head_token;
+    const head_label = head_token orelse "<call>";
+    const pushed = errors.pushTraceFrame(head_label, head_token);
+    defer if (pushed) errors.popTraceFrame();
+    errdefer errors.captureTraceIfEmpty();
+
+    return switch (list.kind) {
+        .quote => try evalQuote(allocator, list.items),
+        .if_ => try evalIfCompiled(allocator, env, list),
+        .do => try evalDoCompiled(allocator, env, list),
+        .def => try evalDefCompiled(allocator, env, list),
+        .let_ => try evalLetCompiled(allocator, env, list),
+        .call => try evalCallCompiled(allocator, env, list),
+        else => unreachable,
+    };
+}
+
+fn evalIfCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len < 3 or list.items.len > 4) return errors.failExpectedArity("if", 2, 3, list.items.len - 1);
+
+    var cond = try evalCompiled(allocator, env, list.compiled_items[1]);
+    defer cond.deinit(allocator);
+
+    if (isTruthy(cond)) return evalCompiled(allocator, env, list.compiled_items[2]);
+    if (list.items.len == 4) return evalCompiled(allocator, env, list.compiled_items[3]);
+    return .nil;
+}
+
+fn evalDoCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    return evalCompiledForms(allocator, env, list.compiled_items[1..]);
+}
+
+fn evalDefCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len != 3) return errors.failExpectedArity("def!", 2, 2, list.items.len - 1);
+
+    const name = switch (list.items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    const name_buf = try qualifiedNameAlloc(allocator, env, name);
+    defer if (name_buf) |buf| allocator.free(buf);
+    const qualified_name = name_buf orelse name;
+
+    var value = try evalCompiled(allocator, env, list.compiled_items[2]);
+    errdefer value.deinit(allocator);
+    try env.set(qualified_name, value);
+    return value;
+}
+
+fn evalLetCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len < 3) return errors.failExpectedArity("let*", 2, null, list.items.len - 1);
+
+    const bindings_raw = switch (list.items[1]) {
+        .vector => |vec| vec,
+        else => return error.ExpectedVector,
+    };
+    if (bindings_raw.len % 2 != 0) return error.ExpectedEvenBindings;
+
+    const bindings_compiled = switch (list.compiled_items[1]) {
+        .vector => |vec| vec,
+        else => return error.ExpectedVector,
+    };
+
+    const child = try Env.create(allocator, env);
+    defer child.deinit();
+
+    var i: usize = 0;
+    while (i < bindings_raw.len) : (i += 2) {
+        const name = switch (bindings_raw[i]) {
+            .symbol => |sym| sym,
+            else => return error.ExpectedSymbol,
+        };
+
+        var value = try evalCompiled(allocator, child, bindings_compiled[i + 1]);
+        defer value.deinit(allocator);
+        try child.set(name, value);
+    }
+
+    return evalCompiledForms(allocator, child, list.compiled_items[2..]);
+}
+
+fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    var op = try evalCompiled(allocator, env, list.compiled_items[0]);
+    defer op.deinit(allocator);
+
+    switch (op) {
+        .macro => |func| {
+            var expanded = try callLambda(allocator, null, func, list.items[1..]);
+            defer expanded.deinit(allocator);
+            return eval(allocator, env, expanded);
+        },
+        else => {},
+    }
+
+    const args = try evalCompiledValues(allocator, env, list.compiled_items[1..]);
+    defer deinitValues(allocator, args);
+
+    return switch (op) {
+        .builtin => |func| try func(allocator, args),
+        .lambda => |func| try callLambda(allocator, null, func, args),
+        else => error.NotCallable,
+    };
+}
+
+fn evalCompiledValues(allocator: std.mem.Allocator, env: *Env, items: []const Lambda.CompiledExpr) anyerror![]Value {
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    for (items) |item| {
+        var evaluated = try evalCompiled(allocator, env, item);
+        errdefer evaluated.deinit(allocator);
+        try out.append(evaluated);
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn evalCompiledSetValues(allocator: std.mem.Allocator, env: *Env, items: []const Lambda.CompiledExpr) anyerror![]Value {
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    for (items) |item| {
+        var evaluated = try evalCompiled(allocator, env, item);
+        errdefer evaluated.deinit(allocator);
+
+        if (sliceContainsValue(out.items, evaluated)) {
+            evaluated.deinit(allocator);
+            continue;
+        }
+
+        try out.append(evaluated);
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn evalCompiledEntries(allocator: std.mem.Allocator, env: *Env, entries: []const Lambda.CompiledMapEntry) anyerror![]MapEntry {
+    var out = std.array_list.Managed(MapEntry).init(allocator);
+    errdefer {
+        for (out.items) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        out.deinit();
+    }
+
+    for (entries) |entry| {
+        var key = try evalCompiled(allocator, env, entry.key);
+        errdefer key.deinit(allocator);
+
+        var value = try evalCompiled(allocator, env, entry.value);
+        errdefer value.deinit(allocator);
+
+        if (findEntryIndex(out.items, key)) |idx| {
+            out.items[idx].value.deinit(allocator);
+            out.items[idx].value = value;
+
+            key.deinit(allocator);
+        } else {
+            try out.append(.{ .key = key, .value = value });
+        }
+    }
+
+    return out.toOwnedSlice();
 }
 
 fn envRetainOpaque(ptr: *anyopaque) void {
@@ -830,11 +1158,13 @@ fn evalFn(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 
     const captured_env: *anyopaque = @ptrCast(env);
     const lambda = try Lambda.create(allocator, captured_env, envRetainOpaque, envReleaseOpaque, params, items[2..]);
+    errdefer lambda.release();
+    try compileLambdaBody(lambda);
     return .{ .lambda = lambda };
 }
 
-fn callLambda(allocator: std.mem.Allocator, func: *Lambda, args: []const Value) anyerror!Value {
-    if (args.len != func.params.len) return errors.failExpectedArity(null, func.params.len, func.params.len, args.len);
+pub fn callLambda(allocator: std.mem.Allocator, callee_name: ?[]const u8, func: *Lambda, args: []const Value) anyerror!Value {
+    if (args.len != func.params.len) return errors.failExpectedArity(callee_name, func.params.len, func.params.len, args.len);
 
     const captured_env: *Env = @ptrCast(@alignCast(func.env_ptr));
     const call_env = try Env.create(allocator, captured_env);
@@ -843,6 +1173,7 @@ fn callLambda(allocator: std.mem.Allocator, func: *Lambda, args: []const Value) 
     for (func.params, args) |name, arg| {
         try call_env.set(name, arg);
     }
+    if (func.compiled) |compiled| return evalCompiledForms(allocator, call_env, compiled.body);
     return evalForms(allocator, call_env, func.body);
 }
 
@@ -1900,7 +2231,7 @@ fn builtinConj(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 fn callCallableValue(allocator: std.mem.Allocator, callee: Value, args: []const Value) anyerror!Value {
     return switch (callee) {
         .builtin => |func| try func(allocator, args),
-        .lambda => |func| try callLambda(allocator, func, args),
+        .lambda => |func| try callLambda(allocator, null, func, args),
         else => error.NotCallable,
     };
 }
@@ -4471,7 +4802,7 @@ fn evalRunTests(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
         }
 
         if (test_err == null) {
-            var out = callLambda(allocator, func, &.{}) catch |err| blk: {
+            var out = callLambda(allocator, null, func, &.{}) catch |err| blk: {
                 test_err = err;
                 test_err_message = errorMessageAlloc(allocator, err);
                 break :blk .nil;
