@@ -825,7 +825,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         allocator.free(forms);
     }
 
-    const diags = zsh_lisp.lisp.checkForms(allocator, forms) catch |err| {
+    const diags = zsh_lisp.lisp.checkFormsWithSourcePath(allocator, forms, cache_key) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -2231,6 +2231,92 @@ const LspInitializeResult = struct {
     } = .{},
 };
 
+fn uriHexDigitValue(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn uriPercentDecodedLength(uri: []const u8) ?usize {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < uri.len) {
+        if (uri[i] != '%') {
+            out_len += 1;
+            i += 1;
+            continue;
+        }
+
+        if (i + 2 >= uri.len) return null;
+        _ = uriHexDigitValue(uri[i + 1]) orelse return null;
+        _ = uriHexDigitValue(uri[i + 2]) orelse return null;
+        out_len += 1;
+        i += 3;
+    }
+
+    return out_len;
+}
+
+fn uriPercentDecodeAlloc(allocator: std.mem.Allocator, uri: []const u8) std.mem.Allocator.Error!?[]u8 {
+    const out_len = uriPercentDecodedLength(uri) orelse return null;
+    const out = try allocator.alloc(u8, out_len);
+    var keep_out = false;
+    defer if (!keep_out) allocator.free(out);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < uri.len) {
+        if (uri[i] != '%') {
+            out[j] = uri[i];
+            j += 1;
+            i += 1;
+            continue;
+        }
+
+        const hi = uriHexDigitValue(uri[i + 1]) orelse return null;
+        const lo = uriHexDigitValue(uri[i + 2]) orelse return null;
+        out[j] = (hi << 4) | lo;
+        j += 1;
+        i += 3;
+    }
+
+    keep_out = true;
+    return out;
+}
+
+fn looksLikeWindowsDrivePathWithLeadingSlash(path: []const u8) bool {
+    if (path.len < 4) return false;
+    if (path[0] != '/') return false;
+    if (!std.ascii.isAlphabetic(path[1])) return false;
+    return path[2] == ':' and path[3] == '/';
+}
+
+fn lspUriToPathAlloc(allocator: std.mem.Allocator, uri: []const u8) std.mem.Allocator.Error!?[]u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) return null;
+
+    var path_part = uri["file://".len..];
+    if (std.mem.startsWith(u8, path_part, "localhost/")) {
+        path_part = path_part["localhost".len..];
+    } else if (path_part.len > 0 and path_part[0] != '/') {
+        return null;
+    }
+
+    var decoded = (try uriPercentDecodeAlloc(allocator, path_part)) orelse return null;
+    errdefer allocator.free(decoded);
+
+    if (builtin.os.tag == .windows and looksLikeWindowsDrivePathWithLeadingSlash(decoded)) {
+        const normalized = try allocator.alloc(u8, decoded.len - 1);
+        @memcpy(normalized, decoded[1..]);
+        allocator.free(decoded);
+        decoded = normalized;
+    }
+
+    return decoded;
+}
+
 const LspServer = struct {
     allocator: std.mem.Allocator,
     stdout: *std.io.Writer,
@@ -2579,7 +2665,10 @@ const LspServer = struct {
             parsed.source_map.deinit(self.allocator);
         }
 
-        const diags = zsh_lisp.lisp.checkForms(self.allocator, parsed.forms) catch |err| {
+        const uri_path = lspUriToPathAlloc(self.allocator, uri) catch null;
+        defer if (uri_path) |buf| self.allocator.free(buf);
+
+        const diags = zsh_lisp.lisp.checkFormsWithSourcePath(self.allocator, parsed.forms, if (uri_path) |p| p else null) catch |err| {
             const msg = try std.fmt.allocPrint(self.allocator, "Check error: {s}", .{@errorName(err)});
             try owned_messages.append(msg);
             try diagnostics.append(.{
@@ -6043,6 +6132,26 @@ test "LspWorkspaceEdit JSON stringifies with changes mapping" {
         "{\"changes\":{\"file:///tmp/main.zl\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"y\"}]}}",
         out.written(),
     );
+}
+
+test "lspUriToPathAlloc percent-decodes file URIs" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/hello%20world.zl";
+    const path = (try lspUriToPathAlloc(allocator, uri)) orelse return error.TestExpectedEqual;
+    defer allocator.free(path);
+
+    try std.testing.expectEqualStrings("/tmp/hello world.zl", path);
+}
+
+test "lspUriToPathAlloc returns null for invalid percent escapes" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/%ZZ";
+    const path = try lspUriToPathAlloc(allocator, uri);
+    defer if (path) |buf| allocator.free(buf);
+
+    try std.testing.expect(path == null);
 }
 
 test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {

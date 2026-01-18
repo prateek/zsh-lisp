@@ -28,6 +28,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce default budgets with `--check` (defaults apply only when no budget flags are provided), override via `--check --max-startup-p95-ms <n> --max-eval-ns-per-op <n>`)
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.
+- LSP `uri` values are `file://` URIs; if you need a filesystem path (e.g. resolving file-relative `load`/`require` in diagnostics), strip `file://` and percent-decode.
 - LSP diagnostics locate spans via `SourceMap` using the token slice pointer/len; set `diag.symbol` to an existing token slice (not a constant string) so it can be mapped.
 - `SourceMap` keys are token slice pointer/len, so cloning token strings breaks span lookup; if you clone forms (e.g. `Lambda.create` cloning bodies), propagate spans from the original token slice to the cloned slice (see `src/lisp/errors.zig` `propagateSpanForClone`, called from `Value.clone`).
 - CLI diagnostics with spans (e.g. `zsh-lisp check`): parse with `readAllWithSourceMapCached` on `shebang.splitShebang(source).rest` (use an absolute path as the cache key) and add the shebang `base_offset` when computing `path:line:col`.

@@ -24,3 +24,4 @@ pub const clearReaderErrorContext = @import("lisp/reader_diagnostics.zig").clear
 pub const Diagnostic = @import("lisp/check.zig").Diagnostic;
 pub const DiagnosticKind = @import("lisp/check.zig").DiagnosticKind;
 pub const checkForms = @import("lisp/check.zig").checkForms;
+pub const checkFormsWithSourcePath = @import("lisp/check.zig").checkFormsWithSourcePath;

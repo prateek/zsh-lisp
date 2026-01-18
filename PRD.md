@@ -188,6 +188,7 @@ Must:
   - unsafe string interpolation when building command lines
 - CLI integration: `zsh-lisp check`.
 - Status (prototype, 2026-01-16): `zsh-lisp check <file>` reports unbound symbols without executing code.
+- Status (prototype, 2026-01-18): `zsh-lisp check <file>` (and LSP diagnostics) treat names defined in literal `(require ...)` / `(load ...)` targets as bound, so qualified symbols from dependencies don’t get flagged as unbound.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` also reports unused locals (names starting with `_` are ignored).
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags unreachable `if` branches when the condition is a constant value.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags suspicious `(exec ...)` calls that look like shell commandlines without `:shell true`.

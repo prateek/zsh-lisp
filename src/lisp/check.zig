@@ -1,4 +1,5 @@
 const std = @import("std");
+const shebang = @import("../shebang.zig");
 const Value = @import("value.zig").Value;
 const readAll = @import("reader.zig").readAll;
 
@@ -21,7 +22,13 @@ pub const Diagnostic = struct {
 
 pub const CheckError = std.mem.Allocator.Error;
 
+const max_import_bytes = 16 * 1024 * 1024;
+
 pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError![]Diagnostic {
+    return checkFormsWithSourcePath(allocator, forms, null);
+}
+
+pub fn checkFormsWithSourcePath(allocator: std.mem.Allocator, forms: []const Value, source_path: ?[]const u8) CheckError![]Diagnostic {
     var diags = std.array_list.Managed(Diagnostic).init(allocator);
     errdefer diags.deinit();
 
@@ -49,6 +56,8 @@ pub fn checkForms(allocator: std.mem.Allocator, forms: []const Value) CheckError
         .owned_names = &owned_names,
     };
 
+    try checker.preloadLoadOrRequire(&scope, source_path, forms);
+
     for (forms) |form| {
         try checker.checkValue(&scope, form, 0);
     }
@@ -67,11 +76,270 @@ const Checker = struct {
     fn qualifiedNameOwned(self: *Checker, name: []const u8) CheckError![]const u8 {
         if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
         const ns = self.current_ns orelse return name;
+        return self.internOwnedQualifiedName(ns, name);
+    }
 
+    fn internOwnedString(self: *Checker, text: []const u8) CheckError![]const u8 {
+        const owned = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned);
+        try self.owned_names.append(owned);
+        return owned;
+    }
+
+    fn internOwnedQualifiedName(self: *Checker, ns: []const u8, name: []const u8) CheckError![]const u8 {
         const owned = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ns, name });
         errdefer self.allocator.free(owned);
         try self.owned_names.append(owned);
         return owned;
+    }
+
+    fn preloadLoadOrRequire(self: *Checker, scope: *Scope, source_path: ?[]const u8, forms: []const Value) CheckError!void {
+        const path = source_path orelse return;
+
+        var base_dir = std.fs.path.dirname(path) orelse ".";
+        var base_dir_buf: ?[]u8 = null;
+        defer if (base_dir_buf) |buf| self.allocator.free(buf);
+
+        if (!std.fs.path.isAbsolute(base_dir)) {
+            base_dir_buf = try self.realpathAllocOrNull(base_dir);
+            if (base_dir_buf) |abs| base_dir = abs;
+        }
+
+        var visited: std.StringHashMapUnmanaged(void) = .empty;
+        defer visited.deinit(self.allocator);
+
+        const root = scope.root();
+        for (forms) |form| {
+            try self.preloadFromValue(root, &visited, base_dir, form);
+        }
+    }
+
+    fn preloadFromValue(
+        self: *Checker,
+        scope: *Scope,
+        visited: *std.StringHashMapUnmanaged(void),
+        base_dir: []const u8,
+        value: Value,
+    ) CheckError!void {
+        switch (value) {
+            .list => |items| {
+                if (items.len == 0) return;
+
+                const head_sym = switch (items[0]) {
+                    .symbol => |sym| sym,
+                    else => null,
+                };
+
+                if (head_sym) |sym| {
+                    if (std.mem.eql(u8, sym, "quote")) return;
+
+                    if (isLoadOrRequireHead(sym)) {
+                        try self.preloadFromLoadOrRequireList(scope, visited, base_dir, items);
+                        return;
+                    }
+                }
+
+                for (items) |item| try self.preloadFromValue(scope, visited, base_dir, item);
+            },
+            .vector => |items| {
+                for (items) |item| try self.preloadFromValue(scope, visited, base_dir, item);
+            },
+            .map => |entries| {
+                for (entries) |entry| {
+                    try self.preloadFromValue(scope, visited, base_dir, entry.key);
+                    try self.preloadFromValue(scope, visited, base_dir, entry.value);
+                }
+            },
+            .set => |items| {
+                for (items) |item| try self.preloadFromValue(scope, visited, base_dir, item);
+            },
+            else => {},
+        }
+    }
+
+    fn isLoadOrRequireHead(sym: []const u8) bool {
+        return std.mem.eql(u8, sym, "load") or std.mem.eql(u8, sym, "require");
+    }
+
+    const LoadSpec = struct {
+        path: []const u8,
+        owned: ?[]u8,
+
+        fn deinit(self: LoadSpec, allocator: std.mem.Allocator) void {
+            if (self.owned) |buf| allocator.free(buf);
+        }
+    };
+
+    fn moduleSymbolToPathAlloc(allocator: std.mem.Allocator, sym: []const u8) CheckError![]u8 {
+        const has_ext = std.mem.endsWith(u8, sym, ".zl");
+        const extra_len: usize = if (has_ext) 0 else ".zl".len;
+        const ext_dot_index: usize = if (has_ext) sym.len - ".zl".len else 0;
+
+        var out = try allocator.alloc(u8, sym.len + extra_len);
+        errdefer allocator.free(out);
+
+        const sep = std.fs.path.sep;
+        for (sym, 0..) |c, i| {
+            const is_extension_dot = has_ext and c == '.' and i == ext_dot_index;
+            const is_sep = c == '/' or c == '\\' or (c == '.' and !is_extension_dot);
+            out[i] = if (is_sep) sep else c;
+        }
+
+        if (!has_ext) @memcpy(out[sym.len..], ".zl");
+        return out;
+    }
+
+    fn loadSpecFromValue(self: *Checker, value: Value) CheckError!?LoadSpec {
+        const unquoted = unquoteOnce(value);
+        return switch (unquoted) {
+            .string => |s| .{ .path = s, .owned = null },
+            .symbol => |sym| blk: {
+                const buf = try moduleSymbolToPathAlloc(self.allocator, sym);
+                break :blk .{ .path = buf, .owned = buf };
+            },
+            else => null,
+        };
+    }
+
+    fn realpathAllocOrNull(self: *Checker, path: []const u8) CheckError!?[]u8 {
+        const out = std.fs.cwd().realpathAlloc(self.allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return out;
+    }
+
+    fn resolveDepsPathAlloc(self: *Checker, start_dir: []const u8, path: []const u8) CheckError!?[]u8 {
+        var current_dir = start_dir;
+        while (true) {
+            const candidate = try std.fs.path.join(self.allocator, &[_][]const u8{ current_dir, ".zsh-lisp", "deps", path });
+            defer self.allocator.free(candidate);
+
+            if (try self.realpathAllocOrNull(candidate)) |resolved| return resolved;
+
+            const parent_dir = std.fs.path.dirname(current_dir) orelse break;
+            if (std.mem.eql(u8, parent_dir, current_dir)) break;
+            current_dir = parent_dir;
+        }
+
+        return null;
+    }
+
+    fn resolveLoadPathAlloc(self: *Checker, base_dir: []const u8, path: []const u8) CheckError!?[]u8 {
+        if (std.fs.path.isAbsolute(path)) {
+            return self.realpathAllocOrNull(path);
+        }
+
+        const joined = try std.fs.path.join(self.allocator, &[_][]const u8{ base_dir, path });
+        defer self.allocator.free(joined);
+
+        if (try self.realpathAllocOrNull(joined)) |resolved| return resolved;
+        if (try self.resolveDepsPathAlloc(base_dir, path)) |resolved| return resolved;
+
+        return self.realpathAllocOrNull(path);
+    }
+
+    fn preloadFromLoadOrRequireList(
+        self: *Checker,
+        scope: *Scope,
+        visited: *std.StringHashMapUnmanaged(void),
+        base_dir: []const u8,
+        items: []const Value,
+    ) CheckError!void {
+        if (items.len < 2) return;
+
+        const spec = try self.loadSpecFromValue(items[1]) orelse return;
+        defer spec.deinit(self.allocator);
+
+        const resolved_path = try self.resolveLoadPathAlloc(base_dir, spec.path) orelse return;
+        var keep_resolved_path = false;
+        defer if (!keep_resolved_path) self.allocator.free(resolved_path);
+
+        if (visited.getEntry(resolved_path)) |_| return;
+
+        try visited.put(self.allocator, resolved_path, {});
+        try self.owned_names.append(resolved_path);
+        keep_resolved_path = true;
+
+        const module_dir = std.fs.path.dirname(resolved_path) orelse base_dir;
+        try self.loadModuleExports(scope, visited, module_dir, resolved_path);
+    }
+
+    fn loadModuleExports(
+        self: *Checker,
+        scope: *Scope,
+        visited: *std.StringHashMapUnmanaged(void),
+        base_dir: []const u8,
+        module_path: []const u8,
+    ) CheckError!void {
+        const source = std.fs.cwd().readFileAlloc(self.allocator, module_path, max_import_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer self.allocator.free(source);
+
+        const parts = shebang.splitShebang(source);
+        const forms = readAll(self.allocator, parts.rest) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer {
+            for (forms) |*form| form.deinit(self.allocator);
+            self.allocator.free(forms);
+        }
+
+        try self.defineModuleExports(scope, forms);
+
+        for (forms) |form| {
+            try self.preloadFromValue(scope, visited, base_dir, form);
+        }
+    }
+
+    fn isModuleDefHead(head: []const u8) bool {
+        return std.mem.eql(u8, head, "def!") or std.mem.eql(u8, head, "defmacro!") or std.mem.eql(u8, head, "deftest");
+    }
+
+    fn defineModuleExports(self: *Checker, scope: *Scope, forms: []const Value) CheckError!void {
+        var module_ns: ?[]const u8 = null;
+
+        for (forms) |form| {
+            const items = switch (form) {
+                .list => |list_items| list_items,
+                else => continue,
+            };
+            if (items.len == 0) continue;
+
+            const head = switch (items[0]) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+
+            if (std.mem.eql(u8, head, "ns")) {
+                if (items.len < 2) continue;
+                module_ns = switch (items[1]) {
+                    .symbol => |sym| sym,
+                    else => null,
+                };
+                continue;
+            }
+
+            if (!isModuleDefHead(head)) continue;
+            if (items.len < 2) continue;
+
+            const raw_name = switch (items[1]) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+
+            const owned_name = if (std.mem.indexOfScalar(u8, raw_name, '/') != null)
+                try self.internOwnedString(raw_name)
+            else if (module_ns) |ns|
+                try self.internOwnedQualifiedName(ns, raw_name)
+            else
+                try self.internOwnedString(raw_name);
+
+            try scope.define(owned_name, .{});
+        }
     }
 
     fn qualifiedLookupAlloc(self: *Checker, name: []const u8) CheckError!?[]u8 {
@@ -1306,4 +1574,41 @@ test "checkForms flags :check false even when :shell is non-boolean" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.unchecked_exit, diags[0].kind);
     try std.testing.expectEqualStrings("check", diags[0].symbol);
+}
+
+test "checkFormsWithSourcePath treats defs from required modules as bound" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! baz (fn* [x] x))
+        ,
+    });
+
+    const main_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "main.zl" });
+    defer allocator.free(main_path);
+
+    const main_source =
+        \\(require foo.bar)
+        \\(foo.bar/baz 1)
+    ;
+    const forms = try readAll(allocator, main_source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkFormsWithSourcePath(allocator, forms, main_path);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
 }
