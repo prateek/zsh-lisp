@@ -107,16 +107,17 @@ Must:
 - Execute external commands with structured results:
   - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
   - Status (prototype, 2026-01-17): `zsh-lisp exec -- <cmd> [args...]` runs a command and prints JSON with exit/signal, duration, and captured stdout/stderr (capture capped by default; configurable via `--max-output-bytes`).
-  - Status (prototype, 2026-01-17): `zsh-lisp exec` supports `--stdin <text>` / `--stdin-b64 <b64>` to write to the child process stdin.
+  - Status (prototype, 2026-01-18): `zsh-lisp exec` supports `--stdin <text>` / `--stdin-b64 <b64>` / `--stdin-file <path>` to write to the child process stdin.
   - Status (prototype, 2026-01-17): `zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] -- <cmdline>` runs via `zsh -f -o pipefail -c` by default with `$0` set to `zsh-lisp` (enables shell pipelines/globbing/redirection); `--shell-backend` selects the shell backend; `--shell-bin` overrides the shell executable; `--shell-rc` allows reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
   - Status (prototype, 2026-01-17): Lisp builtin `(exec [<opts-map>] <cmd> <args...>)` runs a command and (when successful) returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
-  - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` to write to the child process stdin.
+  - Status (prototype, 2026-01-18): Lisp builtin `exec` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` / `{:stdin-file "<path>"}` to write to the child process stdin.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true :shell-backend <kw?> :shell-bin <path?> :shell-rc <bool?>} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` by default with `$0` set to `zsh-lisp` (enables shell pipelines/globbing/redirection); `:shell-backend` is `:zsh` (default) or `:bash`; `:shell-bin` overrides the shell executable; `:shell-rc true` allows reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdio :inherit}` / `{:stdio :ignore}` to avoid capturing stdout/stderr into memory.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:max-output-bytes <n>}` to control capture limits when `:stdio` is `:capture`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports per-stream `:stdout` / `:stderr` options, including `{:file "<path>" :append <bool?>}` to redirect output to files.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
   - Status (prototype, 2026-01-17): Lisp builtin `(pipe [<cmd> <args...>] [<cmd> <args...>]...)` runs a streaming pipeline between processes (no intermediate full-buffering) and returns a structured result map with `:out/:err` plus per-stage `:stages`.
+  - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` / `{:stdin-file "<path>"}` for first-stage stdin.
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
   - Status (prototype, 2026-01-17): Shell-mode `exec` enables `pipefail` by default (zsh: `zsh -o pipefail`, bash: `bash -o pipefail`).
@@ -125,6 +126,7 @@ Must:
   - Status (prototype, 2026-01-17): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error` and `:message`).
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
+  - Status (prototype, 2026-01-18): Lisp builtins `exec`/`pipe` support streaming stdin from a file via `:stdin-file`.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:cwd <dir> :env <map>} ...)` supports `:cwd` and `:env` overrides.

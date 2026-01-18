@@ -8,11 +8,17 @@ pub const shell_backend = @import("shell_backend.zig");
 pub const runtime = @import("runtime.zig");
 pub const Runtime = runtime.Runtime;
 
+pub const ExecStdin = union(enum) {
+    none,
+    bytes: []const u8,
+    file: []const u8,
+};
+
 pub const ExecOptions = struct {
     max_output_bytes: usize = 1024 * 1024,
     cwd: ?[]const u8 = null,
     env_map: ?*const std.process.EnvMap = null,
-    stdin: ?[]const u8 = null,
+    stdin: ExecStdin = .none,
 };
 
 pub const ExecResult = struct {
@@ -46,7 +52,7 @@ pub fn exec(allocator: std.mem.Allocator, argv: []const []const u8, options: Exe
     if (argv.len == 0) return error.EmptyArgv;
 
     var timer = try std.time.Timer.start();
-    if (options.stdin == null) {
+    if (options.stdin == .none) {
         const run_result = try std.process.Child.run(.{
             .allocator = allocator,
             .argv = argv,
@@ -95,9 +101,20 @@ pub fn exec(allocator: std.mem.Allocator, argv: []const []const u8, options: Exe
     child.stdin = null;
     errdefer stdin_file.close();
 
-    stdin_writer = .{
-        .file = stdin_file,
-        .bytes = options.stdin.?,
+    stdin_writer = switch (options.stdin) {
+        .bytes => |bytes| .{
+            .dst = stdin_file,
+            .src = .{ .bytes = bytes },
+        },
+        .file => |path| blk: {
+            var src_file = try openInputFile(options.cwd, path);
+            errdefer src_file.close();
+            break :blk .{
+                .dst = stdin_file,
+                .src = .{ .file = src_file },
+            };
+        },
+        .none => unreachable,
     };
 
     stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
@@ -118,16 +135,60 @@ pub fn exec(allocator: std.mem.Allocator, argv: []const []const u8, options: Exe
     };
 }
 
+fn openInputFile(cwd: ?[]const u8, path: []const u8) !std.fs.File {
+    if (std.fs.path.isAbsolute(path)) {
+        return try std.fs.openFileAbsolute(path, .{});
+    }
+
+    if (cwd) |cwd_path| {
+        var dir: std.fs.Dir = if (std.fs.path.isAbsolute(cwd_path))
+            try std.fs.openDirAbsolute(cwd_path, .{})
+        else
+            try std.fs.cwd().openDir(cwd_path, .{});
+        defer dir.close();
+
+        return try dir.openFile(path, .{});
+    }
+
+    return try std.fs.cwd().openFile(path, .{});
+}
+
 const StdinWriter = struct {
-    file: std.fs.File,
-    bytes: []const u8,
+    dst: std.fs.File,
+    src: Source,
     err: ?anyerror = null,
 
+    const Source = union(enum) {
+        bytes: []const u8,
+        file: std.fs.File,
+    };
+
     fn threadMain(self: *StdinWriter) void {
-        self.file.writeAll(self.bytes) catch |err| {
-            if (err != error.BrokenPipe) self.err = err;
-        };
-        self.file.close();
+        defer self.dst.close();
+        switch (self.src) {
+            .bytes => |bytes| {
+                self.dst.writeAll(bytes) catch |err| {
+                    if (err != error.BrokenPipe) self.err = err;
+                };
+            },
+            .file => |src_file| {
+                var src = src_file;
+                defer src.close();
+
+                var buf: [32 * 1024]u8 = undefined;
+                while (true) {
+                    const n = src.read(buf[0..]) catch |err| {
+                        self.err = err;
+                        break;
+                    };
+                    if (n == 0) break;
+                    self.dst.writeAll(buf[0..n]) catch |err| {
+                        if (err != error.BrokenPipe) self.err = err;
+                        break;
+                    };
+                }
+            },
+        }
     }
 };
 
@@ -157,9 +218,34 @@ test "exec writes stdin when provided" {
         &[_][]const u8{"/bin/cat"},
         .{
             .max_output_bytes = 16 * 1024,
-            .stdin = "hello\n",
+            .stdin = .{ .bytes = "hello\n" },
         },
     );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?u8, 0), result.exitCode());
+    try std.testing.expectEqualStrings("hello\n", result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+}
+
+test "exec streams stdin from file when provided" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "in.txt", .data = "hello\n" });
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(cwd_abs);
+
+    var result = try exec(allocator, &[_][]const u8{"/bin/cat"}, .{
+        .max_output_bytes = 16 * 1024,
+        .cwd = cwd_abs,
+        .stdin = .{ .file = "in.txt" },
+    });
     defer result.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, 0), result.exitCode());

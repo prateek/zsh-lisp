@@ -2052,6 +2052,12 @@ const ExecStream = union(enum) {
     file: ExecFileRedirect,
 };
 
+const ExecStdin = union(enum) {
+    none,
+    bytes: []const u8,
+    file: []const u8,
+};
+
 const ShellBackendKind = enum { zsh, bash };
 
 fn shellBackendKindFromKeyword(kw: []const u8) ?ShellBackendKind {
@@ -2119,6 +2125,24 @@ fn execStreamChildStdIo(stream: ExecStream) std.process.Child.StdIo {
         .inherit => .Inherit,
         .ignore => .Ignore,
     };
+}
+
+fn openInputFile(cwd: ?[]const u8, path: []const u8) !std.fs.File {
+    if (std.fs.path.isAbsolute(path)) {
+        return try std.fs.openFileAbsolute(path, .{});
+    }
+
+    if (cwd) |cwd_path| {
+        var dir: std.fs.Dir = if (std.fs.path.isAbsolute(cwd_path))
+            try std.fs.openDirAbsolute(cwd_path, .{})
+        else
+            try std.fs.cwd().openDir(cwd_path, .{});
+        defer dir.close();
+
+        return try dir.openFile(path, .{});
+    }
+
+    return try std.fs.cwd().openFile(path, .{});
 }
 
 fn openRedirectFile(cwd: ?[]const u8, path: []const u8, append: bool) !std.fs.File {
@@ -2464,7 +2488,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
     var max_output_bytes: usize = 1024 * 1024;
-    var stdin_bytes: ?[]const u8 = null;
+    var stdin: ExecStdin = .none;
     var stdin_owned: ?[]u8 = null;
     defer if (stdin_owned) |buf| allocator.free(buf);
     const shell_arg0 = "zsh-lisp";
@@ -2494,7 +2518,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 &stdout_stream,
                 &stderr_stream,
                 &max_output_bytes,
-                &stdin_bytes,
+                &stdin,
                 &stdin_owned,
                 &env_map,
                 &has_env_map,
@@ -2595,7 +2619,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = if (stdin_bytes != null)
+    child.stdin_behavior = if (stdin != .none)
         .Pipe
     else if (stdout_behavior == .Inherit or stderr_behavior == .Inherit)
         .Inherit
@@ -2619,28 +2643,65 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         _ = child.wait() catch {};
     }
 
-    if (stdin_bytes) |bytes| {
-        if (output_piped and builtin_mod.single_threaded) return error.StdinUnsupported;
+    if (stdin != .none and output_piped and builtin_mod.single_threaded) return error.StdinUnsupported;
 
-        if (output_piped) {
-            var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
-            child.stdin = null;
-            errdefer stdin_file.close();
+    switch (stdin) {
+        .none => {},
+        .bytes => |bytes| {
+            if (output_piped) {
+                var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
+                child.stdin = null;
+                errdefer stdin_file.close();
 
-            stdin_writer = .{
-                .file = stdin_file,
-                .bytes = bytes,
-            };
+                stdin_writer = .{
+                    .dst = stdin_file,
+                    .src = .{ .bytes = bytes },
+                };
 
-            stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
-            has_stdin_thread = true;
-        } else if (child.stdin) |*stdin_file| {
-            stdin_file.writeAll(bytes) catch |err| {
-                if (err != error.BrokenPipe) return err;
-            };
-            stdin_file.close();
-            child.stdin = null;
-        }
+                stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+                has_stdin_thread = true;
+            } else if (child.stdin) |*stdin_file| {
+                stdin_file.writeAll(bytes) catch |err| {
+                    if (err != error.BrokenPipe) return err;
+                };
+                stdin_file.close();
+                child.stdin = null;
+            }
+        },
+        .file => |path| {
+            if (output_piped) {
+                var stdin_file = child.stdin orelse return error.ChildStdinUnavailable;
+                child.stdin = null;
+                errdefer stdin_file.close();
+
+                var src_file = try openInputFile(cwd, path);
+                errdefer src_file.close();
+
+                stdin_writer = .{
+                    .dst = stdin_file,
+                    .src = .{ .file = src_file },
+                };
+
+                stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+                has_stdin_thread = true;
+            } else if (child.stdin) |*stdin_file| {
+                var src_file = try openInputFile(cwd, path);
+                defer src_file.close();
+
+                var buf: [32 * 1024]u8 = undefined;
+                while (true) {
+                    const n = try src_file.read(buf[0..]);
+                    if (n == 0) break;
+                    stdin_file.writeAll(buf[0..n]) catch |err| {
+                        if (err != error.BrokenPipe) return err;
+                        break;
+                    };
+                }
+
+                stdin_file.close();
+                child.stdin = null;
+            }
+        },
     }
 
     var stdout_bytes: ?[]u8 = null;
@@ -3291,7 +3352,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
     var max_output_bytes: usize = 1024 * 1024;
-    var stdin_bytes: ?[]const u8 = null;
+    var stdin: ExecStdin = .none;
     var stdin_owned: ?[]u8 = null;
     defer if (stdin_owned) |buf| allocator.free(buf);
 
@@ -3314,7 +3375,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 &stdout_stream,
                 &stderr_stream,
                 &max_output_bytes,
-                &stdin_bytes,
+                &stdin,
                 &stdin_owned,
                 &env_map,
                 &has_env_map,
@@ -3399,7 +3460,7 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         child.env_map = if (has_env_map) &env_map else null;
 
         child.stdin_behavior = if (idx == 0) blk: {
-            if (stdin_bytes != null) break :blk .Pipe;
+            if (stdin != .none) break :blk .Pipe;
             if (output_inherits) break :blk .Inherit;
             break :blk .Ignore;
         } else .Pipe;
@@ -3448,15 +3509,28 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         if (has_stdin_thread and !stdin_thread_joined) stdin_thread.join();
     }
 
-    if (stdin_bytes) |bytes| {
-        var stdin_file = children[0].stdin orelse return error.ChildStdinUnavailable;
-        children[0].stdin = null;
-        stdin_writer = .{ .file = stdin_file, .bytes = bytes };
-        stdin_thread = std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer}) catch |err| {
-            stdin_file.close();
-            return err;
-        };
-        has_stdin_thread = true;
+    switch (stdin) {
+        .none => {},
+        .bytes => |bytes| {
+            var stdin_file = children[0].stdin orelse return error.ChildStdinUnavailable;
+            children[0].stdin = null;
+            errdefer stdin_file.close();
+            stdin_writer = .{ .dst = stdin_file, .src = .{ .bytes = bytes } };
+            stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+            has_stdin_thread = true;
+        },
+        .file => |path| {
+            var stdin_file = children[0].stdin orelse return error.ChildStdinUnavailable;
+            children[0].stdin = null;
+            errdefer stdin_file.close();
+
+            var src_file = try openInputFile(cwd, path);
+            errdefer src_file.close();
+
+            stdin_writer = .{ .dst = stdin_file, .src = .{ .file = src_file } };
+            stdin_thread = try std.Thread.spawn(.{}, StdinWriter.threadMain, .{&stdin_writer});
+            has_stdin_thread = true;
+        },
     }
 
     var stdout_bytes: ?[]u8 = null;
@@ -3727,7 +3801,7 @@ fn applyPipeOptions(
     stdout_stream: *ExecStream,
     stderr_stream: *ExecStream,
     max_output_bytes: *usize,
-    stdin_bytes: *?[]const u8,
+    stdin: *ExecStdin,
     stdin_owned: *?[]u8,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
@@ -3809,10 +3883,10 @@ fn applyPipeOptions(
                 stdin_owned.* = null;
             }
 
-            stdin_bytes.* = switch (entry.value) {
+            stdin.* = .{ .bytes = switch (entry.value) {
                 .string => |s| s,
                 else => return error.ExpectedString,
-            };
+            } };
             continue;
         }
 
@@ -3830,7 +3904,20 @@ fn applyPipeOptions(
                 else => return err,
             };
             stdin_owned.* = decoded;
-            stdin_bytes.* = decoded;
+            stdin.* = .{ .bytes = decoded };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdin-file")) {
+            if (stdin_owned.*) |buf| {
+                allocator.free(buf);
+                stdin_owned.* = null;
+            }
+
+            stdin.* = .{ .file = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            } };
             continue;
         }
 
@@ -3883,7 +3970,7 @@ fn applyExecOptions(
     stdout_stream: *ExecStream,
     stderr_stream: *ExecStream,
     max_output_bytes: *usize,
-    stdin_bytes: *?[]const u8,
+    stdin: *ExecStdin,
     stdin_owned: *?[]u8,
     env_map: *std.process.EnvMap,
     has_env_map: *bool,
@@ -4003,10 +4090,10 @@ fn applyExecOptions(
                 stdin_owned.* = null;
             }
 
-            stdin_bytes.* = switch (entry.value) {
+            stdin.* = .{ .bytes = switch (entry.value) {
                 .string => |s| s,
                 else => return error.ExpectedString,
-            };
+            } };
             continue;
         }
 
@@ -4024,7 +4111,20 @@ fn applyExecOptions(
                 else => return err,
             };
             stdin_owned.* = decoded;
-            stdin_bytes.* = decoded;
+            stdin.* = .{ .bytes = decoded };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "stdin-file")) {
+            if (stdin_owned.*) |buf| {
+                allocator.free(buf);
+                stdin_owned.* = null;
+            }
+
+            stdin.* = .{ .file = switch (entry.value) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            } };
             continue;
         }
 
@@ -4076,15 +4176,41 @@ fn envKeySlice(value: Value) anyerror![]const u8 {
 }
 
 const StdinWriter = struct {
-    file: std.fs.File,
-    bytes: []const u8,
+    dst: std.fs.File,
+    src: Source,
     err: ?anyerror = null,
 
+    const Source = union(enum) {
+        bytes: []const u8,
+        file: std.fs.File,
+    };
+
     fn threadMain(self: *StdinWriter) void {
-        self.file.writeAll(self.bytes) catch |err| {
-            if (err != error.BrokenPipe) self.err = err;
-        };
-        self.file.close();
+        defer self.dst.close();
+        switch (self.src) {
+            .bytes => |bytes| {
+                self.dst.writeAll(bytes) catch |err| {
+                    if (err != error.BrokenPipe) self.err = err;
+                };
+            },
+            .file => |src_file| {
+                var src = src_file;
+                defer src.close();
+
+                var buf: [32 * 1024]u8 = undefined;
+                while (true) {
+                    const n = src.read(buf[0..]) catch |err| {
+                        self.err = err;
+                        break;
+                    };
+                    if (n == 0) break;
+                    self.dst.writeAll(buf[0..n]) catch |err| {
+                        if (err != error.BrokenPipe) self.err = err;
+                        break;
+                    };
+                }
+            },
+        }
     }
 };
 
@@ -5421,6 +5547,57 @@ test "exec supports :stdin option" {
     try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
 }
 
+test "exec supports :stdin-file option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("work");
+    try tmp.dir.writeFile(.{ .sub_path = "work/in.txt", .data = "hello\n" });
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:cwd \"{s}\" :stdin-file \"in.txt\"}} \"/bin/cat\")",
+        .{cwd_abs},
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "with-exec-stub ignores :stdin-file" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"ok\\n\"}} (exec {:stdin-file \"./nope\"} \"/does/not/exist\"))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
 test "with-exec-stub stubs exec by argv and restores after" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -6347,6 +6524,40 @@ test "pipe supports :stdin option" {
     try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
     try std.testing.expectEqualStrings("HELLO\n", mapKeywordOptionalString(out.map, "out") orelse "");
     try std.testing.expectEqualStrings("SEVMTE8K", mapKeywordString(out.map, "out-b64") orelse "");
+}
+
+test "pipe supports :stdin-file option" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("work");
+    try tmp.dir.writeFile(.{ .sub_path = "work/in.txt", .data = "hello\n" });
+
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(pipe {{:cwd \"{s}\" :stdin-file \"in.txt\"}} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
+        .{cwd_abs},
+    );
+    defer allocator.free(input);
+
+    var out = evalOne(allocator, env, input) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings("HELLO\n", mapKeywordOptionalString(out.map, "out") orelse "");
 }
 
 test "pipe errors on non-zero exit by default" {

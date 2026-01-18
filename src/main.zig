@@ -8,8 +8,8 @@ const help =
     \\zsh-lisp (prototype)
     \\
     \\Usage:
-    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmd> [args...]
-    \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
+    \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmd> [args...]
+    \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file> [-- <args...>]
@@ -214,15 +214,15 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         if (std.mem.eql(u8, arg, "--stdin")) {
             i += 1;
             if (i >= args_z.len) return usageError();
-            if (exec_options.stdin != null) return usageError();
-            exec_options.stdin = argSlice(args_z[i]);
+            if (exec_options.stdin != .none) return usageError();
+            exec_options.stdin = .{ .bytes = argSlice(args_z[i]) };
             i += 1;
             continue;
         }
         if (std.mem.eql(u8, arg, "--stdin-b64")) {
             i += 1;
             if (i >= args_z.len) return usageError();
-            if (exec_options.stdin != null) return usageError();
+            if (exec_options.stdin != .none) return usageError();
             stdin_owned = base64DecodeAlloc(allocator, argSlice(args_z[i])) catch |err| switch (err) {
                 error.OutOfMemory => {
                     writeJsonError(stdout, "OutOfMemory") catch {};
@@ -230,7 +230,15 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
                 },
                 else => return usageError(),
             };
-            exec_options.stdin = stdin_owned.?;
+            exec_options.stdin = .{ .bytes = stdin_owned.? };
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stdin-file")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            if (exec_options.stdin != .none) return usageError();
+            exec_options.stdin = .{ .file = argSlice(args_z[i]) };
             i += 1;
             continue;
         }
@@ -3077,8 +3085,9 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading startup files (zsh: omit `-f`; bash: omit `--noprofile --norc`).";
     if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
     if (std.mem.eql(u8, name, "trace")) return "`:trace` — write JSON trace events for `exec`/`pipe` to stderr.";
-    if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`.";
-    if (std.mem.eql(u8, name, "stdin-b64")) return "`:stdin-b64` — provide base64 stdin bytes to `exec`.";
+    if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`/`pipe`.";
+    if (std.mem.eql(u8, name, "stdin-b64")) return "`:stdin-b64` — provide base64 stdin bytes to `exec`/`pipe`.";
+    if (std.mem.eql(u8, name, "stdin-file")) return "`:stdin-file` — stream stdin from a file for `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "max-output-bytes")) return "`:max-output-bytes` — capture limit for `exec` output.";
     if (std.mem.eql(u8, name, "stdio")) return "`:stdio` — `:capture` (default), `:inherit`, or `:ignore`.";
     if (std.mem.eql(u8, name, "stdout")) return "`:stdout` — configure stdout (capture or file redirect).";
@@ -3534,6 +3543,7 @@ fn addStaticCompletionCandidates(
         ":trace",
         ":stdin",
         ":stdin-b64",
+        ":stdin-file",
         ":max-output-bytes",
         ":stdio",
         ":stdout",
