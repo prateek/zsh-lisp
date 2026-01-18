@@ -121,7 +121,7 @@ Must:
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:max-output-bytes <n>}` to control capture limits when `:stdio` is `:capture`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports per-stream `:stdout` / `:stderr` options, including `{:file "<path>" :append <bool?>}` to redirect output to files.
 - First-class pipelines with streaming (avoid loading entire stdout into memory by default).
-  - Status (prototype, 2026-01-17): Lisp builtin `(pipe [<cmd> <args...>] [<cmd> <args...>]...)` runs a streaming pipeline between processes (no intermediate full-buffering) and returns a structured result map with `:out/:err` plus per-stage `:stages`.
+  - Status (prototype, 2026-01-18): Lisp builtin `(pipe [<cmd> <args...>] [<cmd> <args...>]...)` runs a streaming pipeline between processes (no intermediate full-buffering). It defaults to `{:stdio :inherit}` (so `:out/:err` are `nil`); use `{:stdio :capture}` to capture output into the structured result map.
   - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` / `{:stdin-file "<path>"}` for first-stage stdin.
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).

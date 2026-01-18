@@ -3958,8 +3958,8 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = activeExecCwd();
     var trace = activeExecTrace();
     var check_exit = true;
-    var stdout_stream: ExecStream = .capture;
-    var stderr_stream: ExecStream = .capture;
+    var stdout_stream: ExecStream = .inherit;
+    var stderr_stream: ExecStream = .inherit;
     var max_output_bytes: usize = 1024 * 1024;
     var stdin: ExecStdin = .none;
     var stdin_owned: ?[]u8 = null;
@@ -6787,7 +6787,7 @@ test "with-exec scopes :cwd and :env for exec and pipe" {
 
     const pipe_input = try std.fmt.allocPrint(
         allocator,
-        "(with-exec {{:cwd \"{s}\"}} (pipe [\"/bin/pwd\"] [\"/bin/cat\"]))",
+        "(with-exec {{:cwd \"{s}\"}} (pipe {{:stdio :capture}} [\"/bin/pwd\"] [\"/bin/cat\"]))",
         .{cwd_abs},
     );
     defer allocator.free(pipe_input);
@@ -6810,6 +6810,32 @@ test "with-exec scopes :cwd and :env for exec and pipe" {
 
     try std.testing.expect(std.meta.activeTag(override_out) == .map);
     try std.testing.expectEqualStrings("baz\n", mapKeywordOptionalString(override_out.map, "out") orelse "");
+}
+
+test "pipe defaults to :stdio :inherit (no capture)" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(pipe [\"/usr/bin/true\"] [\"/usr/bin/true\"])") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+
+    const keys = [_][]const u8{ "out", "out-b64", "err", "err-b64" };
+    for (keys) |key| {
+        const value = mapKeywordValue(out.map, key) orelse {
+            try std.testing.expect(false);
+            return;
+        };
+        try std.testing.expect(std.meta.activeTag(value) == .nil);
+    }
 }
 
 test "exec supports :env option" {
@@ -7250,7 +7276,7 @@ test "pipe runs a pipeline and returns a structured result" {
     const env = try initCoreEnv(allocator);
     defer env.teardown();
 
-    var out = evalOne(allocator, env, "(pipe [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
+    var out = evalOne(allocator, env, "(pipe {:stdio :capture} [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -7300,7 +7326,7 @@ test "pipe supports :trace to emit a JSON trace event" {
     const prev = setTraceWriter(&trace_out.writer);
     defer _ = setTraceWriter(prev);
 
-    var out = evalOne(allocator, env, "(pipe {:trace true} [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
+    var out = evalOne(allocator, env, "(pipe {:trace true :stdio :capture} [\"/bin/echo\" \"hello\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])") catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -7323,7 +7349,7 @@ test "pipe supports :stdin option" {
     var out = evalOne(
         allocator,
         env,
-        "(pipe {:stdin \"hello\\n\"} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
+        "(pipe {:stdin \"hello\\n\" :stdio :capture} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
     ) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
@@ -7355,7 +7381,7 @@ test "pipe supports :stdin-file option" {
 
     const input = try std.fmt.allocPrint(
         allocator,
-        "(pipe {{:cwd \"{s}\" :stdin-file \"in.txt\"}} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
+        "(pipe {{:cwd \"{s}\" :stdin-file \"in.txt\" :stdio :capture}} [\"/bin/cat\"] [\"/usr/bin/tr\" \"a-z\" \"A-Z\"])",
         .{cwd_abs},
     );
     defer allocator.free(input);

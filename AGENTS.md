@@ -63,6 +63,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig: `if (maybe_dir) |dir| { ... }` captures `dir` as `const`; to call methods requiring `*std.fs.Dir` (like `close()`), use `var tmp = dir; defer tmp.close();`.
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.
 - Zig 0.15 `std.fmt`: `fmtSliceHexLower` doesn’t exist; use `std.fmt.bytesToHex(<bytes>, .lower)` for hex encoding.
+- Zig format strings: escape literal `{`/`}` in `std.fmt.allocPrint` with `{{`/`}}` (easy to hit when embedding Lisp maps like `{:stdio :capture}` in test strings).
 - Zig JSON: `std.json.Stringify.value(...)` expects a `*std.Io.Writer`; for test capture use `var out = std.io.Writer.Allocating.init(allocator); defer out.deinit();` then pass `&out.writer` and assert on `out.written()`.
 - LSP JSON: when a response needs runtime/dynamic object keys (e.g. `WorkspaceEdit.changes` mapping `uri` → edits), implement `jsonStringify` and call `jws.objectField(uri)` instead of building `std.json.Value`.
 - Zig modules: if you see `file exists in modules 'root' and 'zsh_lisp'`, you’re importing the same file by path from both `src/main.zig` and the `zsh_lisp` module; export shared helpers from `src/root.zig` and reference them via `zsh_lisp.<helper>` in `src/main.zig`.

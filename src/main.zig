@@ -3273,7 +3273,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "*args*")) return "`*args*` — script arguments for `run` (vector of strings).";
 
     if (std.mem.eql(u8, name, "exec")) return "`exec` — run an external command.\n\nExample: `(exec {:shell true} \"echo hello\")`";
-    if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nExample: `(pipe [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
+    if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nDefaults to `:stdio :inherit` (no capture). Use `{:stdio :capture}` to capture.\n\nExample: `(pipe {:stdio :capture} [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
     if (std.mem.eql(u8, name, "kill")) return "`kill` — send a signal to a pid.\n\nExample: `(kill 1234 :term)`";
 
     if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
@@ -3309,8 +3309,8 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "stdin-b64")) return "`:stdin-b64` — provide base64 stdin bytes to `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "stdin-file")) return "`:stdin-file` — stream stdin from a file for `exec`/`pipe`.";
-    if (std.mem.eql(u8, name, "max-output-bytes")) return "`:max-output-bytes` — capture limit for `exec` output.";
-    if (std.mem.eql(u8, name, "stdio")) return "`:stdio` — `:capture` (default), `:inherit`, or `:ignore`.";
+    if (std.mem.eql(u8, name, "max-output-bytes")) return "`:max-output-bytes` — capture limit for `exec`/`pipe` output when `:stdio` is `:capture`.";
+    if (std.mem.eql(u8, name, "stdio")) return "`:stdio` — `:capture`, `:inherit`, or `:ignore` (`exec` defaults to `:capture`; `pipe` defaults to `:inherit`).";
     if (std.mem.eql(u8, name, "stdout")) return "`:stdout` — configure stdout (capture or file redirect).";
     if (std.mem.eql(u8, name, "stderr")) return "`:stderr` — configure stderr (capture or file redirect).";
     if (std.mem.eql(u8, name, "file")) return "`:file` — file path for stdout/stderr redirection.";
@@ -4446,7 +4446,7 @@ const init_main =
     \\
     \\(do
     \\  (def! hello (exec "echo" "hello"))
-    \\  (def! piped (pipe ["echo" "hello"] ["sed" "s/hello/world/"]))
+    \\  (def! piped (pipe {:stdio :capture} ["echo" "hello"] ["sed" "s/hello/world/"]))
     \\  {:hello hello :piped piped})
     \\
 ;
