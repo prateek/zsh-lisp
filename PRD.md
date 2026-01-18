@@ -225,6 +225,7 @@ Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
 - Fast startup for scripts (compile cache + prelude snapshots).
+- Status (prototype, 2026-01-18): `zsh-lisp run` evaluates scripts using an arena allocator (including parse-cache hits) to reduce allocation/cleanup overhead.
 - Status (prototype, 2026-01-18): Speed up cold startup by storing core builtin names as static Env keys (no per-builtin string duplication/freeing during `initCoreEnv`).
 - Status (prototype, 2026-01-18): `zsh-lisp bench` measures warm script startup via `startup_run` (a `run` benchmark with the parse cache already populated).
 - Status (prototype, 2026-01-18): Warm `run`/`load`/`require` can load parsed forms/spans from the on-disk parse cache using file metadata (size/mtime/shebang base_offset), avoiding re-reading and hashing source files on repeated runs (stack traces still report locations via lazy file reads when needed).
