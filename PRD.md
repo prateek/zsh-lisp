@@ -33,7 +33,7 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 - Status (prototype, 2026-01-18): `zsh-lisp run` prints only the last form result (when it’s non-nil); scripts can emit output explicitly via `print`/`println` and `eprint`/`eprintln`.
 - Smooth install/update story and good cross-platform support.
 - Great docs, koans/katas, and a playground for learning.
-- Status (prototype, 2026-01-18): Add a root `README.md` with a quickstart for building, running, and using the CLI.
+- Status (prototype, 2026-01-18): Add a root `README.md` with a quickstart for building, running, and using the CLI (including `fmt --write`/`--check` guidance).
 
 ## 4) Non-goals (initially)
 

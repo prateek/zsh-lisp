@@ -29,11 +29,11 @@ Run a shell commandline (pipelines/globs/redirection) with `pipefail`:
 Format and lint a file:
 
 ```sh
-./zig-out/bin/zsh-lisp fmt path/to/script.zl > path/to/script.zl.tmp && mv path/to/script.zl.tmp path/to/script.zl
+./zig-out/bin/zsh-lisp fmt --write path/to/script.zl
 ./zig-out/bin/zsh-lisp check path/to/script.zl
 ```
 
-Note: `fmt` prints formatted source to stdout, and currently refuses to format sources containing `;` comments (to avoid dropping comments).
+Note: `fmt` prints formatted source to stdout by default (use `--write` for in-place formatting, and `--check` for CI), and currently refuses to format sources containing `;` comments (to avoid dropping comments) unless `--drop-comments` is set.
 
 Run a script (supports shebang `#!/usr/bin/env -S zsh-lisp run`):
 
