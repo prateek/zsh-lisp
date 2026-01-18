@@ -482,7 +482,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
                 cached.source_map.deinit(allocator);
             }
 
-            runCachedProgram(allocator, &cached, path, script_args, stdout) catch |err| {
+            runCachedProgram(allocator, &cached, path, script_args, stdout, stderr) catch |err| {
                 writeReplError(stderr, err);
                 return 1;
             };
@@ -497,7 +497,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    runProgram(allocator, source, path, script_args, stdout) catch |err| {
+    runProgram(allocator, source, path, script_args, stdout, stderr) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -1154,6 +1154,11 @@ fn runTestWithIo(
     stdout: *std.io.Writer,
     stderr: *std.io.Writer,
 ) u8 {
+    const prev_stdout = zsh_lisp.lisp.setStdoutWriter(stdout);
+    defer _ = zsh_lisp.lisp.setStdoutWriter(prev_stdout);
+    const prev_stderr = zsh_lisp.lisp.setStderrWriter(stderr);
+    defer _ = zsh_lisp.lisp.setStderrWriter(prev_stderr);
+
     var path: ?[]const u8 = null;
     var filter: ?[]const u8 = null;
     var json_output = false;
@@ -3419,6 +3424,10 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "filter")) return "`filter` — return the items where the predicate is truthy.\n\nExample: `(filter (fn* [x] (= x 2)) [1 2 3])`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
+    if (std.mem.eql(u8, name, "print")) return "`print` — write values to stdout (strings are written as-is).";
+    if (std.mem.eql(u8, name, "println")) return "`println` — like `print`, but with a trailing newline.";
+    if (std.mem.eql(u8, name, "eprint")) return "`eprint` — write values to stderr (strings are written as-is).";
+    if (std.mem.eql(u8, name, "eprintln")) return "`eprintln` — like `eprint`, but with a trailing newline.";
     if (std.mem.eql(u8, name, "json/parse")) return "`json/parse` — parse a JSON string into Lisp values.\n\nObjects become maps with string keys; arrays become vectors.\n\nExample: `(get (json/parse \"{\\\"a\\\":1}\") \"a\")`";
     if (std.mem.eql(u8, name, "json/stringify")) return "`json/stringify` — serialize a Lisp value to a JSON string.\n\nExample: `(json/stringify {:a 1 :b true})`";
     if (std.mem.eql(u8, name, "slurp")) return "`slurp` — read a file into a string.\n\nExample: `(slurp \"./file.txt\")`";
@@ -4311,6 +4320,10 @@ fn addStaticCompletionCandidates(
         "filter",
         "str",
         "pr-str",
+        "print",
+        "println",
+        "eprint",
+        "eprintln",
         "json/parse",
         "json/stringify",
         "slurp",
@@ -5311,10 +5324,16 @@ fn runProgram(
     source: []const u8,
     source_path: ?[]const u8,
     script_args: []const []const u8,
-    stdout: anytype,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
 ) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
+
+    const prev_stdout = zsh_lisp.lisp.setStdoutWriter(stdout);
+    defer _ = zsh_lisp.lisp.setStdoutWriter(prev_stdout);
+    const prev_stderr = zsh_lisp.lisp.setStderrWriter(stderr);
+    defer _ = zsh_lisp.lisp.setStderrWriter(prev_stderr);
 
     if (source_path) |path| {
         try zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path);
@@ -5380,14 +5399,20 @@ fn runProgram(
         allocator.free(forms);
     }
 
-    for (forms) |form| {
-        var out = try zsh_lisp.lisp.eval(allocator, env, form);
-        defer out.deinit(allocator);
+    var last: zsh_lisp.lisp.Value = .nil;
+    defer last.deinit(allocator);
 
-        try zsh_lisp.lisp.writeValue(stdout, out);
-        try stdout.writeByte('\n');
-        try flushIfPossible(stdout);
+    for (forms) |form| {
+        const next = try zsh_lisp.lisp.eval(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
     }
+
+    if (std.meta.activeTag(last) == .nil) return;
+
+    try zsh_lisp.lisp.writeValue(stdout, last);
+    try stdout.writeByte('\n');
+    try stdout.flush();
 }
 
 fn runCachedProgram(
@@ -5395,10 +5420,16 @@ fn runCachedProgram(
     cached: *zsh_lisp.lisp.ReadCachedFileResult,
     source_path: ?[]const u8,
     script_args: []const []const u8,
-    stdout: anytype,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
 ) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
+
+    const prev_stdout = zsh_lisp.lisp.setStdoutWriter(stdout);
+    defer _ = zsh_lisp.lisp.setStdoutWriter(prev_stdout);
+    const prev_stderr = zsh_lisp.lisp.setStderrWriter(stderr);
+    defer _ = zsh_lisp.lisp.setStderrWriter(prev_stderr);
 
     if (source_path) |path| {
         try zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path);
@@ -5427,14 +5458,20 @@ fn runCachedProgram(
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
 
-    for (cached.forms) |form| {
-        var out = try zsh_lisp.lisp.eval(allocator, env, form);
-        defer out.deinit(allocator);
+    var last: zsh_lisp.lisp.Value = .nil;
+    defer last.deinit(allocator);
 
-        try zsh_lisp.lisp.writeValue(stdout, out);
-        try stdout.writeByte('\n');
-        try flushIfPossible(stdout);
+    for (cached.forms) |form| {
+        const next = try zsh_lisp.lisp.eval(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
     }
+
+    if (std.meta.activeTag(last) == .nil) return;
+
+    try zsh_lisp.lisp.writeValue(stdout, last);
+    try stdout.writeByte('\n');
+    try stdout.flush();
 }
 
 const FormatSourceOptions = struct {
@@ -6298,6 +6335,11 @@ fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    const prev_stdout = zsh_lisp.lisp.setStdoutWriter(stdout);
+    defer _ = zsh_lisp.lisp.setStdoutWriter(prev_stdout);
+    const prev_stderr = zsh_lisp.lisp.setStderrWriter(stderr);
+    defer _ = zsh_lisp.lisp.setStderrWriter(prev_stderr);
+
     var raw_mode: ?TerminalRawMode = null;
     if (is_tty) raw_mode = TerminalRawMode.enable(stdin.handle) catch null;
     defer if (raw_mode) |term_mode| term_mode.disable();
@@ -6630,24 +6672,40 @@ fn argSlice(arg_z: [:0]const u8) []const u8 {
     return arg_z[0..arg_z.len];
 }
 
-test "runProgram evaluates forms and prints results" {
+test "runProgram evaluates forms and prints the last non-nil result" {
     const allocator = std.testing.allocator;
 
-    var out = std.array_list.Managed(u8).init(allocator);
-    defer out.deinit();
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
 
-    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, out.writer());
-    try std.testing.expectEqualStrings("3\n7\n", out.items);
+    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqualStrings("7\n", stdout_alloc.written());
 }
 
 test "runProgram exposes script args via *args*" {
     const allocator = std.testing.allocator;
 
-    var out = std.array_list.Managed(u8).init(allocator);
-    defer out.deinit();
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
 
-    try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, out.writer());
-    try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", out.items);
+    try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", stdout_alloc.written());
+}
+
+test "runProgram supports println for script output" {
+    const allocator = std.testing.allocator;
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    try runProgram(allocator, "(println \"hello\")", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqualStrings("hello\n", stdout_alloc.written());
 }
 
 test "bench prints JSON results" {
@@ -6753,13 +6811,15 @@ test "bench accepts compatible budgets" {
 test "runtime errors include stack trace with locations" {
     const allocator = std.testing.allocator;
 
-    var stdout_out = std.array_list.Managed(u8).init(allocator);
-    defer stdout_out.deinit();
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
 
     var err_out = std.array_list.Managed(u8).init(allocator);
     defer err_out.deinit();
 
-    runProgram(allocator, "(do (foo))", null, &[_][]const u8{}, stdout_out.writer()) catch |err| {
+    runProgram(allocator, "(do (foo))", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer) catch |err| {
         try zsh_lisp.lisp.writeError(err_out.writer(), err);
         try std.testing.expect(std.mem.indexOf(u8, err_out.items, "Stack trace:\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, err_out.items, "at do (line 1, column 2)\n") != null);

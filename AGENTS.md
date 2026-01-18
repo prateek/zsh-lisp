@@ -67,6 +67,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 `std.fmt`: `fmtSliceHexLower` doesn’t exist; use `std.fmt.bytesToHex(<bytes>, .lower)` for hex encoding.
 - Zig format strings: escape literal `{`/`}` in `std.fmt.allocPrint` with `{{`/`}}` (easy to hit when embedding Lisp maps like `{:stdio :capture}` in test strings).
 - Zig JSON: `std.json.Stringify.value(...)` expects a `*std.Io.Writer`; for test capture use `var out = std.io.Writer.Allocating.init(allocator); defer out.deinit();` then pass `&out.writer` and assert on `out.written()`.
+- Zig `std.io.Writer.Allocating` has no `.reset()`; to clear captured output, `deinit()` and re-`init(allocator)` (or create a new instance).
 - Zig JSON: `std.json.ParseOptions.duplicate_field_behavior` defaults to `."error"`; use `.use_last` for “last-wins” parsing when desired.
 - LSP JSON: when a response needs runtime/dynamic object keys (e.g. `WorkspaceEdit.changes` mapping `uri` → edits), implement `jsonStringify` and call `jws.objectField(uri)` instead of building `std.json.Value`.
 - LSP quick-fixes: `textDocument/codeAction` is implemented in `src/main.zig` via `lspCodeActionsAlloc` (currently adds `:shell true` for `suspicious_exec`).

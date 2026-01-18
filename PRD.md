@@ -30,6 +30,7 @@ Shell scripting is ubiquitous, but most scripts become fragile as they grow:
 
 - First-class “replace a bash/zsh script” workflow (including `#!/usr/bin/env …`).
 - Status (prototype, 2026-01-17): `zsh-lisp run <file> [-- <args...>]` forwards script args and exposes them as `*args*` (vector of strings).
+- Status (prototype, 2026-01-18): `zsh-lisp run` prints only the last form result (when it’s non-nil); scripts can emit output explicitly via `print`/`println` and `eprint`/`eprintln`.
 - Smooth install/update story and good cross-platform support.
 - Great docs, koans/katas, and a playground for learning.
 - Status (prototype, 2026-01-18): Add a root `README.md` with a quickstart for building, running, and using the CLI.
@@ -104,6 +105,7 @@ Should:
 - Persistent/immutable data structures by default.
 - A small, principled stdlib (collections, strings, paths, time, concurrency primitives).
 - Status (prototype, 2026-01-17): Add `str` and `pr-str` for basic string concatenation and value stringification.
+- Status (prototype, 2026-01-18): Add `print`/`println` and `eprint`/`eprintln` core builtins to write values to stdout/stderr (strings are written as-is).
 - Status (prototype, 2026-01-18): Add `json/parse` and `json/stringify` core builtins for JSON parsing/serialization.
 - Status (prototype, 2026-01-17): Add `slurp` and `spit` core builtins for basic file I/O (read/write strings; `spit` supports `{:append true}`).
 - Status (prototype, 2026-01-17): Add core collection builtins: `count`, `first`, `rest`, `nth`, `get`, `assoc`, `dissoc`, `conj`, `map`.

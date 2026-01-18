@@ -32,10 +32,24 @@ const ExecContext = struct {
 threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
 threadlocal var active_trace_writer: ?*std.io.Writer = null;
+threadlocal var active_stdout_writer: ?*std.io.Writer = null;
+threadlocal var active_stderr_writer: ?*std.io.Writer = null;
 
 pub fn setTraceWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
     const prev = active_trace_writer;
     active_trace_writer = writer;
+    return prev;
+}
+
+pub fn setStdoutWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
+    const prev = active_stdout_writer;
+    active_stdout_writer = writer;
+    return prev;
+}
+
+pub fn setStderrWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
+    const prev = active_stderr_writer;
+    active_stderr_writer = writer;
     return prev;
 }
 
@@ -66,6 +80,10 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "filter", .func = builtinFilter },
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
+        .{ .name = "print", .func = builtinPrint },
+        .{ .name = "println", .func = builtinPrintln },
+        .{ .name = "eprint", .func = builtinEprint },
+        .{ .name = "eprintln", .func = builtinEprintln },
         .{ .name = "json/parse", .func = builtinJsonParse },
         .{ .name = "json/stringify", .func = builtinJsonStringify },
         .{ .name = "slurp", .func = builtinSlurp },
@@ -2741,6 +2759,72 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
     }
 
     return .{ .string = try out.toOwnedSlice() };
+}
+
+fn writePrintArgs(writer: anytype, args: []const Value) anyerror!void {
+    for (args, 0..) |arg, i| {
+        if (i > 0) try writer.writeByte(' ');
+        switch (arg) {
+            .string => |buf| try writer.writeAll(buf),
+            else => try printer.writeValue(writer, arg),
+        }
+    }
+}
+
+const PrintStream = enum {
+    stdout,
+    stderr,
+};
+
+fn printBuiltinToWriter(writer: anytype, args: []const Value, newline: bool) anyerror!void {
+    try writePrintArgs(writer, args);
+    if (newline) try writer.writeByte('\n');
+    try writer.flush();
+}
+
+fn printBuiltin(stream: PrintStream, args: []const Value, newline: bool) anyerror!void {
+    const maybe_writer: ?*std.io.Writer = switch (stream) {
+        .stdout => active_stdout_writer,
+        .stderr => active_stderr_writer,
+    };
+
+    if (maybe_writer) |writer| {
+        try printBuiltinToWriter(writer, args, newline);
+        return;
+    }
+
+    var buf: [4096]u8 = undefined;
+    var file_writer = switch (stream) {
+        .stdout => std.fs.File.stdout().writerStreaming(&buf),
+        .stderr => std.fs.File.stderr().writerStreaming(&buf),
+    };
+    const writer = &file_writer.interface;
+
+    try printBuiltinToWriter(writer, args, newline);
+}
+
+fn builtinPrint(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    try printBuiltin(.stdout, args, false);
+    return .nil;
+}
+
+fn builtinPrintln(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    try printBuiltin(.stdout, args, true);
+    return .nil;
+}
+
+fn builtinEprint(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    try printBuiltin(.stderr, args, false);
+    return .nil;
+}
+
+fn builtinEprintln(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    try printBuiltin(.stderr, args, true);
+    return .nil;
 }
 
 fn jsonObjectKeySlice(key: Value) anyerror![]const u8 {
@@ -6320,6 +6404,86 @@ test "pr-str renders values into a string" {
         var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
+}
+
+test "print and println write to stdout and return nil" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var stdout = std.io.Writer.Allocating.init(allocator);
+        defer stdout.deinit();
+        var stderr = std.io.Writer.Allocating.init(allocator);
+        defer stderr.deinit();
+
+        const prev_out = setStdoutWriter(&stdout.writer);
+        defer _ = setStdoutWriter(prev_out);
+        const prev_err = setStderrWriter(&stderr.writer);
+        defer _ = setStderrWriter(prev_err);
+
+        var out = try evalOne(allocator, env, "(print \"hello\" 1 :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+        try std.testing.expectEqualStrings("hello 1 :a", stdout.written());
+    }
+
+    {
+        var stdout = std.io.Writer.Allocating.init(allocator);
+        defer stdout.deinit();
+        var stderr = std.io.Writer.Allocating.init(allocator);
+        defer stderr.deinit();
+
+        const prev_out = setStdoutWriter(&stdout.writer);
+        defer _ = setStdoutWriter(prev_out);
+        const prev_err = setStderrWriter(&stderr.writer);
+        defer _ = setStderrWriter(prev_err);
+
+        var out = try evalOne(allocator, env, "(println \"hello\" 1 :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+        try std.testing.expectEqualStrings("hello 1 :a\n", stdout.written());
+    }
+}
+
+test "eprint and eprintln write to stderr and return nil" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var stdout = std.io.Writer.Allocating.init(allocator);
+        defer stdout.deinit();
+        var stderr = std.io.Writer.Allocating.init(allocator);
+        defer stderr.deinit();
+
+        const prev_out = setStdoutWriter(&stdout.writer);
+        defer _ = setStdoutWriter(prev_out);
+        const prev_err = setStderrWriter(&stderr.writer);
+        defer _ = setStderrWriter(prev_err);
+
+        var out = try evalOne(allocator, env, "(eprint \"hello\" 1 :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+        try std.testing.expectEqualStrings("hello 1 :a", stderr.written());
+    }
+
+    {
+        var stdout = std.io.Writer.Allocating.init(allocator);
+        defer stdout.deinit();
+        var stderr = std.io.Writer.Allocating.init(allocator);
+        defer stderr.deinit();
+
+        const prev_out = setStdoutWriter(&stdout.writer);
+        defer _ = setStdoutWriter(prev_out);
+        const prev_err = setStderrWriter(&stderr.writer);
+        defer _ = setStderrWriter(prev_err);
+
+        var out = try evalOne(allocator, env, "(eprintln \"hello\" 1 :a)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+        try std.testing.expectEqualStrings("hello 1 :a\n", stderr.written());
     }
 }
 
