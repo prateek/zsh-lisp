@@ -277,8 +277,12 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     defer prev_load_dir.deinit(allocator);
     errdefer restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
 
-    const resolved_path = try resolveLoadPathAlloc(allocator, root, load_spec.path);
+    const resolved_path = resolveLoadPathAlloc(allocator, root, load_spec.path) catch |err| {
+        errors.pushFileContext(.load, load_spec.path);
+        return err;
+    };
     defer allocator.free(resolved_path);
+    errdefer errors.pushFileContext(.load, resolved_path);
 
     const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
     try setLoadDirOwned(allocator, root, resolved_dir);
@@ -329,8 +333,12 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     defer load_spec.deinit(allocator);
 
     const root = rootEnv(env);
-    const resolved_path = try resolveLoadPathAlloc(allocator, root, load_spec.path);
+    const resolved_path = resolveLoadPathAlloc(allocator, root, load_spec.path) catch |err| {
+        errors.pushFileContext(.require, load_spec.path);
+        return err;
+    };
     defer allocator.free(resolved_path);
+    errdefer errors.pushFileContext(.require, resolved_path);
 
     if (isAlreadyRequired(root, resolved_path)) return .nil;
 

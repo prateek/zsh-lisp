@@ -9,6 +9,7 @@ pub const ErrorContext = struct {
     err: ?anyerror = null,
     payload: Payload = .none,
     trace: Trace = .{},
+    contexts: Contexts = .{},
 };
 
 const Payload = union(enum) {
@@ -21,6 +22,7 @@ const Payload = union(enum) {
 };
 
 const max_trace_frames = 32;
+const max_context_frames = 8;
 
 const TraceFrame = struct {
     label: ShortString = .{},
@@ -31,6 +33,22 @@ const TraceFrame = struct {
 
 const Trace = struct {
     frames: [max_trace_frames]TraceFrame = [_]TraceFrame{.{}} ** max_trace_frames,
+    len: usize = 0,
+    truncated: bool = false,
+};
+
+pub const ContextKind = enum {
+    load,
+    require,
+};
+
+const ContextFrame = struct {
+    kind: ContextKind = .load,
+    path: ShortString = .{},
+};
+
+const Contexts = struct {
+    frames: [max_context_frames]ContextFrame = [_]ContextFrame{.{}} ** max_context_frames,
     len: usize = 0,
     truncated: bool = false,
 };
@@ -110,6 +128,19 @@ pub fn setSourceContext(ctx: SourceContext) SourceContext {
 
 pub fn clearContext() void {
     last_context = .{};
+}
+
+pub fn pushFileContext(kind: ContextKind, path: []const u8) void {
+    if (last_context.contexts.len >= last_context.contexts.frames.len) {
+        last_context.contexts.truncated = true;
+        return;
+    }
+
+    var frame = &last_context.contexts.frames[last_context.contexts.len];
+    frame.* = .{};
+    frame.kind = kind;
+    frame.path.set(path);
+    last_context.contexts.len += 1;
 }
 
 pub fn pushTraceFrame(label: []const u8, token_for_span: ?[]const u8) bool {
@@ -294,9 +325,7 @@ fn setStreamTooLong(stream: Stream, max_output_bytes: usize, err: anyerror) void
 pub fn writeError(writer: anytype, err: anytype) !void {
     const err_any: anyerror = err;
     defer {
-        if (last_context.err) |ctx_err| {
-            if (ctx_err == err_any) clearContext();
-        } else if (last_context.trace.len > 0) {
+        if (last_context.err != null or last_context.trace.len > 0 or last_context.contexts.len > 0) {
             clearContext();
         }
 
@@ -306,144 +335,27 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         }
     }
 
-    switch (err_any) {
-        error.EmptyInput => try writeReaderError(writer, "Empty input", err_any),
-        error.InvalidKeyword => try writeReaderError(writer, "Invalid keyword", err_any),
-        error.InvalidStringEscape => try writeReaderError(writer, "Invalid string escape", err_any),
-        error.MapMissingValue => try writeReaderError(writer, "Map missing value", err_any),
-        error.MismatchedCloseDelimiter => try writeReaderError(writer, "Mismatched close delimiter", err_any),
-        error.TrailingInput => try writeReaderError(writer, "Trailing input", err_any),
-        error.UnexpectedChar => try writeReaderError(writer, "Unexpected character", err_any),
-        error.UnexpectedCloseDelimiter => try writeReaderError(writer, "Unexpected close delimiter", err_any),
-        error.UnexpectedEof => try writeReaderError(writer, "Unexpected EOF", err_any),
-        error.UnterminatedDelimited => try writeReaderError(writer, "Unterminated delimiter", err_any),
-        error.UnterminatedString => try writeReaderError(writer, "Unterminated string", err_any),
-        error.UnboundSymbol => {
-            const symbol = switch (last_context.payload) {
-                .unbound_symbol => |value| value.slice(),
-                else => "",
-            };
-            if (symbol.len > 0) {
-                try writer.print("Error: Unbound symbol: {s}\n", .{symbol});
-            } else {
-                try writer.writeAll("Error: Unbound symbol\n");
-            }
-        },
-        error.ExpectedArity => {
-            const ctx = switch (last_context.payload) {
-                .expected_arity => |value| value,
-                else => null,
-            };
+    const has_contexts = last_context.contexts.len > 0;
+    if (has_contexts) {
+        const outer = last_context.contexts.frames[last_context.contexts.len - 1];
+        try writeContextLine(writer, "", true, outer);
+        try writer.writeAll("Caused by:\n");
 
-            if (ctx) |arity| {
-                const has_callee = arity.callee.len > 0;
-                if (has_callee) {
-                    try writer.print("Error: Wrong number of args for {s}: ", .{arity.callee.slice()});
-                } else {
-                    try writer.writeAll("Error: Wrong number of args: ");
-                }
+        if (last_context.contexts.len > 1) {
+            var idx = last_context.contexts.len - 1;
+            while (idx > 0) {
+                idx -= 1;
+                try writeContextLine(writer, "  ", false, last_context.contexts.frames[idx]);
+            }
+        }
 
-                if (arity.max) |max| {
-                    if (max == arity.min) {
-                        try writer.print("expected {d}, got {d}\n", .{ arity.min, arity.got });
-                    } else {
-                        try writer.print("expected {d}-{d}, got {d}\n", .{ arity.min, max, arity.got });
-                    }
-                } else {
-                    try writer.print("expected at least {d}, got {d}\n", .{ arity.min, arity.got });
-                }
-            } else {
-                try writer.writeAll("Error: Wrong number of args\n");
-            }
-        },
-        error.ExecNonZeroExit => {
-            const exit_code = switch (last_context.payload) {
-                .exec_term => |value| value.exit,
-                else => null,
-            };
-            if (exit_code) |code| {
-                try writer.print("Error: Command exited with code {d}\n", .{code});
-            } else {
-                try writer.writeAll("Error: Command exited non-zero\n");
-            }
-        },
-        error.ExecSignaled => {
-            const signal = switch (last_context.payload) {
-                .exec_term => |value| value.signal,
-                else => null,
-            };
-            if (signal) |sig| {
-                try writer.print("Error: Command terminated by signal {d}\n", .{sig});
-            } else {
-                try writer.writeAll("Error: Command terminated by signal\n");
-            }
-        },
-        error.ExecFailed => {
-            try writer.writeAll("Error: Command execution failed\n");
-        },
-        error.StdoutStreamTooLong, error.StderrStreamTooLong => {
-            const ctx = switch (last_context.payload) {
-                .stream_too_long => |value| value,
-                else => null,
-            };
-            if (ctx) |details| {
-                const stream_name: []const u8 = switch (details.stream) {
-                    .stdout => "stdout",
-                    .stderr => "stderr",
-                };
-                try writer.print("Error: {s} exceeded max-output-bytes ({d})\n", .{ stream_name, details.max_output_bytes });
-            } else {
-                try writer.print("Error: {s}\n", .{@errorName(err_any)});
-            }
-        },
-        error.SnapshotMissing, error.SnapshotMismatch => {
-            const ctx = switch (last_context.payload) {
-                .snapshot => |value| value,
-                else => null,
-            };
+        if (last_context.contexts.truncated) {
+            try writer.writeAll("  ... (truncated)\n");
+        }
 
-            if (ctx) |snap| {
-                try writer.print("Error: Snapshot {s}: :{s}\n", .{
-                    if (snap.kind == .missing) "missing" else "mismatch",
-                    snap.key.slice(),
-                });
-                if (snap.expected.len > 0) {
-                    try writer.print("Expected: {s}\n", .{snap.expected.slice()});
-                }
-                if (snap.actual.len > 0) {
-                    try writer.print("Actual:   {s}\n", .{snap.actual.slice()});
-                }
-                if (snap.path.len > 0) {
-                    try writer.print("Snapshot file: {s}\n", .{snap.path.slice()});
-                }
-                try writer.writeAll("Hint: Run `zsh-lisp test <file> --update-snapshots` to write snapshots.\n");
-            } else {
-                try writer.print("Error: {s}\n", .{@errorName(err_any)});
-            }
-        },
-        error.DivideByZero => try writer.writeAll("Error: Divide by zero\n"),
-        error.NotCallable => try writer.writeAll("Error: Value is not callable\n"),
-        error.ExpectedString => try writer.writeAll("Error: Expected string\n"),
-        error.ExpectedSymbol => try writer.writeAll("Error: Expected symbol\n"),
-        error.ExpectedCollection => try writer.writeAll("Error: Expected collection\n"),
-        error.ExpectedSequence => try writer.writeAll("Error: Expected list or vector\n"),
-        error.ExpectedVector => try writer.writeAll("Error: Expected vector\n"),
-        error.ExpectedMap => try writer.writeAll("Error: Expected map\n"),
-        error.ExpectedKeyword => try writer.writeAll("Error: Expected keyword\n"),
-        error.ExpectedBoolean => try writer.writeAll("Error: Expected boolean\n"),
-        error.ExpectedInteger => try writer.writeAll("Error: Expected integer\n"),
-        error.ExpectedNumber => try writer.writeAll("Error: Expected number\n"),
-        error.ExpectedSignal => try writer.writeAll("Error: Expected signal (integer or keyword)\n"),
-        error.ExpectedLambda => try writer.writeAll("Error: Expected function\n"),
-        error.ExpectedEvenBindings => try writer.writeAll("Error: Expected even number of binding forms\n"),
-        error.ExpectedEvenKeyValues => try writer.writeAll("Error: Expected even number of key/value forms\n"),
-        error.MacroExpansionLimit => try writer.writeAll("Error: Macro expansion limit exceeded\n"),
-        error.IndexOutOfBounds => try writer.writeAll("Error: Index out of bounds\n"),
-        error.InvalidPid => try writer.writeAll("Error: Invalid pid\n"),
-        error.InvalidSignal => try writer.writeAll("Error: Invalid signal\n"),
-        error.UnknownSignal => try writer.writeAll("Error: Unknown signal\n"),
-        error.KillUnsupported => try writer.writeAll("Error: kill is unsupported on this platform\n"),
-        else => try writer.print("Error: {s}\n", .{@errorName(err_any)}),
+        try writeErrorMessage(writer, "  ", err_any);
+    } else {
+        try writeErrorMessage(writer, "", err_any);
     }
 
     if (last_context.trace.len > 0) {
@@ -470,6 +382,20 @@ pub fn writeError(writer: anytype, err: anytype) !void {
             try writer.writeAll("  ... (truncated)\n");
         }
     }
+}
+
+fn writeContextLine(writer: anytype, prefix: []const u8, include_error_prefix: bool, frame: ContextFrame) !void {
+    const path = frame.path.slice();
+    const verb: []const u8 = switch (frame.kind) {
+        .load => "loading",
+        .require => "requiring",
+    };
+    const error_prefix: []const u8 = if (include_error_prefix) "Error: " else "";
+    if (path.len > 0) {
+        try writer.print("{s}{s}while {s} {s}\n", .{ prefix, error_prefix, verb, path });
+        return;
+    }
+    try writer.print("{s}{s}while {s}\n", .{ prefix, error_prefix, verb });
 }
 
 const LineColumn = struct {
@@ -504,20 +430,163 @@ fn baseLineOffsetForContext(ctx: SourceContext) usize {
     return count;
 }
 
-fn writeReaderError(writer: anytype, message: []const u8, err_any: anyerror) !void {
+fn writeReaderError(writer: anytype, prefix: []const u8, message: []const u8, err_any: anyerror) !void {
     const ctx = reader_diagnostics.getReaderErrorContext();
     const matches = if (ctx.err) |ctx_err| ctx_err == err_any else false;
     if (!matches or ctx.line == 0 or ctx.column == 0) {
-        try writer.print("Error: {s}\n", .{message});
+        try writer.print("{s}Error: {s}\n", .{ prefix, message });
         return;
     }
 
     const path = ctx.path.buf[0..ctx.path.len];
     if (path.len > 0) {
-        try writer.print("Error: {s} ({s}:{d}:{d})\n", .{ message, path, ctx.line, ctx.column });
+        try writer.print("{s}Error: {s} ({s}:{d}:{d})\n", .{ prefix, message, path, ctx.line, ctx.column });
         return;
     }
-    try writer.print("Error: {s} (line {d}, column {d})\n", .{ message, ctx.line, ctx.column });
+    try writer.print("{s}Error: {s} (line {d}, column {d})\n", .{ prefix, message, ctx.line, ctx.column });
+}
+
+fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !void {
+    switch (err_any) {
+        error.EmptyInput => try writeReaderError(writer, prefix, "Empty input", err_any),
+        error.InvalidKeyword => try writeReaderError(writer, prefix, "Invalid keyword", err_any),
+        error.InvalidStringEscape => try writeReaderError(writer, prefix, "Invalid string escape", err_any),
+        error.MapMissingValue => try writeReaderError(writer, prefix, "Map missing value", err_any),
+        error.MismatchedCloseDelimiter => try writeReaderError(writer, prefix, "Mismatched close delimiter", err_any),
+        error.TrailingInput => try writeReaderError(writer, prefix, "Trailing input", err_any),
+        error.UnexpectedChar => try writeReaderError(writer, prefix, "Unexpected character", err_any),
+        error.UnexpectedCloseDelimiter => try writeReaderError(writer, prefix, "Unexpected close delimiter", err_any),
+        error.UnexpectedEof => try writeReaderError(writer, prefix, "Unexpected EOF", err_any),
+        error.UnterminatedDelimited => try writeReaderError(writer, prefix, "Unterminated delimiter", err_any),
+        error.UnterminatedString => try writeReaderError(writer, prefix, "Unterminated string", err_any),
+        error.UnboundSymbol => {
+            const symbol = switch (last_context.payload) {
+                .unbound_symbol => |value| value.slice(),
+                else => "",
+            };
+            if (symbol.len > 0) {
+                try writer.print("{s}Error: Unbound symbol: {s}\n", .{ prefix, symbol });
+            } else {
+                try writer.print("{s}Error: Unbound symbol\n", .{prefix});
+            }
+        },
+        error.ExpectedArity => {
+            const ctx = switch (last_context.payload) {
+                .expected_arity => |value| value,
+                else => null,
+            };
+
+            if (ctx) |arity| {
+                const has_callee = arity.callee.len > 0;
+                if (has_callee) {
+                    try writer.print("{s}Error: Wrong number of args for {s}: ", .{ prefix, arity.callee.slice() });
+                } else {
+                    try writer.print("{s}Error: Wrong number of args: ", .{prefix});
+                }
+
+                if (arity.max) |max| {
+                    if (max == arity.min) {
+                        try writer.print("expected {d}, got {d}\n", .{ arity.min, arity.got });
+                    } else {
+                        try writer.print("expected {d}-{d}, got {d}\n", .{ arity.min, max, arity.got });
+                    }
+                } else {
+                    try writer.print("expected at least {d}, got {d}\n", .{ arity.min, arity.got });
+                }
+            } else {
+                try writer.print("{s}Error: Wrong number of args\n", .{prefix});
+            }
+        },
+        error.ExecNonZeroExit => {
+            const exit_code = switch (last_context.payload) {
+                .exec_term => |value| value.exit,
+                else => null,
+            };
+            if (exit_code) |code| {
+                try writer.print("{s}Error: Command exited with code {d}\n", .{ prefix, code });
+            } else {
+                try writer.print("{s}Error: Command exited non-zero\n", .{prefix});
+            }
+        },
+        error.ExecSignaled => {
+            const signal = switch (last_context.payload) {
+                .exec_term => |value| value.signal,
+                else => null,
+            };
+            if (signal) |sig| {
+                try writer.print("{s}Error: Command terminated by signal {d}\n", .{ prefix, sig });
+            } else {
+                try writer.print("{s}Error: Command terminated by signal\n", .{prefix});
+            }
+        },
+        error.ExecFailed => {
+            try writer.print("{s}Error: Command execution failed\n", .{prefix});
+        },
+        error.StdoutStreamTooLong, error.StderrStreamTooLong => {
+            const ctx = switch (last_context.payload) {
+                .stream_too_long => |value| value,
+                else => null,
+            };
+            if (ctx) |details| {
+                const stream_name: []const u8 = switch (details.stream) {
+                    .stdout => "stdout",
+                    .stderr => "stderr",
+                };
+                try writer.print("{s}Error: {s} exceeded max-output-bytes ({d})\n", .{ prefix, stream_name, details.max_output_bytes });
+            } else {
+                try writer.print("{s}Error: {s}\n", .{ prefix, @errorName(err_any) });
+            }
+        },
+        error.SnapshotMissing, error.SnapshotMismatch => {
+            const ctx = switch (last_context.payload) {
+                .snapshot => |value| value,
+                else => null,
+            };
+
+            if (ctx) |snap| {
+                try writer.print("{s}Error: Snapshot {s}: :{s}\n", .{
+                    prefix,
+                    if (snap.kind == .missing) "missing" else "mismatch",
+                    snap.key.slice(),
+                });
+                if (snap.expected.len > 0) {
+                    try writer.print("{s}Expected: {s}\n", .{ prefix, snap.expected.slice() });
+                }
+                if (snap.actual.len > 0) {
+                    try writer.print("{s}Actual:   {s}\n", .{ prefix, snap.actual.slice() });
+                }
+                if (snap.path.len > 0) {
+                    try writer.print("{s}Snapshot file: {s}\n", .{ prefix, snap.path.slice() });
+                }
+                try writer.print("{s}Hint: Run `zsh-lisp test <file> --update-snapshots` to write snapshots.\n", .{prefix});
+            } else {
+                try writer.print("{s}Error: {s}\n", .{ prefix, @errorName(err_any) });
+            }
+        },
+        error.DivideByZero => try writer.print("{s}Error: Divide by zero\n", .{prefix}),
+        error.NotCallable => try writer.print("{s}Error: Value is not callable\n", .{prefix}),
+        error.ExpectedString => try writer.print("{s}Error: Expected string\n", .{prefix}),
+        error.ExpectedSymbol => try writer.print("{s}Error: Expected symbol\n", .{prefix}),
+        error.ExpectedCollection => try writer.print("{s}Error: Expected collection\n", .{prefix}),
+        error.ExpectedSequence => try writer.print("{s}Error: Expected list or vector\n", .{prefix}),
+        error.ExpectedVector => try writer.print("{s}Error: Expected vector\n", .{prefix}),
+        error.ExpectedMap => try writer.print("{s}Error: Expected map\n", .{prefix}),
+        error.ExpectedKeyword => try writer.print("{s}Error: Expected keyword\n", .{prefix}),
+        error.ExpectedBoolean => try writer.print("{s}Error: Expected boolean\n", .{prefix}),
+        error.ExpectedInteger => try writer.print("{s}Error: Expected integer\n", .{prefix}),
+        error.ExpectedNumber => try writer.print("{s}Error: Expected number\n", .{prefix}),
+        error.ExpectedSignal => try writer.print("{s}Error: Expected signal (integer or keyword)\n", .{prefix}),
+        error.ExpectedLambda => try writer.print("{s}Error: Expected function\n", .{prefix}),
+        error.ExpectedEvenBindings => try writer.print("{s}Error: Expected even number of binding forms\n", .{prefix}),
+        error.ExpectedEvenKeyValues => try writer.print("{s}Error: Expected even number of key/value forms\n", .{prefix}),
+        error.MacroExpansionLimit => try writer.print("{s}Error: Macro expansion limit exceeded\n", .{prefix}),
+        error.IndexOutOfBounds => try writer.print("{s}Error: Index out of bounds\n", .{prefix}),
+        error.InvalidPid => try writer.print("{s}Error: Invalid pid\n", .{prefix}),
+        error.InvalidSignal => try writer.print("{s}Error: Invalid signal\n", .{prefix}),
+        error.UnknownSignal => try writer.print("{s}Error: Unknown signal\n", .{prefix}),
+        error.KillUnsupported => try writer.print("{s}Error: kill is unsupported on this platform\n", .{prefix}),
+        else => try writer.print("{s}Error: {s}\n", .{ prefix, @errorName(err_any) }),
+    }
 }
 
 test "writeError includes unbound symbol name" {
@@ -614,4 +683,46 @@ test "writeError parse error location accounts for shebang base_offset" {
     }
 
     try std.testing.expect(false);
+}
+
+test "writeError renders load context as a cause chain" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failUnboundSymbol("foo");
+    pushFileContext(.load, "lib.zl");
+
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings(
+        \\Error: while loading lib.zl
+        \\Caused by:
+        \\  Error: Unbound symbol: foo
+        \\
+    ,
+        out.items,
+    );
+}
+
+test "writeError renders nested file contexts outer-to-inner" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const err = failUnboundSymbol("foo");
+    pushFileContext(.load, "b.zl");
+    pushFileContext(.load, "a.zl");
+
+    try writeError(out.writer(), err);
+    try std.testing.expectEqualStrings(
+        \\Error: while loading a.zl
+        \\Caused by:
+        \\  while loading b.zl
+        \\  Error: Unbound symbol: foo
+        \\
+    ,
+        out.items,
+    );
 }

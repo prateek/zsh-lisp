@@ -92,6 +92,7 @@ Must:
 - Status (prototype, 2026-01-17): REPL and script mode print friendlier error messages for common failures (unbound symbols, wrong arity, exec non-zero exits, and output exceeding `:max-output-bytes`).
 - Status (prototype, 2026-01-17): Runtime errors include a stack trace with best-effort source locations (line/column).
 - Status (prototype, 2026-01-18): Reader/parse errors include file/line/column when available.
+- Status (prototype, 2026-01-18): Error reporting supports causal chains for file evaluation (nested `load`/`require`) via “while loading/while requiring” contexts.
 
 Should:
 - Persistent/immutable data structures by default.
