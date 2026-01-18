@@ -8,6 +8,8 @@ pub const DiagnosticKind = enum {
     unreachable_form,
     suspicious_exec,
     suspicious_exec_arg,
+    suspicious_pipe,
+    suspicious_pipe_arg,
     unsafe_shell_exec,
     unchecked_exit,
 };
@@ -284,8 +286,10 @@ const Checker = struct {
     fn checkPipe(self: *Checker, items: []const Value) CheckError!void {
         if (items.len < 2) return;
 
+        var stage_start: usize = 1;
         switch (items[1]) {
             .map => |options| {
+                stage_start = 2;
                 for (options) |entry| {
                     const key_name = switch (entry.key) {
                         .keyword => |kw| kw,
@@ -299,11 +303,63 @@ const Checker = struct {
                         },
                         else => {},
                     }
-                    return;
                 }
             },
             else => {},
         }
+
+        if (stage_start >= items.len) return;
+
+        for (items[stage_start..]) |stage| {
+            const stage_value = unquoteOnce(stage);
+            const stage_items = stageItems(stage_value) orelse continue;
+            if (stage_items.len == 0) continue;
+
+            switch (stage_items[0]) {
+                .string => |cmd| {
+                    const has_shell_metachar = std.mem.indexOfAny(u8, cmd, "|;&><\n\r") != null;
+                    if (has_shell_metachar or (stage_items.len == 1 and looksLikeShellCommandline(cmd))) {
+                        try self.diags.append(.{ .kind = .suspicious_pipe, .symbol = cmd });
+                        return;
+                    }
+                },
+                else => {},
+            }
+
+            for (stage_items) |arg| {
+                const arg_str = switch (arg) {
+                    .string => |s| s,
+                    else => continue,
+                };
+                if (!looksLikeShellExpansionArg(arg_str)) continue;
+                try self.diags.append(.{ .kind = .suspicious_pipe_arg, .symbol = arg_str });
+                return;
+            }
+        }
+    }
+
+    fn unquoteOnce(value: Value) Value {
+        const list_items = switch (value) {
+            .list => |items| items,
+            else => return value,
+        };
+        if (list_items.len != 2) return value;
+
+        const head = switch (list_items[0]) {
+            .symbol => |sym| sym,
+            else => return value,
+        };
+        if (!std.mem.eql(u8, head, "quote")) return value;
+
+        return list_items[1];
+    }
+
+    fn stageItems(value: Value) ?[]const Value {
+        return switch (value) {
+            .vector => |v| v,
+            .list => |v| v,
+            else => null,
+        };
     }
 
     fn diagnosticSymbolForValue(value: Value) ?[]const u8 {
@@ -575,7 +631,13 @@ fn looksLikeShellCommandline(cmd: []const u8) bool {
     if (std.mem.startsWith(u8, cmd, "./") or std.mem.startsWith(u8, cmd, "../")) return true;
 
     const first_word = cmd[0..split_at];
-    if (std.mem.indexOfScalar(u8, first_word, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, first_word, '/') == null) return true;
+
+    const rest = std.mem.trimLeft(u8, cmd[split_at..], " \t");
+    const second_split_at = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+    const second_word = rest[0..second_split_at];
+    if (std.mem.indexOfScalar(u8, second_word, '/') != null) return false;
+
     return true;
 }
 
@@ -1012,6 +1074,7 @@ test "checkForms flags suspicious exec commandlines without :shell" {
     const forms = try readAll(allocator,
         \\(exec "echo hello")
         \\(exec "echo hello | sed 's/hello/world/'")
+        \\(exec "/usr/bin/env python script.py")
     );
     defer {
         for (forms) |*form| form.deinit(allocator);
@@ -1021,11 +1084,13 @@ test "checkForms flags suspicious exec commandlines without :shell" {
     const diags = try checkForms(allocator, forms);
     defer allocator.free(diags);
 
-    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqual(@as(usize, 3), diags.len);
     try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[0].kind);
     try std.testing.expectEqualStrings("echo hello", diags[0].symbol);
     try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[1].kind);
     try std.testing.expectEqualStrings("echo hello | sed 's/hello/world/'", diags[1].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[2].kind);
+    try std.testing.expectEqualStrings("/usr/bin/env python script.py", diags[2].symbol);
 }
 
 test "checkForms does not flag exec argv calls or :shell exec" {
@@ -1034,6 +1099,7 @@ test "checkForms does not flag exec argv calls or :shell exec" {
     const forms = try readAll(allocator,
         \\(exec "echo" "hello")
         \\(exec {:shell true} "echo hello | sed 's/hello/world/'")
+        \\(exec "/Applications/My Tool.app/Contents/MacOS/Tool" "--version")
     );
     defer {
         for (forms) |*form| form.deinit(allocator);
@@ -1089,6 +1155,80 @@ test "checkForms flags suspicious exec even when args include slashes" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.suspicious_exec, diags[0].kind);
     try std.testing.expectEqualStrings("git -C /tmp status", diags[0].symbol);
+}
+
+test "checkForms flags suspicious pipe stages that look like shell commandlines" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(pipe ["echo hello"] ["cat"])
+        \\(pipe ["echo hello | sed 's/hello/world/'"] ["cat"])
+        \\(pipe '("echo hello") ["cat"])
+        \\(pipe ["/tmp/tool --flag"] ["cat"])
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 4), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe, diags[0].kind);
+    try std.testing.expectEqualStrings("echo hello", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe, diags[1].kind);
+    try std.testing.expectEqualStrings("echo hello | sed 's/hello/world/'", diags[1].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe, diags[2].kind);
+    try std.testing.expectEqualStrings("echo hello", diags[2].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe, diags[3].kind);
+    try std.testing.expectEqualStrings("/tmp/tool --flag", diags[3].symbol);
+}
+
+test "checkForms flags suspicious pipe argv args that look like shell expansions" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(pipe ["ls" "*.zig"] ["cat"])
+        \\(pipe ["echo" "[a-z].txt"] ["cat"])
+        \\(pipe ["~/bin/tool" "--version"] ["cat"])
+        \\(pipe ["cat" "~/.zshrc"] ["wc" "-l"])
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 4), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe_arg, diags[0].kind);
+    try std.testing.expectEqualStrings("*.zig", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe_arg, diags[1].kind);
+    try std.testing.expectEqualStrings("[a-z].txt", diags[1].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe_arg, diags[2].kind);
+    try std.testing.expectEqualStrings("~/bin/tool", diags[2].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_pipe_arg, diags[3].kind);
+    try std.testing.expectEqualStrings("~/.zshrc", diags[3].symbol);
+}
+
+test "checkForms does not flag normal pipe argv stages" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(pipe ["echo" "hello"] ["cat"])
+        \\(pipe ["git" "-C" "/tmp" "status"] ["cat"])
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
 }
 
 test "checkForms flags unsafe :shell exec when command is computed" {

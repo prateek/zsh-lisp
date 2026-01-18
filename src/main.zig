@@ -884,6 +884,14 @@ fn writeCheckDiagnostic(
             "Error: Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}\n",
             .{diag.symbol},
         ),
+        .suspicious_pipe => try stderr.print(
+            "Error: Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}\n",
+            .{diag.symbol},
+        ),
+        .suspicious_pipe_arg => try stderr.print(
+            "Error: Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}\n",
+            .{diag.symbol},
+        ),
         .unsafe_shell_exec => try stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}),
         .unchecked_exit => try stderr.writeAll("Error: Exit checks disabled (:check false)\n"),
     }
@@ -2598,6 +2606,8 @@ const LspServer = struct {
                 .unreachable_form => 2,
                 .suspicious_exec => 1,
                 .suspicious_exec_arg => 1,
+                .suspicious_pipe => 1,
+                .suspicious_pipe_arg => 1,
                 .unsafe_shell_exec => 1,
                 .unchecked_exit => 2,
             };
@@ -2614,6 +2624,16 @@ const LspServer = struct {
                 .suspicious_exec_arg => try std.fmt.allocPrint(
                     self.allocator,
                     "Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_pipe => try std.fmt.allocPrint(
+                    self.allocator,
+                    "Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_pipe_arg => try std.fmt.allocPrint(
+                    self.allocator,
+                    "Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}",
                     .{diag.symbol},
                 ),
                 .unsafe_shell_exec => try std.fmt.allocPrint(

@@ -190,6 +190,7 @@ Must:
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags unreachable `if` branches when the condition is a constant value.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags suspicious `(exec ...)` calls that look like shell commandlines without `:shell true`.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `exec` argv arguments that look like globs/tilde paths (since they won’t expand without `:shell true`).
+- Status (prototype, 2026-01-18): `zsh-lisp check <file>` flags suspicious `(pipe ...)` stages that look like shell commandlines, and `pipe` argv arguments that look like globs/tilde paths (since `pipe` doesn’t run a shell).
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `:shell` exec calls where the command is computed (non-literal), to discourage unsafe command string interpolation.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `(exec {:check false} ...)` and `(pipe {:check false} ...)` since it disables non-zero exit checks.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` reports `path:line:col` for diagnostics when spans are available.

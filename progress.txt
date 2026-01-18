@@ -87,3 +87,4 @@
 2026-01-18 05:31 Add causal error contexts for nested `load`/`require` failures (cause chain) + tests
 2026-01-18 06:03 Add cached in-memory compiled IR for `fn*`/`deftest` bodies (compiled eval for common forms) + tests
 2026-01-18 06:31 Make `fn*`/`deftest` body compilation lazy (compile on first call) + tests
+2026-01-18 06:46 Extend `zsh-lisp check` to flag suspicious `pipe` stages/args (shell-like commandlines and glob/tilde expansions) + tests
