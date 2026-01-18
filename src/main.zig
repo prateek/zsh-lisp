@@ -32,6 +32,7 @@ const help =
     \\  - `test --json` prints a machine-readable JSON summary; `test --junit` prints a JUnit XML report.
     \\  - `test --update-snapshots` updates snapshot files for `(snapshot :key <expr>)` assertions.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
+    \\  - `repl` shortcut: `:sh <cmdline>` runs a shell commandline via `(exec {:shell true :stdio :inherit :check false} ...)`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
@@ -5501,6 +5502,25 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
                 };
                 line_to_eval = expanded;
             }
+
+            const trimmed_line_to_eval = std.mem.trim(u8, line_to_eval, " \t\r\n");
+            if (replShellCommand(trimmed_line_to_eval)) |cmdline| {
+                if (cmdline.len == 0) {
+                    stdout.writeAll("Usage: :sh <cmdline>\n") catch return 1;
+                    stdout.flush() catch return 1;
+                    continue;
+                }
+
+                history.add(trimmed_line_to_eval) catch {};
+
+                if (raw_mode) |*mode| mode.enterExecMode();
+                defer if (raw_mode) |*mode| mode.enterInputMode();
+
+                replRunShellCommand(allocator, env, cmdline) catch |err| {
+                    replRememberError(allocator, env, stderr, err);
+                };
+                continue;
+            }
         }
 
         buffer.appendSlice(line_to_eval) catch return 1;
@@ -5566,6 +5586,72 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     }
 
     return 0;
+}
+
+fn replShellCommand(trimmed: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, trimmed, ":sh")) return null;
+    if (trimmed.len == 3) return "";
+
+    const next = trimmed[3];
+    if (next != ' ' and next != '\t') return null;
+
+    return std.mem.trimLeft(u8, trimmed[3..], " \t");
+}
+
+fn replRunShellCommand(
+    allocator: std.mem.Allocator,
+    env: *zsh_lisp.lisp.Env,
+    cmdline: []const u8,
+) anyerror!void {
+    var form = try replShellExecFormOwned(allocator, cmdline);
+    defer form.deinit(allocator);
+
+    var out = try zsh_lisp.lisp.eval(allocator, env, form);
+    replRememberValue(allocator, env, out);
+    out = .nil;
+}
+
+fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8) !zsh_lisp.lisp.Value {
+    const Value = zsh_lisp.lisp.Value;
+
+    const list_items = try allocator.alloc(Value, 3);
+    errdefer {
+        for (list_items) |*item| item.deinit(allocator);
+        allocator.free(list_items);
+    }
+    for (list_items) |*item| item.* = .nil;
+
+    list_items[0] = .{ .symbol = try allocator.dupe(u8, "exec") };
+    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator) };
+    list_items[2] = .{ .string = try allocator.dupe(u8, cmdline) };
+    return .{ .list = list_items };
+}
+
+fn replShellExecOptionsOwned(allocator: std.mem.Allocator) ![]zsh_lisp.lisp.MapEntry {
+    const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 3);
+    errdefer {
+        for (entries) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+    for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+
+    entries[0] = .{
+        .key = .{ .keyword = try allocator.dupe(u8, "shell") },
+        .value = .{ .boolean = true },
+    };
+    entries[1] = .{
+        .key = .{ .keyword = try allocator.dupe(u8, "stdio") },
+        .value = .{ .keyword = try allocator.dupe(u8, "inherit") },
+    };
+    entries[2] = .{
+        .key = .{ .keyword = try allocator.dupe(u8, "check") },
+        .value = .{ .boolean = false },
+    };
+
+    return entries;
 }
 
 fn base64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -6359,6 +6445,100 @@ test "repl remembers last values and last error" {
     };
 
     return error.TestExpectedEqual;
+}
+
+test "repl :sh parses and runs shell exec" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("echo hi", replShellCommand(":sh echo hi") orelse return error.TestExpectedEqual);
+    try std.testing.expectEqual(@as(?[]const u8, null), replShellCommand(":shell echo hi"));
+    try std.testing.expectEqual(@as(?[]const u8, null), replShellCommand(":shx echo hi"));
+
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    var form = try replShellExecFormOwned(allocator, "HELLO");
+    defer form.deinit(allocator);
+
+    const list_items = switch (form) {
+        .list => |items| items,
+        else => return error.TestExpectedEqual,
+    };
+
+    const options_entries = switch (list_items[1]) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+
+    const new_entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, options_entries.len + 1);
+    var new_entries_attached = false;
+    errdefer if (!new_entries_attached) {
+        for (new_entries) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(new_entries);
+    };
+    for (new_entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+
+    for (options_entries, 0..) |*entry, i| {
+        new_entries[i] = entry.*;
+        entry.* = .{ .key = .nil, .value = .nil };
+    }
+
+    list_items[1] = .{ .map = new_entries };
+    new_entries_attached = true;
+    allocator.free(options_entries);
+
+    new_entries[new_entries.len - 1] = .{
+        .key = .{ .keyword = try allocator.dupe(u8, "shell-bin") },
+        .value = .{ .string = try allocator.dupe(u8, "/bin/echo") },
+    };
+
+    for (new_entries) |*entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, key, "stdio")) continue;
+
+        entry.value.deinit(allocator);
+        entry.value = .{ .keyword = try allocator.dupe(u8, "capture") };
+    }
+
+    var out = try zsh_lisp.lisp.eval(allocator, env, form);
+    defer out.deinit(allocator);
+
+    const map_entries = switch (out) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+
+    var exit_code: ?i64 = null;
+    var stdout_text: ?[]const u8 = null;
+
+    for (map_entries) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (std.mem.eql(u8, key, "exit")) {
+            exit_code = switch (entry.value) {
+                .integer => |v| v,
+                else => null,
+            };
+        } else if (std.mem.eql(u8, key, "out")) {
+            stdout_text = switch (entry.value) {
+                .string => |s| s,
+                else => null,
+            };
+        }
+    }
+
+    try std.testing.expectEqual(@as(i64, 0), exit_code orelse return error.TestExpectedEqual);
+    try std.testing.expectEqualStrings("-f -o pipefail -c HELLO zsh-lisp\n", stdout_text orelse return error.TestExpectedEqual);
 }
 
 test "replReadNeedsMoreInput treats incomplete forms as continuations" {

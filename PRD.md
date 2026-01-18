@@ -81,6 +81,7 @@ Must:
 - Status (prototype, 2026-01-17): Deterministic printer supports core values (nil/bool/numbers/strings, symbols/keywords, lists/vectors/maps/sets).
 - Status (prototype, 2026-01-17): `zsh-lisp repl` supports multi-line input for unterminated forms (continuation prompt `...> `).
 - Status (prototype, 2026-01-17): `zsh-lisp repl` supports history (TTY Up/Down arrows, plus `:history`/`:!` recall) persisted to a history file.
+- Status (prototype, 2026-01-18): `zsh-lisp repl` supports `:sh <cmdline>` as a shortcut to run shell commandlines (uses `exec` with `:shell true`, `:stdio :inherit`, `:check false`).
 - Clojure-inspired core types (nil/boolean/number/string, keywords, symbols, vectors/lists, maps/sets).
 - Status (prototype, 2026-01-17): Map/set literals dedupe duplicates (map last-wins), and `=` compares maps/sets ignoring order.
 - Modules/namespaces (a stable import story).
