@@ -11,7 +11,7 @@ const help =
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmd> [args...]
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check [--ci | --dev] <file>
-    \\  zsh-lisp fmt [--drop-comments] [<file>]
+    \\  zsh-lisp fmt [--drop-comments] [--check | --write] [<file>]
     \\  zsh-lisp run [--trace] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
@@ -41,7 +41,10 @@ const help =
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `run --trace` enables JSON trace events for `exec`/`pipe` (printed to stderr).
     \\  - If `<file>` begins with `-`, use `zsh-lisp run -- <file>` to stop option parsing.
-    \\  - `fmt` prints formatted source to stdout.
+    \\  - If `<file>` begins with `-`, use `zsh-lisp fmt -- <file>` to stop option parsing.
+    \\  - `fmt` prints formatted source to stdout (or use `--check` / `--write`).
+    \\  - `fmt --check` exits with non-zero status when formatting would change.
+    \\  - `fmt --write` formats files in place.
     \\  - Note: `fmt` refuses to format sources containing `;` comments unless `--drop-comments` is set (drops comments).
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
@@ -385,56 +388,163 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    return runFmtWithIo(allocator, args_z, stdout, stderr);
+}
+
+const FmtMode = enum {
+    print,
+    check,
+    write,
+};
+
+fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *std.io.Writer, stderr: *std.io.Writer) u8 {
     const max_bytes = 16 * 1024 * 1024;
 
     var drop_comments = false;
+    var mode: FmtMode = .print;
+    var path: ?[]const u8 = null;
 
-    var arg_idx: usize = 2;
-    if (arg_idx < args_z.len and std.mem.eql(u8, argSlice(args_z[arg_idx]), "--drop-comments")) {
-        drop_comments = true;
-        arg_idx += 1;
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+
+        if (std.mem.eql(u8, arg, "--drop-comments")) {
+            drop_comments = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--check")) {
+            if (mode != .print) return usageError();
+            mode = .check;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--write")) {
+            if (mode != .print) return usageError();
+            mode = .write;
+            i += 1;
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, arg, "-")) return usageError();
+
+        if (path == null) {
+            path = arg;
+            i += 1;
+            continue;
+        }
+
+        return usageError();
     }
 
-    const remaining = args_z.len - arg_idx;
-    const source = switch (remaining) {
-        0 => std.fs.File.stdin().readToEndAlloc(allocator, max_bytes) catch |err| {
+    if (i < args_z.len) {
+        if (path != null) return usageError();
+        path = argSlice(args_z[i]);
+        i += 1;
+    }
+
+    if (i != args_z.len) return usageError();
+
+    if (mode == .write and path == null) return usageError();
+
+    const source = if (path) |p|
+        std.fs.cwd().readFileAlloc(allocator, p, max_bytes) catch |err| {
             writeReplError(stderr, err);
             return 1;
-        },
-        1 => std.fs.cwd().readFileAlloc(allocator, argSlice(args_z[arg_idx]), max_bytes) catch |err| {
+        }
+    else
+        std.fs.File.stdin().readToEndAlloc(allocator, max_bytes) catch |err| {
             writeReplError(stderr, err);
             return 1;
-        },
-        else => {
-            writeHelp(std.fs.File.stderr()) catch {};
-            return 2;
-        },
-    };
+        };
     defer allocator.free(source);
 
-    const source_path: ?[]const u8 = if (remaining == 1) argSlice(args_z[arg_idx]) else null;
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
     const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
-        .source_path = source_path,
+        .source_path = path,
         .source = source,
         .base_offset = base_offset,
         .source_map = null,
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
 
-    formatSourceWithOptions(allocator, source, stdout, .{ .drop_comments = drop_comments }) catch |err| {
+    if (mode == .print) {
+        formatSourceWithOptions(allocator, source, stdout, .{ .drop_comments = drop_comments }) catch |err| {
+            if (err == error.CommentsNotSupported) {
+                stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
+                flushIfPossible(stderr) catch {};
+                return 1;
+            }
+            writeReplError(stderr, err);
+            return 1;
+        };
+
+        flushIfPossible(stdout) catch return 1;
+        return 0;
+    }
+
+    var formatted = std.array_list.Managed(u8).init(allocator);
+    defer formatted.deinit();
+
+    formatSourceWithOptions(allocator, source, formatted.writer(), .{ .drop_comments = drop_comments }) catch |err| {
         if (err == error.CommentsNotSupported) {
             stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
-            stderr.flush() catch {};
+            flushIfPossible(stderr) catch {};
             return 1;
         }
         writeReplError(stderr, err);
         return 1;
     };
-    stdout.flush() catch return 1;
-    return 0;
+
+    const needs_change = !std.mem.eql(u8, formatted.items, source);
+    switch (mode) {
+        .print => unreachable,
+        .check => {
+            if (!needs_change) return 0;
+            if (path) |p| {
+                stderr.print("Not formatted: {s}\n", .{p}) catch {};
+                flushIfPossible(stderr) catch {};
+            }
+            return 1;
+        },
+        .write => {
+            const p = path orelse return usageError();
+            if (!needs_change) return 0;
+
+            const stat = std.fs.cwd().statFile(p) catch |err| {
+                writeReplError(stderr, err);
+                return 1;
+            };
+
+            var write_buf: [8192]u8 = undefined;
+            var atomic_file = std.fs.cwd().atomicFile(p, .{
+                .mode = stat.mode,
+                .make_path = false,
+                .write_buffer = &write_buf,
+            }) catch |err| {
+                writeReplError(stderr, err);
+                return 1;
+            };
+            defer atomic_file.deinit();
+
+            atomic_file.file_writer.interface.writeAll(formatted.items) catch |err| {
+                writeReplError(stderr, err);
+                return 1;
+            };
+            atomic_file.finish() catch |err| {
+                writeReplError(stderr, err);
+                return 1;
+            };
+            return 0;
+        },
+    }
 }
 
 fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -7017,6 +7127,104 @@ test "formatSourceWithOptions can drop comments" {
     const source = "( + 1 2 ) ; keep this\n(+ 3 4)\n";
     try formatSourceWithOptions(allocator, source, out.writer(), .{ .drop_comments = true });
     try std.testing.expectEqualStrings("(+ 1 2)\n(+ 3 4)\n", out.items);
+}
+
+test "fmt --check exits 0 when already formatted" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "(+ 1 2)\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const check_z = try allocator.dupeZ(u8, "--check");
+    defer allocator.free(check_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, check_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("", stdout_alloc.written());
+    try std.testing.expectEqualStrings("", stderr_alloc.written());
+}
+
+test "fmt --check exits 1 when formatting would change" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "( + 1 2 )\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const check_z = try allocator.dupeZ(u8, "--check");
+    defer allocator.free(check_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, check_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqualStrings("", stdout_alloc.written());
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Not formatted: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), path) != null);
+}
+
+test "fmt --write formats a file in place" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "( + 1 2 )\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const write_z = try allocator.dupeZ(u8, "--write");
+    defer allocator.free(write_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, write_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("", stdout_alloc.written());
+    try std.testing.expectEqualStrings("", stderr_alloc.written());
+
+    const updated = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+    defer allocator.free(updated);
+    try std.testing.expectEqualStrings("(+ 1 2)\n", updated);
 }
 
 test "check rule packs control warnings-as-errors" {

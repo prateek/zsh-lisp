@@ -190,6 +190,7 @@ Must:
 - Official formatter with stable output (idempotent).
 - CLI integration: `zsh-lisp fmt` for files/stdin.
 - Status (prototype, 2026-01-16): `zsh-lisp fmt [--drop-comments] [<file>]` prints canonical formatting to stdout (preserves a leading shebang line; comments are not preserved yet, and `fmt` refuses to format sources containing `;` comments to avoid dropping them unless `--drop-comments` is set).
+- Status (prototype, 2026-01-18): `zsh-lisp fmt --check` exits with non-zero status when formatting would change, and `zsh-lisp fmt --write` formats files in place.
 
 Should:
 - Minimal config surface, with “house style” defaults.
