@@ -1959,6 +1959,21 @@ const ExecStream = union(enum) {
     file: ExecFileRedirect,
 };
 
+const ShellBackendKind = enum { zsh, bash };
+
+fn shellBackendKindFromKeyword(kw: []const u8) ?ShellBackendKind {
+    if (std.mem.eql(u8, kw, "zsh")) return .zsh;
+    if (std.mem.eql(u8, kw, "bash")) return .bash;
+    return null;
+}
+
+fn defaultShellBinForBackend(kind: ShellBackendKind) []const u8 {
+    return switch (kind) {
+        .zsh => "zsh",
+        .bash => "bash",
+    };
+}
+
 fn execStreamFromKeyword(kw: []const u8) ?ExecStream {
     if (std.mem.eql(u8, kw, "capture")) return .capture;
     if (std.mem.eql(u8, kw, "inherit")) return .inherit;
@@ -2303,6 +2318,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = activeExecCwd();
     var trace = activeExecTrace();
     var shell_mode = false;
+    var shell_backend_kind: ShellBackendKind = .zsh;
+    var shell_backend_overridden = false;
     var shell_rc = false;
     var shell_bin: []const u8 = "zsh";
     var shell_bin_overridden = false;
@@ -2330,6 +2347,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 options,
                 &cwd,
                 &shell_mode,
+                &shell_backend_kind,
+                &shell_backend_overridden,
                 &shell_bin,
                 &shell_bin_overridden,
                 &shell_rc,
@@ -2364,13 +2383,16 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
-    const zsh_backend: shell_backend.ZshBackend = .{ .bin = shell_bin, .rc = shell_rc };
-    const argv_len: usize = if (shell_mode) zsh_backend.execArgvLen(cmd_args.len - 1) else cmd_args.len;
+    const backend: shell_backend.ShellBackend = switch (shell_backend_kind) {
+        .zsh => .{ .zsh = .{ .bin = shell_bin, .rc = shell_rc } },
+        .bash => .{ .bash = .{ .bin = shell_bin, .rc = shell_rc } },
+    };
+    const argv_len: usize = if (shell_mode) backend.execArgvLen(cmd_args.len - 1) else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
 
     if (shell_mode) {
-        const prefix_len = zsh_backend.writeExecPrefix(argv);
+        const prefix_len = backend.writeExecPrefix(argv);
         argv[prefix_len] = switch (cmd_args[0]) {
             .string => |s| s,
             else => return error.ExpectedString,
@@ -3714,6 +3736,8 @@ fn applyExecOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     shell_mode: *bool,
+    shell_backend_kind: *ShellBackendKind,
+    shell_backend_overridden: *bool,
     shell_bin: *[]const u8,
     shell_bin_overridden: *bool,
     shell_rc: *bool,
@@ -3753,6 +3777,19 @@ fn applyExecOptions(
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "shell-backend")) {
+            shell_backend_overridden.* = true;
+            const kw = switch (entry.value) {
+                .keyword => |out| out,
+                else => return error.ExpectedKeyword,
+            };
+            shell_backend_kind.* = shellBackendKindFromKeyword(kw) orelse return error.InvalidOptionValue;
+            if (!shell_bin_overridden.*) {
+                shell_bin.* = defaultShellBinForBackend(shell_backend_kind.*);
+            }
             continue;
         }
 
@@ -3882,6 +3919,7 @@ fn applyExecOptions(
 
     if (shell_rc.* and !shell_mode.*) return error.InvalidOptionValue;
     if (shell_bin_overridden.* and !shell_mode.*) return error.InvalidOptionValue;
+    if (shell_backend_overridden.* and !shell_mode.*) return error.InvalidOptionValue;
 
     if (stdio_set) {
         stdout_stream.* = stdio_value;
@@ -5598,6 +5636,29 @@ test "exec supports :shell option via zsh" {
     try std.testing.expectEqualStrings("world\n", mapKeywordOptionalString(out.map, "out") orelse "");
 }
 
+test "exec supports :shell-backend :bash" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(exec {:shell true :shell-backend :bash :shell-bin \"/bin/echo\"} \"HELLO\" \"WORLD\")",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings(
+        "--noprofile --norc -o pipefail -c HELLO zsh-lisp WORLD\n",
+        mapKeywordOptionalString(out.map, "out") orelse "",
+    );
+}
+
 test "exec supports :shell-bin to override the shell executable" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -5697,6 +5758,19 @@ test "exec rejects :shell-bin without :shell true" {
     try std.testing.expect(false);
 }
 
+test "exec rejects :shell-backend without :shell true" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell-backend :bash} \"/bin/echo\" \"hi\")") catch |err| {
+        try std.testing.expect(err == error.InvalidOptionValue);
+        return;
+    };
+    defer out.deinit(allocator);
+    try std.testing.expect(false);
+}
+
 test "exec :shell uses pipefail for pipelines" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -5706,6 +5780,29 @@ test "exec :shell uses pipefail for pipelines" {
     defer env.teardown();
 
     var out = evalOne(allocator, env, "(exec {:shell true :check false} \"false | true; st=$?; print -r -- ok; exit $st\")") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "exec :shell-backend :bash uses pipefail for pipelines" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(
+        allocator,
+        env,
+        "(exec {:shell true :shell-backend :bash :check false} \"false | true; st=$?; echo ok; exit $st\")",
+    ) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };

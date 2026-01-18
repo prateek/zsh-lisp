@@ -20,8 +20,9 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
-- Shell-mode exec enables zsh `pipefail` (`zsh -f -o pipefail -c ...`), so pipeline exit reflects failures.
-- Shell-mode exec defaults to no startup files (`-f`); use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading zsh startup files (e.g. via `ZDOTDIR`).
+- Shell-mode exec backend is selectable: `--shell-backend zsh|bash` (CLI) or `:shell-backend :zsh|:bash` with `:shell true` (Lisp).
+- Shell-mode exec enables `pipefail` by default (zsh: `zsh -f -o pipefail -c ...`; bash: `bash --noprofile --norc -o pipefail -c ...`), so pipeline exit reflects failures.
+- Shell-mode exec defaults to no startup files; use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
 - Shell-mode exec can override the shell executable: `--shell-bin <path>` (CLI) or `:shell-bin "<path>"` with `:shell true` (Lisp). For tests without zsh: `(exec {:shell true :shell-bin "/bin/echo"} "HELLO")`.
 - Run language server (LSP over stdio): `zig build run -- lsp`
 - Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce budgets with `--check --max-startup-p95-ms <n> --max-eval-ns-per-op <n>`)

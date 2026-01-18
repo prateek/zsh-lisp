@@ -9,7 +9,7 @@ const help =
     \\
     \\Usage:
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmd> [args...]
-    \\  zsh-lisp exec --shell [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
+    \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64>] -- <cmdline> [args...]
     \\  zsh-lisp check <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file> [-- <args...>]
@@ -26,7 +26,8 @@ const help =
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
     \\  - For `exec`, zsh-lisp exits with the child process’s code.
-    \\  - `exec --shell` runs `zsh -f -o pipefail -c <cmdline>` (override with `--shell-bin`) with `$0` set to `zsh-lisp` (args start at `$1`). Use `--shell-rc` to allow reading zsh startup files.
+    \\  - `exec --shell` runs `<cmdline>` via a shell backend (`--shell-backend zsh|bash`, default zsh) with `pipefail` enabled,
+    \\    with `$0` set to `zsh-lisp` (args start at `$1`). `--shell-bin` overrides the executable; `--shell-rc` allows reading startup files.
     \\  - `test --json` prints a machine-readable JSON summary; `test --junit` prints a JUnit XML report.
     \\  - `test --update-snapshots` updates snapshot files for `(snapshot :key <expr>)` assertions.
     \\  - `repl` history (TTY only): Up/Down arrows, `:history`/`:h`, `:!`/`:!!`, `:!N`, `:!-N`.
@@ -138,6 +139,9 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     var exec_options: zsh_lisp.ExecOptions = .{};
     var shell_mode = false;
+    const ShellBackendKind = enum { zsh, bash };
+    var shell_backend_kind: ShellBackendKind = .zsh;
+    var shell_backend_overridden = false;
     var shell_bin: []const u8 = "zsh";
     var shell_bin_overridden = false;
     var shell_rc = false;
@@ -155,6 +159,28 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--shell")) {
             shell_mode = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--shell-backend")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            shell_backend_overridden = true;
+            const backend = argSlice(args_z[i]);
+            shell_backend_kind = if (std.mem.eql(u8, backend, "zsh"))
+                .zsh
+            else if (std.mem.eql(u8, backend, "bash"))
+                .bash
+            else
+                return usageError();
+
+            if (!shell_bin_overridden) {
+                shell_bin = switch (shell_backend_kind) {
+                    .zsh => "zsh",
+                    .bash => "bash",
+                };
+            }
+
             i += 1;
             continue;
         }
@@ -249,10 +275,14 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     if (shell_rc and !shell_mode) return usageError();
     if (shell_bin_overridden and !shell_mode) return usageError();
+    if (shell_backend_overridden and !shell_mode) return usageError();
 
-    const zsh_backend: shell_backend.ZshBackend = .{ .bin = shell_bin, .rc = shell_rc };
+    const backend: shell_backend.ShellBackend = switch (shell_backend_kind) {
+        .zsh => .{ .zsh = .{ .bin = shell_bin, .rc = shell_rc } },
+        .bash => .{ .bash = .{ .bin = shell_bin, .rc = shell_rc } },
+    };
     const argv_len: usize = if (shell_mode)
-        zsh_backend.execArgvLen(args_z.len - (cmd_start + 1))
+        backend.execArgvLen(args_z.len - (cmd_start + 1))
     else
         args_z.len - cmd_start;
 
@@ -263,7 +293,7 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     defer allocator.free(argv);
 
     if (shell_mode) {
-        const prefix_len = zsh_backend.writeExecPrefix(argv);
+        const prefix_len = backend.writeExecPrefix(argv);
         argv[prefix_len] = argSlice(args_z[cmd_start]);
         argv[prefix_len + 1] = shell_arg0;
         for (args_z[(cmd_start + 1)..], 0..) |arg_z, idx| {
@@ -2688,9 +2718,10 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`/`pipe` (or default via `with-exec`).";
     if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`).";
-    if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via `zsh -f -o pipefail -c` (override with `:shell-bin`).";
-    if (std.mem.eql(u8, name, "shell-bin")) return "`:shell-bin` — when `:shell true`, override the shell executable (default `zsh`).";
-    if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading zsh startup files (omits `-f`).";
+    if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via a shell backend (default `:zsh`).";
+    if (std.mem.eql(u8, name, "shell-backend")) return "`:shell-backend` — when `:shell true`, choose `:zsh` (default) or `:bash`.";
+    if (std.mem.eql(u8, name, "shell-bin")) return "`:shell-bin` — when `:shell true`, override the shell executable (default depends on `:shell-backend`).";
+    if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading startup files (zsh: omit `-f`; bash: omit `--noprofile --norc`).";
     if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
     if (std.mem.eql(u8, name, "trace")) return "`:trace` — write JSON trace events for `exec`/`pipe` to stderr.";
     if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`.";
@@ -3138,6 +3169,7 @@ fn addStaticCompletionCandidates(
         ":cwd",
         ":env",
         ":shell",
+        ":shell-backend",
         ":shell-bin",
         ":shell-rc",
         ":check",

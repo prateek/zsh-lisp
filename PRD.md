@@ -106,10 +106,10 @@ Must:
   - `{:exit <int> :out <bytes|string|stream> :err <bytes|string|stream> :signal <int?> :duration-ms <int>}`
   - Status (prototype, 2026-01-17): `zsh-lisp exec -- <cmd> [args...]` runs a command and prints JSON with exit/signal, duration, and captured stdout/stderr (capture capped by default; configurable via `--max-output-bytes`).
   - Status (prototype, 2026-01-17): `zsh-lisp exec` supports `--stdin <text>` / `--stdin-b64 <b64>` to write to the child process stdin.
-  - Status (prototype, 2026-01-17): `zsh-lisp exec --shell [--shell-bin <path>] [--shell-rc] -- <cmdline>` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection); `--shell-bin` overrides the shell executable; `--shell-rc` omits `-f` to allow reading zsh startup files.
+  - Status (prototype, 2026-01-17): `zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] -- <cmdline>` runs via `zsh -f -o pipefail -c` by default with `$0` set to `zsh-lisp` (enables shell pipelines/globbing/redirection); `--shell-backend` selects the shell backend; `--shell-bin` overrides the shell executable; `--shell-rc` allows reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
   - Status (prototype, 2026-01-17): Lisp builtin `(exec [<opts-map>] <cmd> <args...>)` runs a command and (when successful) returns a map with `:exit/:signal/:duration-ms` plus `:out/:err` (UTF-8 when valid) and base64 via `:out-b64/:err-b64`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdin "<text>"}` / `{:stdin-b64 "<b64>"}` to write to the child process stdin.
-  - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true :shell-bin <path?> :shell-rc <bool?>} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` with `$0` set to `zsh-lisp` (enables zsh pipelines/globbing/redirection); `:shell-bin` overrides the shell executable; `:shell-rc true` omits `-f` to allow reading zsh startup files.
+  - Status (prototype, 2026-01-17): Lisp builtin `(exec {:shell true :shell-backend <kw?> :shell-bin <path?> :shell-rc <bool?>} <cmdline> [args...])` runs via `zsh -f -o pipefail -c` by default with `$0` set to `zsh-lisp` (enables shell pipelines/globbing/redirection); `:shell-backend` is `:zsh` (default) or `:bash`; `:shell-bin` overrides the shell executable; `:shell-rc true` allows reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:stdio :inherit}` / `{:stdio :ignore}` to avoid capturing stdout/stderr into memory.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports `{:max-output-bytes <n>}` to control capture limits when `:stdio` is `:capture`.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports per-stream `:stdout` / `:stderr` options, including `{:file "<path>" :append <bool?>}` to redirect output to files.
@@ -117,7 +117,7 @@ Must:
   - Status (prototype, 2026-01-17): Lisp builtin `(pipe [<cmd> <args...>] [<cmd> <args...>]...)` runs a streaming pipeline between processes (no intermediate full-buffering) and returns a structured result map with `:out/:err` plus per-stage `:stages`.
 - Predictable error semantics:
   - Script mode: `pipefail`-like defaults; non-zero exit is an error by default (opt-out when explicitly requested).
-  - Status (prototype, 2026-01-17): Shell-mode `exec` enables zsh `pipefail` by default (`zsh -o pipefail`).
+  - Status (prototype, 2026-01-17): Shell-mode `exec` enables `pipefail` by default (zsh: `zsh -o pipefail`, bash: `bash -o pipefail`).
   - Status (prototype, 2026-01-17): Lisp builtin `exec` throws on non-zero exit or signals by default; opt out with `{:check false}` to always receive the structured result map.
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
   - Status (prototype, 2026-01-17): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error` and `:message`).
@@ -130,6 +130,7 @@ Must:
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).
 - A shell-backend interface that makes `zsh` the reference backend while keeping room for future backends.
   - Status (prototype, 2026-01-17): Add a minimal `ShellBackend` abstraction with a `ZshBackend` implementation, and centralize shell-mode `exec` argv construction on it (CLI + Lisp builtin).
+  - Status (prototype, 2026-01-18): Add a `BashBackend` and `--shell-backend` / `:shell-backend` to run `exec {:shell true}` via zsh (default) or bash.
 
 Should:
 - A clean FFI surface for shell builtins and functions (where feasible).
