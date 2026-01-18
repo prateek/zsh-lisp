@@ -21,6 +21,7 @@ const help =
     \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
     \\  zsh-lisp install [--bin-dir <dir>] [--name <file>]
+    \\  zsh-lisp update [--repo <owner/name>] [--tag <tag>] [--bin-dir <dir>] [--name <file>]
     \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-eval-ns-per-op <n>]
     \\
     \\Notes:
@@ -40,6 +41,7 @@ const help =
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
+    \\  - `update` downloads a prebuilt binary from GitHub Releases and replaces the current executable in place by default (Windows: downloads `*.new.exe` and prints manual replacement instructions).
     \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` to enforce budgets (budget flags require `--check`).
     \\
 ;
@@ -105,6 +107,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "install")) {
         return runInstall(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "update")) {
+        return runUpdate(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "bench")) {
@@ -1299,6 +1305,348 @@ fn runInstallWithIo(
     };
 
     stdout.print("Installed: {s}\n", .{dest_path}) catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
+fn runUpdate(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    return runUpdateWithIo(allocator, args_z, stdout, stderr);
+}
+
+fn updateTargetTripleAlloc(allocator: std.mem.Allocator) ![]u8 {
+    var query: std.Target.Query = .{
+        .cpu_arch = builtin.cpu.arch,
+        .os_tag = builtin.os.tag,
+    };
+
+    // Map the host to the closest `zig build dist` target.
+    switch (builtin.os.tag) {
+        .linux => query.abi = .musl,
+        .windows => query.abi = .gnu,
+        else => {},
+    }
+
+    return try query.zigTriple(allocator);
+}
+
+fn selectGitHubReleaseAssetDownloadUrl(release: std.json.Value, expected_asset_name: []const u8) ?[]const u8 {
+    const obj = switch (release) {
+        .object => |o| o,
+        else => return null,
+    };
+
+    const assets_val = obj.get("assets") orelse return null;
+    const assets = switch (assets_val) {
+        .array => |a| a.items,
+        else => return null,
+    };
+
+    for (assets) |asset_val| {
+        const asset = switch (asset_val) {
+            .object => |o| o,
+            else => continue,
+        };
+
+        const name_val = asset.get("name") orelse continue;
+        const name = switch (name_val) {
+            .string => |s| s,
+            else => continue,
+        };
+
+        if (!std.mem.eql(u8, name, expected_asset_name)) continue;
+
+        const url_val = asset.get("browser_download_url") orelse continue;
+        const url = switch (url_val) {
+            .string => |s| s,
+            else => continue,
+        };
+        return url;
+    }
+
+    return null;
+}
+
+fn windowsStagedExeNameAlloc(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    if (std.ascii.endsWithIgnoreCase(name, ".exe")) {
+        return try std.fmt.allocPrint(allocator, "{s}.new.exe", .{name[0 .. name.len - ".exe".len]});
+    }
+    return try std.fmt.allocPrint(allocator, "{s}.new.exe", .{name});
+}
+
+fn runUpdateWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    var repo_arg: ?[]const u8 = null;
+    var tag_arg: ?[]const u8 = null;
+    var bin_dir_arg: ?[]const u8 = null;
+    var name_arg: ?[]const u8 = null;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--repo")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            repo_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--tag")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            tag_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--bin-dir")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            bin_dir_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--name")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            name_arg = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        return usageError();
+    }
+
+    var repo_owned: ?[]u8 = null;
+    defer if (repo_owned) |buf| allocator.free(buf);
+    const repo = repo_arg orelse blk: {
+        repo_owned = std.process.getEnvVarOwned(allocator, "ZSH_LISP_UPDATE_REPO") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => null,
+            else => return failWithError(stderr, err),
+        };
+        if (repo_owned) |buf| break :blk buf;
+        return failWithMessage(stderr, "Error: missing --repo (or set $ZSH_LISP_UPDATE_REPO)\n");
+    };
+
+    var token_owned = std.process.getEnvVarOwned(allocator, "GITHUB_TOKEN") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return failWithError(stderr, err),
+    };
+    if (token_owned == null) {
+        token_owned = std.process.getEnvVarOwned(allocator, "GH_TOKEN") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => null,
+            else => return failWithError(stderr, err),
+        };
+    }
+    defer if (token_owned) |buf| allocator.free(buf);
+    const token: ?[]const u8 = token_owned;
+
+    var auth_header_value_owned: ?[]u8 = null;
+    defer if (auth_header_value_owned) |buf| allocator.free(buf);
+    var privileged_headers_buf: [1]std.http.Header = undefined;
+    const privileged_headers: []const std.http.Header = if (token) |t| blk: {
+        auth_header_value_owned = std.fmt.allocPrint(allocator, "Bearer {s}", .{t}) catch |err| {
+            return failWithError(stderr, err);
+        };
+        privileged_headers_buf[0] = .{ .name = "Authorization", .value = auth_header_value_owned.? };
+        break :blk privileged_headers_buf[0..1];
+    } else &.{};
+
+    const api_extra_headers = [_]std.http.Header{
+        .{ .name = "Accept", .value = "application/vnd.github+json" },
+        .{ .name = "X-GitHub-Api-Version", .value = "2022-11-28" },
+    };
+
+    const target_triple = updateTargetTripleAlloc(allocator) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(target_triple);
+
+    const exe_suffix: []const u8 = if (builtin.os.tag == .windows) ".exe" else "";
+    const expected_asset_name = std.fmt.allocPrint(allocator, "zsh-lisp-{s}{s}", .{ target_triple, exe_suffix }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(expected_asset_name);
+
+    const api_url = if (tag_arg) |tag| std.fmt.allocPrint(
+        allocator,
+        "https://api.github.com/repos/{s}/releases/tags/{s}",
+        .{ repo, tag },
+    ) catch |err| {
+        return failWithError(stderr, err);
+    } else std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/releases/latest", .{repo}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(api_url);
+
+    var client: std.http.Client = .{ .allocator = allocator };
+    defer client.deinit();
+
+    var api_body = std.io.Writer.Allocating.init(allocator);
+    defer api_body.deinit();
+
+    const api_res = client.fetch(.{
+        .location = .{ .url = api_url },
+        .headers = .{
+            .user_agent = .{ .override = "zsh-lisp" },
+            .accept_encoding = .omit,
+        },
+        .extra_headers = api_extra_headers[0..],
+        .privileged_headers = privileged_headers,
+        .response_writer = &api_body.writer,
+    }) catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    if (api_res.status != .ok) {
+        stderr.print("Error: GitHub API request failed: HTTP {d}\n", .{@intFromEnum(api_res.status)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, api_body.written(), .{}) catch |err| {
+        stderr.print("Error: Failed to parse GitHub release JSON: {s}\n", .{@errorName(err)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    };
+    defer parsed.deinit();
+
+    const download_url = selectGitHubReleaseAssetDownloadUrl(parsed.value, expected_asset_name) orelse {
+        stderr.print("Error: No asset named {s} found in release.\n", .{expected_asset_name}) catch {};
+
+        if (parsed.value == .object) {
+            const assets_val = parsed.value.object.get("assets");
+            if (assets_val) |av| {
+                if (av == .array) {
+                    stderr.writeAll("Available assets:\n") catch {};
+                    for (av.array.items) |asset_val| {
+                        if (asset_val != .object) continue;
+                        const name_val = asset_val.object.get("name") orelse continue;
+                        if (name_val != .string) continue;
+                        stderr.print("  - {s}\n", .{name_val.string}) catch {};
+                    }
+                }
+            }
+        }
+
+        stderr.flush() catch {};
+        return 1;
+    };
+
+    const exe_path = std.fs.selfExePathAlloc(allocator) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(exe_path);
+
+    const bin_dir_input: []const u8 = bin_dir_arg orelse
+        std.fs.path.dirname(exe_path) orelse return failWithMessage(stderr, "Error: invalid executable path\n");
+
+    std.fs.cwd().makePath(bin_dir_input) catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    const bin_dir_abs = std.fs.cwd().realpathAlloc(allocator, bin_dir_input) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(bin_dir_abs);
+
+    const requested_name = name_arg orelse std.fs.path.basename(exe_path);
+    if (requested_name.len == 0) return usageError();
+    if (std.mem.eql(u8, requested_name, ".") or std.mem.eql(u8, requested_name, "..")) return usageError();
+    if (std.mem.indexOfScalar(u8, requested_name, '/') != null) return usageError();
+    if (std.mem.indexOfScalar(u8, requested_name, '\\') != null) return usageError();
+
+    var dest_path = std.fs.path.join(allocator, &.{ bin_dir_abs, requested_name }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(dest_path);
+
+    var install_name_owned: ?[]u8 = null;
+    defer if (install_name_owned) |buf| allocator.free(buf);
+
+    var windows_staged = false;
+    if (builtin.os.tag == .windows) {
+        const exe_abs = std.fs.cwd().realpathAlloc(allocator, exe_path) catch |err| {
+            return failWithError(stderr, err);
+        };
+        defer allocator.free(exe_abs);
+
+        const dest_abs = std.fs.cwd().realpathAlloc(allocator, dest_path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return failWithError(stderr, err),
+        };
+        defer if (dest_abs) |buf| allocator.free(buf);
+
+        if (dest_abs) |abs| {
+            if (std.mem.eql(u8, abs, exe_abs)) {
+                install_name_owned = windowsStagedExeNameAlloc(allocator, requested_name) catch |err| {
+                    return failWithError(stderr, err);
+                };
+
+                const staged_path = std.fs.path.join(allocator, &.{ bin_dir_abs, install_name_owned.? }) catch |err| {
+                    return failWithError(stderr, err);
+                };
+                allocator.free(dest_path);
+                dest_path = staged_path;
+                windows_staged = true;
+            }
+        }
+    }
+
+    const install_name = install_name_owned orelse requested_name;
+
+    var dest_dir = std.fs.openDirAbsolute(bin_dir_abs, .{}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer dest_dir.close();
+
+    var atomic_buf: [4096]u8 = undefined;
+    var atomic_file = dest_dir.atomicFile(install_name, .{
+        .mode = if (builtin.os.tag == .windows) 0 else 0o755,
+        .make_path = false,
+        .write_buffer = atomic_buf[0..],
+    }) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer atomic_file.deinit();
+
+    const download_res = client.fetch(.{
+        .location = .{ .url = download_url },
+        .headers = .{
+            .user_agent = .{ .override = "zsh-lisp" },
+            .accept_encoding = .omit,
+        },
+        .privileged_headers = privileged_headers,
+        .response_writer = &atomic_file.file_writer.interface,
+    }) catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    if (download_res.status != .ok) {
+        stderr.print("Error: Download failed: HTTP {d}\n", .{@intFromEnum(download_res.status)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    }
+
+    atomic_file.finish() catch |err| {
+        return failWithError(stderr, err);
+    };
+
+    if (windows_staged) {
+        stdout.print("Downloaded: {s}\n", .{dest_path}) catch return 1;
+        stdout.print("To apply the update, replace {s} with {s} after all running zsh-lisp processes exit.\n", .{ exe_path, dest_path }) catch return 1;
+    } else {
+        stdout.print("Updated: {s}\n", .{dest_path}) catch return 1;
+    }
     stdout.flush() catch return 1;
     return 0;
 }
@@ -6102,6 +6450,57 @@ test "install is a no-op when destination matches source" {
     const code = runInstallWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
     try std.testing.expectEqual(@as(u8, 0), code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "Already installed:") != null);
+}
+
+test "updateTargetTripleAlloc matches zig build dist targets" {
+    const allocator = std.testing.allocator;
+
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const triple = try updateTargetTripleAlloc(allocator);
+    defer allocator.free(triple);
+
+    const expected = switch (builtin.os.tag) {
+        .macos => try std.fmt.allocPrint(allocator, "{s}-macos", .{@tagName(builtin.cpu.arch)}),
+        .linux => try std.fmt.allocPrint(allocator, "{s}-linux-musl", .{@tagName(builtin.cpu.arch)}),
+        .windows => try std.fmt.allocPrint(allocator, "{s}-windows-gnu", .{@tagName(builtin.cpu.arch)}),
+        else => unreachable,
+    };
+    defer allocator.free(expected);
+
+    try std.testing.expectEqualStrings(expected, triple);
+}
+
+test "selectGitHubReleaseAssetDownloadUrl finds expected asset" {
+    const allocator = std.testing.allocator;
+
+    const json =
+        \\{
+        \\  "assets": [
+        \\    { "name": "zsh-lisp-x86_64-macos", "browser_download_url": "https://example.com/a" },
+        \\    { "name": "zsh-lisp-aarch64-macos", "browser_download_url": "https://example.com/b" }
+        \\  ]
+        \\}
+    ;
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const url = selectGitHubReleaseAssetDownloadUrl(parsed.value, "zsh-lisp-aarch64-macos") orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    try std.testing.expectEqualStrings("https://example.com/b", url);
+}
+
+test "windowsStagedExeNameAlloc inserts .new before .exe" {
+    const allocator = std.testing.allocator;
+
+    const staged = try windowsStagedExeNameAlloc(allocator, "zsh-lisp.exe");
+    defer allocator.free(staged);
+
+    try std.testing.expectEqualStrings("zsh-lisp.new.exe", staged);
 }
 
 test "deps installs git and path deps and writes deps.lock.zl" {

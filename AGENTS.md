@@ -66,6 +66,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).
+- Zig HTTP: with `std.http.Client.fetch`, put `Authorization` in `privileged_headers` so it’s stripped on cross-domain redirects (e.g. GitHub Releases assets redirect to `objects.githubusercontent.com`).
 - When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.
 - Zig: `std.process.Child.StdIo` has no “redirect to file” option; implement output redirection via `.Pipe` + `std.Io.poll(...)` to drain stdout/stderr to files (and/or capture).
 - Reader nuance: `error.MapMissingValue` can mean **EOF** *or* “next char is `}`”; for REPL multi-line continuation, treat it as incomplete only when `reader.index >= input.len`.
