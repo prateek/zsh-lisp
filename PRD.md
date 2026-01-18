@@ -132,6 +132,7 @@ Must:
   - Status (prototype, 2026-01-17): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error` and `:message`).
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
+  - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
   - Status (prototype, 2026-01-18): Lisp builtins `exec`/`pipe` support streaming stdin from a file via `:stdin-file`.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.

@@ -7509,6 +7509,88 @@ test "exec shares a redirect file target even when paths differ" {
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
 }
 
+test "pipe supports redirecting stdout and stderr to files" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const shell_cmd = "echo out; echo err >&2";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("work");
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(pipe {{:cwd \"{s}\" :stdout {{:file \"out.txt\"}} :stderr {{:file \"err.txt\"}}}} [\"/bin/sh\" \"-c\" \"{s}\"] [\"/bin/cat\"])",
+        .{ cwd_abs, shell_cmd },
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+    try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+
+    const stdout_contents = try tmp.dir.readFileAlloc(allocator, "work/out.txt", 16 * 1024);
+    defer allocator.free(stdout_contents);
+    try std.testing.expectEqualStrings("out\n", stdout_contents);
+
+    const stderr_contents = try tmp.dir.readFileAlloc(allocator, "work/err.txt", 16 * 1024);
+    defer allocator.free(stderr_contents);
+    try std.testing.expectEqualStrings("err\n", stderr_contents);
+}
+
+test "pipe shares a redirect file target even when paths differ" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const shell_cmd = "echo out; echo err >&2";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("work");
+    const cwd_abs = try tmp.dir.realpathAlloc(allocator, "work");
+    defer allocator.free(cwd_abs);
+
+    const file_abs = try std.fs.path.join(allocator, &[_][]const u8{ cwd_abs, "combined.txt" });
+    defer allocator.free(file_abs);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(pipe {{:cwd \"{s}\" :stdout {{:file \"combined.txt\"}} :stderr {{:file \"{s}\"}}}} [\"/bin/sh\" \"-c\" \"{s}\"] [\"/bin/cat\"])",
+        .{ cwd_abs, file_abs, shell_cmd },
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "work/combined.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "out\n"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
+}
+
 test "pipe runs a pipeline and returns a structured result" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
