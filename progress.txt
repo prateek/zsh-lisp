@@ -116,3 +116,4 @@
 2026-01-18 18:53 Add `print`/`println` + `eprint`/`eprintln` builtins for stdout/stderr output; make `run` print only the last form result when non-nil + tests + check/LSP wiring
 2026-01-18 19:13 Add core collection builtin `reduce` + tests + check/LSP wiring
 2026-01-18 19:32 Add Zig property test for printer/reader roundtrips over randomly-generated core values
+2026-01-18 19:54 Add Zig fuzz-style test that feeds random bytes into the reader (ensure it fails safely without crashing/leaking)

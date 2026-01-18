@@ -558,3 +558,45 @@ test "readAllWithSourceMap records string spans including quotes" {
     try std.testing.expectEqual(@as(usize, 0), span.?.start);
     try std.testing.expectEqual(@as(usize, 4), span.?.end);
 }
+
+test "reader fuzz (random bytes) does not crash" {
+    const allocator = std.testing.allocator;
+
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+
+    const interesting = "#[](){}\"'\\\\; \n\t\r0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:-+*/=_.";
+    const iterations: usize = 500;
+    const max_len: usize = 256;
+
+    for (0..iterations) |_| {
+        const len = random.uintLessThan(usize, max_len);
+        const input = try allocator.alloc(u8, len);
+        defer allocator.free(input);
+
+        for (input) |*b| {
+            const use_interesting = random.uintLessThan(u8, 10) < 8;
+            b.* = if (use_interesting)
+                interesting[random.uintLessThan(usize, interesting.len)]
+            else
+                random.int(u8);
+        }
+
+        var reader = Reader.init(input);
+        while (true) {
+            const before = reader.index;
+            const next_opt = reader.readNext(allocator) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break,
+            };
+            if (next_opt == null) break;
+
+            var next = next_opt.?;
+            next.deinit(allocator);
+
+            try std.testing.expect(reader.index > before);
+        }
+    }
+
+    reader_diagnostics.clearReaderErrorContext();
+}
