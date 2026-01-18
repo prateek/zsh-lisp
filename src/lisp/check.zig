@@ -1017,6 +1017,7 @@ const Scope = struct {
             "path/dirname",
             "path/basename",
             "env/get",
+            "zsh/glob",
             "exec",
             "pipe",
             "kill",

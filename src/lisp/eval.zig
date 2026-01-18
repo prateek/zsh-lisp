@@ -65,6 +65,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("path/dirname", .{ .builtin = builtinPathDirname });
     try env.set("path/basename", .{ .builtin = builtinPathBasename });
     try env.set("env/get", .{ .builtin = builtinEnvGet });
+    try env.set("zsh/glob", .{ .builtin = builtinZshGlob });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("kill", .{ .builtin = builtinKill });
@@ -2552,6 +2553,93 @@ fn builtinEnvGet(allocator: std.mem.Allocator, args: []const Value) anyerror!Val
         else => return err,
     };
     return .{ .string = value };
+}
+
+fn builtinZshGlob(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("zsh/glob", 1, 1, args.len);
+
+    const pattern = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const max_output_bytes: usize = 1024 * 1024;
+
+    var env_map: std.process.EnvMap = undefined;
+    var has_env_map = false;
+    defer if (has_env_map) env_map.deinit();
+    try applyExecContextEnv(allocator, active_exec_context, &env_map, &has_env_map);
+
+    const script =
+        \\emulate -L zsh
+        \\setopt null_glob
+        \\local pattern="$1"
+        \\local -a matches
+        \\matches=(${~pattern})
+        \\for m in $matches; do
+        \\  printf '%s\0' "$m"
+        \\done
+    ;
+
+    const argv = [_][]const u8{ "zsh", "-f", "-c", script, "zsh-lisp", pattern };
+    const cwd_from_ctx = activeExecCwd();
+    var cwd_owned: ?[]u8 = null;
+    defer if (cwd_owned) |buf| allocator.free(buf);
+
+    const cwd: ?[]const u8 = if (cwd_from_ctx) |cwd_path| blk: {
+        if (std.fs.path.isAbsolute(cwd_path)) break :blk cwd_path;
+        cwd_owned = try std.fs.cwd().realpathAlloc(allocator, cwd_path);
+        break :blk cwd_owned.?;
+    } else null;
+
+    const run_result = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &argv,
+        .cwd = cwd,
+        .env_map = if (has_env_map) &env_map else null,
+        .max_output_bytes = max_output_bytes,
+    }) catch |err| switch (err) {
+        error.StdoutStreamTooLong => return errors.failStdoutStreamTooLong(max_output_bytes),
+        error.StderrStreamTooLong => return errors.failStderrStreamTooLong(max_output_bytes),
+        else => return err,
+    };
+    defer allocator.free(run_result.stdout);
+    defer allocator.free(run_result.stderr);
+
+    const exit_code: u8 = switch (run_result.term) {
+        .Exited => |code| code,
+        else => return errors.failGlobFailed(pattern, run_result.stderr),
+    };
+    if (exit_code != 0) return errors.failGlobFailed(pattern, run_result.stderr);
+
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    var start: usize = 0;
+    for (run_result.stdout, 0..) |byte, idx| {
+        if (byte != 0) continue;
+        if (idx > start) {
+            const slice = run_result.stdout[start..idx];
+            var item_value: Value = .{ .string = try allocator.dupe(u8, slice) };
+            errdefer item_value.deinit(allocator);
+            try out.append(item_value);
+            item_value = .nil;
+        }
+        start = idx + 1;
+    }
+
+    if (start < run_result.stdout.len) {
+        const slice = run_result.stdout[start..];
+        var item_value: Value = .{ .string = try allocator.dupe(u8, slice) };
+        errdefer item_value.deinit(allocator);
+        try out.append(item_value);
+        item_value = .nil;
+    }
+
+    return .{ .vector = try out.toOwnedSlice() };
 }
 
 const ExecFileRedirect = struct {
@@ -5758,6 +5846,66 @@ test "env/get reads env vars and supports default" {
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .string);
         try std.testing.expectEqualStrings("overridden", out.string);
+    }
+}
+
+test "zsh/glob expands patterns in :cwd" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "a.txt", .data = "" });
+    try tmp.dir.writeFile(.{ .sub_path = "b.txt", .data = "" });
+    try tmp.dir.writeFile(.{ .sub_path = "c.md", .data = "" });
+
+    const dir_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(dir_path);
+
+    const dir_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(dir_path) });
+    defer allocator.free(dir_literal);
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec {{:cwd {s}}} (zsh/glob \"*.txt\"))",
+            .{dir_literal},
+        );
+        defer allocator.free(source);
+
+        var out = evalOne(allocator, env, source) catch |err| {
+            if (err == error.FileNotFound) return error.SkipZigTest;
+            return err;
+        };
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 2), out.vector.len);
+        try std.testing.expectEqualStrings("a.txt", out.vector[0].string);
+        try std.testing.expectEqualStrings("b.txt", out.vector[1].string);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec {{:cwd {s}}} (zsh/glob \"*.does-not-exist\"))",
+            .{dir_literal},
+        );
+        defer allocator.free(source);
+
+        var out = evalOne(allocator, env, source) catch |err| {
+            if (err == error.FileNotFound) return error.SkipZigTest;
+            return err;
+        };
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 0), out.vector.len);
     }
 }
 

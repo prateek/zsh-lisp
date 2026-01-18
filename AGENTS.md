@@ -69,6 +69,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.
 - When casting from `*anyopaque` back to an aligned pointer type, use `@ptrCast(@alignCast(ptr))` (Zig errors on alignment increases).
 - Zig: `std.process.Child.run` accepts `.cwd` and `.env_map` for working dir / env overrides (`std.process.getEnvMap(allocator)` starts from the current env).
+- Zig multiline strings (`\\...`) are raw (no escape processing); if embedding shell scripts, write backslash escapes literally (e.g. `printf '%s\0'`, not `printf '%s\\0'`).
 - Windows env var names are case-insensitive: for env-name comparisons, use `std.process.EnvMap.EnvNameHashContext{}.eql(a, b)` and validate WTF-8 via `std.unicode.wtf8ValidateSlice(...)` on Windows targets.
 - Zig HTTP: with `std.http.Client.fetch`, put `Authorization` in `privileged_headers` so it’s stripped on cross-domain redirects (e.g. GitHub Releases assets redirect to `objects.githubusercontent.com`).
 - When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.

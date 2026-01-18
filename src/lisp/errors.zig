@@ -17,6 +17,7 @@ const Payload = union(enum) {
     unbound_symbol: ShortString,
     expected_arity: ExpectedArity,
     exec_term: ExecTerm,
+    glob: GlobError,
     stream_too_long: StreamTooLong,
     snapshot: SnapshotError,
 };
@@ -79,6 +80,11 @@ const ExpectedArity = struct {
 const ExecTerm = struct {
     exit: ?u8 = null,
     signal: ?u32 = null,
+};
+
+const GlobError = struct {
+    pattern: ShortString = .{},
+    message: ShortString = .{},
 };
 
 const StreamTooLong = struct {
@@ -297,6 +303,20 @@ pub fn failStdoutStreamTooLong(max_output_bytes: usize) anyerror {
 pub fn failStderrStreamTooLong(max_output_bytes: usize) anyerror {
     setStreamTooLong(.stderr, max_output_bytes, error.StderrStreamTooLong);
     return error.StderrStreamTooLong;
+}
+
+pub fn failGlobFailed(pattern: []const u8, message: []const u8) anyerror {
+    var pattern_buf: ShortString = .{};
+    pattern_buf.set(pattern);
+    var message_buf: ShortString = .{};
+    message_buf.set(std.mem.trimRight(u8, message, "\r\n"));
+
+    last_context = .{
+        .err = error.GlobFailed,
+        .payload = .{ .glob = .{ .pattern = pattern_buf, .message = message_buf } },
+    };
+
+    return error.GlobFailed;
 }
 
 pub fn failSnapshotMissing(key: []const u8, path: []const u8, actual: []const u8) anyerror {
@@ -597,6 +617,27 @@ fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !vo
         },
         error.ExecFailed => {
             try writer.print("{s}Error: Command execution failed\n", .{prefix});
+        },
+        error.GlobFailed => {
+            const ctx = switch (last_context.payload) {
+                .glob => |value| value,
+                else => null,
+            };
+            if (ctx) |glob| {
+                const pattern = glob.pattern.slice();
+                const message = glob.message.slice();
+                if (pattern.len > 0 and message.len > 0) {
+                    try writer.print("{s}Error: Glob failed for {s}: {s}\n", .{ prefix, pattern, message });
+                } else if (pattern.len > 0) {
+                    try writer.print("{s}Error: Glob failed for {s}\n", .{ prefix, pattern });
+                } else if (message.len > 0) {
+                    try writer.print("{s}Error: Glob failed: {s}\n", .{ prefix, message });
+                } else {
+                    try writer.print("{s}Error: Glob failed\n", .{prefix});
+                }
+            } else {
+                try writer.print("{s}Error: Glob failed\n", .{prefix});
+            }
         },
         error.StdoutStreamTooLong, error.StderrStreamTooLong => {
             const ctx = switch (last_context.payload) {
