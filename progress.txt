@@ -75,3 +75,4 @@
 2026-01-18 00:36 Add `zsh-lisp install` (copy current executable into a bin dir) + tests
 2026-01-18 00:59 Add `BashBackend` + `--shell-backend` / `:shell-backend` for `exec {:shell true}` + tests
 2026-01-18 01:23 Sync special-form tooling: LSP completion/hover for `with-exec-stub` + macroexpand treats `use-fixtures` as a special form
+2026-01-18 01:39 Add core path helpers (`path/join`, `path/dirname`, `path/basename`) + tests + check/LSP wiring

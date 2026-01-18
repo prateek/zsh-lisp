@@ -652,6 +652,9 @@ const Scope = struct {
             "pr-str",
             "slurp",
             "spit",
+            "path/join",
+            "path/dirname",
+            "path/basename",
             "exec",
             "pipe",
             "is",
@@ -697,7 +700,7 @@ test "checkForms treats core builtins as defined" {
     const allocator = std.testing.allocator;
     const forms = try readAll(
         allocator,
-        "(do (count []) (first [1]) (rest [1 2]) (nth [1 2] 0) (get {:a 1} :a) (assoc {:a 1} :b 2) (dissoc {:a 1} :a) (conj [1] 2) (map (fn* [x] x) [1]) (str \"a\" 1) (pr-str \"a\" 1) (slurp \"a\") (spit \"a\" \"b\"))",
+        "(do (count []) (first [1]) (rest [1 2]) (nth [1 2] 0) (get {:a 1} :a) (assoc {:a 1} :b 2) (dissoc {:a 1} :a) (conj [1] 2) (map (fn* [x] x) [1]) (str \"a\" 1) (pr-str \"a\" 1) (slurp \"a\") (spit \"a\" \"b\") (path/join \"a\" \"b\") (path/dirname \"a\") (path/basename \"a\"))",
     );
     defer {
         for (forms) |*form| form.deinit(allocator);

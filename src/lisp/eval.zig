@@ -60,6 +60,9 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("pr-str", .{ .builtin = builtinPrStr });
     try env.set("slurp", .{ .builtin = builtinSlurp });
     try env.set("spit", .{ .builtin = builtinSpit });
+    try env.set("path/join", .{ .builtin = builtinPathJoin });
+    try env.set("path/dirname", .{ .builtin = builtinPathDirname });
+    try env.set("path/basename", .{ .builtin = builtinPathBasename });
     try env.set("exec", .{ .builtin = builtinExec });
     try env.set("pipe", .{ .builtin = builtinPipe });
     try env.set("is", .{ .builtin = builtinIs });
@@ -1946,6 +1949,46 @@ fn builtinSpit(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     try writer.flush();
 
     return .nil;
+}
+
+fn builtinPathJoin(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len == 0) return errors.failExpectedArity("path/join", 1, null, args.len);
+
+    const parts = try allocator.alloc([]const u8, args.len);
+    defer allocator.free(parts);
+
+    for (args, 0..) |arg, idx| {
+        parts[idx] = switch (arg) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+    }
+
+    return .{ .string = try std.fs.path.join(allocator, parts) };
+}
+
+fn builtinPathDirname(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("path/dirname", 1, 1, args.len);
+
+    const path = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const dir = std.fs.path.dirname(path) orelse ".";
+    return .{ .string = try allocator.dupe(u8, dir) };
+}
+
+fn builtinPathBasename(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("path/basename", 1, 1, args.len);
+
+    const path = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const base = std.fs.path.basename(path);
+    return .{ .string = try allocator.dupe(u8, base) };
 }
 
 const ExecFileRedirect = struct {
@@ -4867,6 +4910,45 @@ test "spit writes file contents and supports :append" {
         const written = try std.fs.cwd().readFileAlloc(allocator, file_path, 1024);
         defer allocator.free(written);
         try std.testing.expectEqualStrings("ab", written);
+    }
+}
+
+test "path builtins: join/dirname/basename" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const expected_join = try std.fs.path.join(allocator, &.{ "foo", "bar", "baz.txt" });
+    defer allocator.free(expected_join);
+
+    {
+        var out = try evalOne(allocator, env, "(path/join \"foo\" \"bar\" \"baz.txt\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings(expected_join, out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(path/dirname (path/join \"foo\" \"bar\" \"baz.txt\"))");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        const expected_dir = std.fs.path.dirname(expected_join) orelse ".";
+        try std.testing.expectEqualStrings(expected_dir, out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(path/basename (path/join \"foo\" \"bar\" \"baz.txt\"))");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        const expected_base = std.fs.path.basename(expected_join);
+        try std.testing.expectEqualStrings(expected_base, out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(path/dirname \"foo\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings(".", out.string);
     }
 }
 

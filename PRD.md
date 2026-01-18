@@ -97,6 +97,7 @@ Should:
 - Status (prototype, 2026-01-17): Add `str` and `pr-str` for basic string concatenation and value stringification.
 - Status (prototype, 2026-01-17): Add `slurp` and `spit` core builtins for basic file I/O (read/write strings; `spit` supports `{:append true}`).
 - Status (prototype, 2026-01-17): Add core collection builtins: `count`, `first`, `rest`, `nth`, `get`, `assoc`, `dissoc`, `conj`, `map`.
+- Status (prototype, 2026-01-18): Add core path helpers: `path/join`, `path/dirname`, `path/basename`.
 - Deterministic printing/serialization for stable tests and tooling.
 
 ### 8.2 Shell integration (zsh-first)

@@ -2687,6 +2687,9 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
     if (std.mem.eql(u8, name, "slurp")) return "`slurp` — read a file into a string.\n\nExample: `(slurp \"./file.txt\")`";
     if (std.mem.eql(u8, name, "spit")) return "`spit` — write a string to a file.\n\nExample: `(spit {:append true} \"./file.txt\" \"hello\")`";
+    if (std.mem.eql(u8, name, "path/join")) return "`path/join` — join path segments.\n\nExample: `(path/join \"foo\" \"bar\" \"baz.txt\")`";
+    if (std.mem.eql(u8, name, "path/dirname")) return "`path/dirname` — directory portion of a path (\".\" when no parent).\n\nExample: `(path/dirname (path/join \"foo\" \"bar\" \"baz.txt\"))`";
+    if (std.mem.eql(u8, name, "path/basename")) return "`path/basename` — last path component.\n\nExample: `(path/basename (path/join \"foo\" \"bar\" \"baz.txt\"))`";
 
     if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
     if (std.mem.eql(u8, name, "is")) return "`is` — assertion for tests.";
@@ -3138,6 +3141,9 @@ fn addStaticCompletionCandidates(
         "pr-str",
         "slurp",
         "spit",
+        "path/join",
+        "path/dirname",
+        "path/basename",
         "exec",
         "pipe",
         "is",
