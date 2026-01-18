@@ -49,12 +49,16 @@ pub fn checkFormsWithSourcePath(allocator: std.mem.Allocator, forms: []const Val
     defer scope.deinit();
     try scope.defineCore();
 
+    var namespace_aliases = std.array_list.Managed(Checker.NamespaceAlias).init(allocator);
+    defer namespace_aliases.deinit();
+
     var checker: Checker = .{
         .allocator = allocator,
         .diags = &diags,
         .promised = &promised,
         .promised_used = &promised_used,
         .owned_names = &owned_names,
+        .namespace_aliases = &namespace_aliases,
     };
 
     try checker.preloadLoadOrRequire(&scope, source_path, forms);
@@ -67,11 +71,18 @@ pub fn checkFormsWithSourcePath(allocator: std.mem.Allocator, forms: []const Val
 }
 
 const Checker = struct {
+    const NamespaceAlias = struct {
+        from_ns: []const u8,
+        alias: []const u8,
+        target_ns: []const u8,
+    };
+
     allocator: std.mem.Allocator,
     diags: *std.array_list.Managed(Diagnostic),
     promised: *std.array_list.Managed([]const u8),
     promised_used: *std.array_list.Managed(bool),
     owned_names: *std.array_list.Managed([]u8),
+    namespace_aliases: *std.array_list.Managed(NamespaceAlias),
     current_ns: ?[]const u8 = null,
 
     fn qualifiedNameOwned(self: *Checker, name: []const u8) CheckError![]const u8 {
@@ -373,6 +384,64 @@ const Checker = struct {
         return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ns, name });
     }
 
+    fn moduleSymbolFromValue(value: Value) ?[]const u8 {
+        const unquoted = unquoteOnce(value);
+        return switch (unquoted) {
+            .symbol => |sym| sym,
+            else => null,
+        };
+    }
+
+    fn recordRequireAliases(self: *Checker, items: []const Value) CheckError!void {
+        if (items.len < 4) return;
+        const from_ns = self.current_ns orelse "";
+        const target_ns = moduleSymbolFromValue(items[1]) orelse return;
+
+        var i: usize = 2;
+        while (i + 1 < items.len) {
+            const key = switch (items[i]) {
+                .keyword => |kw| kw,
+                else => break,
+            };
+            if (!std.mem.eql(u8, key, "as")) break;
+
+            const alias = switch (items[i + 1]) {
+                .symbol => |sym| sym,
+                else => break,
+            };
+
+            try self.namespace_aliases.append(.{
+                .from_ns = from_ns,
+                .alias = alias,
+                .target_ns = target_ns,
+            });
+            i += 2;
+        }
+    }
+
+    fn namespaceAliasTarget(self: *Checker, from_ns: []const u8, alias: []const u8) ?[]const u8 {
+        var i = self.namespace_aliases.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.namespace_aliases.items[i];
+            if (!std.mem.eql(u8, entry.from_ns, from_ns)) continue;
+            if (!std.mem.eql(u8, entry.alias, alias)) continue;
+            return entry.target_ns;
+        }
+        return null;
+    }
+
+    fn aliasedLookupAlloc(self: *Checker, name: []const u8) CheckError!?[]u8 {
+        const slash_idx = std.mem.indexOfScalar(u8, name, '/') orelse return null;
+        const alias = name[0..slash_idx];
+        const member = name[slash_idx + 1 ..];
+        if (alias.len == 0 or member.len == 0) return null;
+
+        const from_ns = self.current_ns orelse "";
+        const target_ns = self.namespaceAliasTarget(from_ns, alias) orelse return null;
+        return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ target_ns, member });
+    }
+
     fn markUsedOrPromised(self: *Checker, scope: *Scope, name: []const u8, realized: usize) bool {
         if (self.markPromisedUsed(name, realized)) return true;
         return scope.markUsed(name);
@@ -428,6 +497,15 @@ const Checker = struct {
             .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
             .symbol => |name| {
                 if (self.markUsedOrPromised(scope, name, realized)) return;
+
+                if (std.mem.indexOfScalar(u8, name, '/') != null) {
+                    if (try self.aliasedLookupAlloc(name)) |aliased| {
+                        defer self.allocator.free(aliased);
+                        if (self.markUsedOrPromised(scope, aliased, realized)) return;
+                    }
+                    try self.diags.append(.{ .kind = .unbound_symbol, .symbol = name });
+                    return;
+                }
 
                 if (try self.qualifiedLookupAlloc(name)) |qualified| {
                     defer self.allocator.free(qualified);
@@ -728,6 +806,16 @@ const Checker = struct {
 
     fn checkLoadOrRequire(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         if (items.len <= 2) return;
+
+        const head = switch (items[0]) {
+            .symbol => |sym| sym,
+            else => return,
+        };
+        if (std.mem.eql(u8, head, "require")) {
+            try self.recordRequireAliases(items);
+            return;
+        }
+
         for (items[2..]) |form| try self.checkValue(scope, form, realized);
     }
 
@@ -1626,6 +1714,44 @@ test "checkFormsWithSourcePath treats defs from required modules as bound" {
     const main_source =
         \\(require foo.bar)
         \\(foo.bar/baz 1)
+    ;
+    const forms = try readAll(allocator, main_source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkFormsWithSourcePath(allocator, forms, main_path);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkFormsWithSourcePath resolves require :as namespace aliases" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! baz (fn* [x] x))
+        ,
+    });
+
+    const main_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "main.zl" });
+    defer allocator.free(main_path);
+
+    const main_source =
+        \\(ns user)
+        \\(require foo.bar :as fb)
+        \\(fb/baz 1)
     ;
     const forms = try readAll(allocator, main_source);
     defer {

@@ -13,6 +13,7 @@ const Value = @import("value.zig").Value;
 const test_registry_name = "__zsh_lisp_tests__";
 const fixtures_binding_name = "__zsh_lisp_fixtures__";
 const namespace_binding_name = "__zsh_lisp_ns__";
+const namespace_aliases_binding_name = "__zsh_lisp_ns_aliases__";
 const load_dir_binding_name = "__zsh_lisp_load_dir__";
 const require_set_binding_name = "__zsh_lisp_required__";
 const snapshot_file_binding_name = "__zsh_lisp_snapshot_file__";
@@ -254,6 +255,46 @@ fn loadSpecFromValue(allocator: std.mem.Allocator, value: Value) anyerror!LoadSp
     return error.ExpectedString;
 }
 
+fn moduleSymbolFromValue(value: Value) ?[]const u8 {
+    return switch (value) {
+        .symbol => |sym| sym,
+        .list => |items| blk: {
+            if (items.len == 2 and isSymbol(items[0], "quote")) {
+                switch (items[1]) {
+                    .symbol => |sym| break :blk sym,
+                    else => {},
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn parseRequireAlias(items: []const Value) anyerror!?[]const u8 {
+    var alias: ?[]const u8 = null;
+    var i: usize = 2;
+    while (i < items.len) {
+        const key = switch (items[i]) {
+            .keyword => |kw| kw,
+            else => return error.ExpectedKeyword,
+        };
+
+        if (std.mem.eql(u8, key, "as")) {
+            if (i + 1 >= items.len) return error.ExpectedSymbol;
+            alias = switch (items[i + 1]) {
+                .symbol => |sym| sym,
+                else => return error.ExpectedSymbol,
+            };
+            i += 2;
+            continue;
+        }
+
+        return error.UnknownOption;
+    }
+    return alias;
+}
+
 fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len != 2) return errors.failExpectedArity("load", 1, 1, items.len - 1);
 
@@ -360,7 +401,10 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 }
 
 fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 2) return errors.failExpectedArity("require", 1, 1, items.len - 1);
+    if (items.len < 2) return errors.failExpectedArity("require", 1, null, items.len - 1);
+
+    const alias = try parseRequireAlias(items);
+    const target_ns: ?[]const u8 = if (alias != null) moduleSymbolFromValue(items[1]) orelse return error.ExpectedSymbol else null;
 
     const load_spec = try loadSpecFromValue(allocator, items[1]);
     defer load_spec.deinit(allocator);
@@ -373,7 +417,13 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     defer allocator.free(resolved_path);
     errdefer errors.pushFileContext(.require, resolved_path);
 
-    if (isAlreadyRequired(root, resolved_path)) return .nil;
+    if (isAlreadyRequired(root, resolved_path)) {
+        if (alias) |name| {
+            const from_ns = currentNamespace(env) orelse "";
+            try setNamespaceAlias(allocator, root, from_ns, name, target_ns.?);
+        }
+        return .nil;
+    }
 
     const existing_require_set = root.get(require_set_binding_name);
 
@@ -401,7 +451,8 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         had_prev_ns = true;
     }
     defer prev_ns.deinit(allocator);
-    errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
+    var restore_ns_on_error = true;
+    errdefer if (restore_ns_on_error) restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
 
     var prev_load_dir: Value = .nil;
     var had_prev_load_dir = false;
@@ -410,7 +461,8 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         had_prev_load_dir = true;
     }
     defer prev_load_dir.deinit(allocator);
-    errdefer restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
+    var restore_load_dir_on_error = true;
+    errdefer if (restore_load_dir_on_error) restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
 
     const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
     try setLoadDirOwned(allocator, root, resolved_dir);
@@ -436,8 +488,17 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         var out = try evalForms(allocator, root, cached.forms);
         defer out.deinit(allocator);
 
-        try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+        did_update_require_set = false;
+
+        if (alias) |name| {
+            const from_ns = valueNameBytes(prev_ns) orelse "";
+            try setNamespaceAlias(allocator, root, from_ns, name, target_ns.?);
+        }
+
         try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
+        restore_load_dir_on_error = false;
+        try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+        restore_ns_on_error = false;
 
         return .nil;
     }
@@ -479,8 +540,17 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     var out = try evalForms(allocator, root, forms);
     defer out.deinit(allocator);
 
-    try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+    did_update_require_set = false;
+
+    if (alias) |name| {
+        const from_ns = valueNameBytes(prev_ns) orelse "";
+        try setNamespaceAlias(allocator, root, from_ns, name, target_ns.?);
+    }
+
     try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
+    restore_load_dir_on_error = false;
+    try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+    restore_ns_on_error = false;
 
     return .nil;
 }
@@ -1355,8 +1425,68 @@ fn qualifiedNameAlloc(allocator: std.mem.Allocator, env: *Env, name: []const u8)
     return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ns, name });
 }
 
+fn valueNameBytes(value: Value) ?[]const u8 {
+    return switch (value) {
+        .string => |s| s,
+        .symbol => |s| s,
+        else => null,
+    };
+}
+
+fn mapLastValueForName(entries: []const MapEntry, key: []const u8) ?Value {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const entry_key = valueNameBytes(entries[i].key) orelse continue;
+        if (std.mem.eql(u8, entry_key, key)) return entries[i].value;
+    }
+    return null;
+}
+
+fn mapLastMapForName(entries: []const MapEntry, key: []const u8) ?[]const MapEntry {
+    const value = mapLastValueForName(entries, key) orelse return null;
+    return switch (value) {
+        .map => |map_entries| map_entries,
+        else => null,
+    };
+}
+
+fn mapLastNameForName(entries: []const MapEntry, key: []const u8) ?[]const u8 {
+    const value = mapLastValueForName(entries, key) orelse return null;
+    return valueNameBytes(value);
+}
+
+fn namespaceAliasTarget(root: *Env, from_ns: []const u8, alias: []const u8) ?[]const u8 {
+    const aliases_value = root.get(namespace_aliases_binding_name) orelse return null;
+    const aliases_entries = switch (aliases_value) {
+        .map => |entries| entries,
+        else => return null,
+    };
+
+    const ns_aliases_entries = mapLastMapForName(aliases_entries, from_ns) orelse return null;
+    return mapLastNameForName(ns_aliases_entries, alias);
+}
+
+fn aliasedQualifiedNameAlloc(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?[]u8 {
+    const slash_idx = std.mem.indexOfScalar(u8, name, '/') orelse return null;
+    const alias = name[0..slash_idx];
+    const member = name[slash_idx + 1 ..];
+    if (alias.len == 0 or member.len == 0) return null;
+
+    const from_ns = currentNamespace(env) orelse "";
+    const root = rootEnv(env);
+    const target_ns = namespaceAliasTarget(root, from_ns, alias) orelse return null;
+    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ target_ns, member });
+}
+
 fn resolveSymbol(allocator: std.mem.Allocator, env: *Env, name: []const u8) anyerror!?Value {
     if (env.get(name)) |bound| return bound;
+
+    if (try aliasedQualifiedNameAlloc(allocator, env, name)) |aliased| {
+        defer allocator.free(aliased);
+        if (env.get(aliased)) |bound| return bound;
+    }
+
     const qualified = try qualifiedNameAlloc(allocator, env, name) orelse return null;
     defer allocator.free(qualified);
     return env.get(qualified);
@@ -1568,6 +1698,117 @@ fn appendStringToSetValueAlloc(allocator: std.mem.Allocator, prev: ?Value, item:
     i += 1;
 
     return .{ .set = out };
+}
+
+fn deinitMapEntries(allocator: std.mem.Allocator, entries: []MapEntry) void {
+    for (entries) |*entry| {
+        entry.key.deinit(allocator);
+        entry.value.deinit(allocator);
+    }
+}
+
+fn lastEntryIndexForName(entries: []const MapEntry, key: []const u8) ?usize {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const entry_key = valueNameBytes(entries[i].key) orelse continue;
+        if (std.mem.eql(u8, entry_key, key)) return i;
+    }
+    return null;
+}
+
+fn setNamespaceAlias(
+    allocator: std.mem.Allocator,
+    root: *Env,
+    from_ns: []const u8,
+    alias: []const u8,
+    target_ns: []const u8,
+) anyerror!void {
+    const aliases_value = root.get(namespace_aliases_binding_name);
+    const prev_outer_entries: []const MapEntry = if (aliases_value) |v| switch (v) {
+        .map => |entries| entries,
+        else => &[_]MapEntry{},
+    } else &[_]MapEntry{};
+
+    const prev_inner_entries: []const MapEntry = mapLastMapForName(prev_outer_entries, from_ns) orelse &[_]MapEntry{};
+
+    const inner_match_idx = lastEntryIndexForName(prev_inner_entries, alias);
+    const inner_len = prev_inner_entries.len + @as(usize, if (inner_match_idx == null) 1 else 0);
+
+    const inner_entries = try allocator.alloc(MapEntry, inner_len);
+    var inner_i: usize = 0;
+    errdefer {
+        deinitMapEntries(allocator, inner_entries[0..inner_i]);
+        allocator.free(inner_entries);
+    }
+
+    for (prev_inner_entries, 0..) |entry, idx| {
+        var key = try entry.key.clone(allocator);
+        errdefer key.deinit(allocator);
+
+        const value = if (inner_match_idx != null and idx == inner_match_idx.?)
+            Value{ .string = try allocator.dupe(u8, target_ns) }
+        else
+            try entry.value.clone(allocator);
+
+        inner_entries[inner_i] = .{ .key = key, .value = value };
+        inner_i += 1;
+    }
+
+    if (inner_match_idx == null) {
+        inner_entries[inner_i] = .{
+            .key = .{ .string = try allocator.dupe(u8, alias) },
+            .value = .{ .string = try allocator.dupe(u8, target_ns) },
+        };
+        inner_i += 1;
+    }
+
+    std.debug.assert(inner_i == inner_entries.len);
+    var new_inner_value: Value = .{ .map = inner_entries };
+    errdefer new_inner_value.deinit(allocator);
+
+    const outer_match_idx = lastEntryIndexForName(prev_outer_entries, from_ns);
+    const outer_len = prev_outer_entries.len + @as(usize, if (outer_match_idx == null) 1 else 0);
+
+    const outer_entries = try allocator.alloc(MapEntry, outer_len);
+    var outer_i: usize = 0;
+    errdefer {
+        deinitMapEntries(allocator, outer_entries[0..outer_i]);
+        allocator.free(outer_entries);
+        if (new_inner_value != .nil) new_inner_value.deinit(allocator);
+    }
+
+    for (prev_outer_entries, 0..) |entry, idx| {
+        var key = try entry.key.clone(allocator);
+        errdefer key.deinit(allocator);
+
+        const value = if (outer_match_idx != null and idx == outer_match_idx.?) blk: {
+            const moved = new_inner_value;
+            new_inner_value = .nil;
+            break :blk moved;
+        } else try entry.value.clone(allocator);
+
+        outer_entries[outer_i] = .{ .key = key, .value = value };
+        outer_i += 1;
+    }
+
+    if (outer_match_idx == null) {
+        outer_entries[outer_i] = .{
+            .key = .{ .string = try allocator.dupe(u8, from_ns) },
+            .value = new_inner_value,
+        };
+        new_inner_value = .nil;
+        outer_i += 1;
+    }
+
+    std.debug.assert(outer_i == outer_entries.len);
+    std.debug.assert(new_inner_value == .nil);
+
+    var new_outer_value: Value = .{ .map = outer_entries };
+    errdefer new_outer_value.deinit(allocator);
+
+    try root.setOwned(namespace_aliases_binding_name, new_outer_value);
+    new_outer_value = .nil;
 }
 
 fn sliceContainsValue(haystack: []const Value, needle: Value) bool {
@@ -7783,6 +8024,48 @@ test "load/require accept module symbols (foo.bar => foo/bar.zl)" {
     }
     {
         var out = try evalOne(allocator, env, "foo.bar/meaning");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+}
+
+test "require supports :as namespace aliases for module symbols" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! meaning 42)
+        \\
+        ,
+    });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(ns user)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("user", out.symbol);
+    }
+    {
+        var out = try evalOne(allocator, env, "(require foo.bar :as fb)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "fb/meaning");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 42), out.integer);
     }

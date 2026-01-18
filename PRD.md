@@ -89,6 +89,7 @@ Must:
 - Status (prototype, 2026-01-17): Add `(load "<path>")` to evaluate another file in the root environment (leading shebang line is ignored).
 - Status (prototype, 2026-01-17): Add `(require "<path>")` to load a file at most once (canonicalizes paths); `load`/`require` resolve relative paths against the current file directory when available.
 - Status (prototype, 2026-01-18): Extend `load`/`require` to also accept module symbols (e.g. `(require foo.bar)` resolves `foo/bar.zl`) in addition to string paths.
+- Status (prototype, 2026-01-18): `require` supports `:as` namespace aliases for module-symbol requires (e.g. `(require foo.bar :as fb)` lets `fb/x` resolve to `foo.bar/x`).
 - Status (prototype, 2026-01-18): `load`/`require` also search `$ZSH_LISP_PATH` for non-absolute paths (after file-relative and `.zsh-lisp/deps` resolution).
 - Ergonomic error model (stack traces, source spans, causal chains).
 - Status (prototype, 2026-01-17): REPL and script mode print friendlier error messages for common failures (unbound symbols, wrong arity, exec non-zero exits, and output exceeding `:max-output-bytes`).
