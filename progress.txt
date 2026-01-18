@@ -80,3 +80,4 @@
 2026-01-18 02:29 Add core `(kill <pid> [<signal>])` builtin (signals) + check/LSP wiring + tests
 2026-01-18 02:54 Extend `load`/`require` to accept module symbols (`foo.bar` => `foo/bar.zl`) + tests
 2026-01-18 03:22 Add stdin-from-file support (CLI --stdin-file, Lisp :stdin-file for exec/pipe) + tests
+2026-01-18 03:43 Add default `bench --check` budgets (startup p95 + eval ns/op) + tests

@@ -202,7 +202,8 @@ Must:
 - Fast startup for scripts (compile cache + prelude snapshots).
 - Status (prototype, 2026-01-17): Add an on-disk reader parse cache for file evaluation (`run`/`load`/`require`) under `.zsh-lisp/cache/parse/` (stores forms + SourceMap spans; invalidated by content hash).
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
-- Status (prototype, 2026-01-17): `zsh-lisp bench` runs a minimal benchmark suite (startup/help + in-process eval), prints JSON results, and supports `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` (budgets still TBD).
+- Status (prototype, 2026-01-18): `zsh-lisp bench --check` enforces default budgets: `startup_help.p95_ms <= 200ms` and `eval.ns_per_op <= 250_000ns` (override with `--max-startup-p95-ms` / `--max-eval-ns-per-op`; when any budget flags are provided, only those budgets are enforced).
+- Status (prototype, 2026-01-17): `zsh-lisp bench` runs a minimal benchmark suite (startup/help + in-process eval), prints JSON results, and supports `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op`.
 - A stable embedding API (host can run code, call functions, capture diagnostics).
   - Status (prototype, 2026-01-17): Add `zsh_lisp.Runtime` embedding API (eval strings/files, call functions by name, and format errors for host diagnostics).
 
@@ -275,7 +276,7 @@ The smallest “wow” that proves the idea:
 - Quality: high test coverage for the core; CI runs fast; low flaky test rate.
 - Tooling: formatter and linter become “always on” (fast enough to run on save).
 - Performance: startup and “hot loop” targets defined and tracked with benchmarks.
-  - Status (prototype, 2026-01-17): `zsh-lisp bench` prints JSON results and supports `--check` with budget flags (`--max-startup-p95-ms`, `--max-eval-ns-per-op`).
+  - Status (prototype, 2026-01-18): `zsh-lisp bench --check` enforces default budgets for startup (p95 ms) and eval throughput (ns/op); override via `--max-startup-p95-ms` / `--max-eval-ns-per-op` (when any budget flags are provided, only those budgets are enforced).
 
 ## 12) Risks & mitigations
 

@@ -42,7 +42,7 @@ const help =
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
     \\  - `update` downloads a prebuilt binary from GitHub Releases and replaces the current executable in place by default (Windows: downloads `*.new.exe` and prints manual replacement instructions).
-    \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` to enforce budgets (budget flags require `--check`).
+    \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` to enforce default budgets. Passing any `--max-*` budget flag disables defaults for unspecified budgets (budget flags require `--check`).
     \\
 ;
 
@@ -520,10 +520,12 @@ fn runBenchWithIo(
 
     if (!run_startup and !run_eval) return usageError();
 
-    const budgets: BenchBudgets = .{
+    var budgets: BenchBudgets = .{
         .max_startup_p95_ms = max_startup_p95_ms,
         .max_eval_ns_per_op = max_eval_ns_per_op,
     };
+
+    budgets = benchBudgetsWithDefaults(run_startup, run_eval, check_budgets, budgets);
 
     if (!validateBenchBudgetFlags(run_startup, run_eval, check_budgets, budgets)) return usageError();
 
@@ -601,6 +603,22 @@ const BenchBudgets = struct {
     max_startup_p95_ms: ?u64 = null,
     max_eval_ns_per_op: ?u64 = null,
 };
+
+fn benchBudgetsWithDefaults(run_startup: bool, run_eval: bool, check_budgets: bool, budgets: BenchBudgets) BenchBudgets {
+    if (!check_budgets) return budgets;
+    if (budgets.max_startup_p95_ms != null or budgets.max_eval_ns_per_op != null) return budgets;
+    return defaultBenchBudgets(run_startup, run_eval);
+}
+
+fn defaultBenchBudgets(run_startup: bool, run_eval: bool) BenchBudgets {
+    const default_max_startup_p95_ms: u64 = 200;
+    const default_max_eval_ns_per_op: u64 = 250_000;
+
+    return .{
+        .max_startup_p95_ms = if (run_startup) default_max_startup_p95_ms else null,
+        .max_eval_ns_per_op = if (run_eval) default_max_eval_ns_per_op else null,
+    };
+}
 
 const BenchBudgetViolation = struct {
     actual: u64,
@@ -5593,9 +5611,18 @@ test "bench budget flags require --check" {
     try std.testing.expect(!validateBenchBudgetFlags(true, true, false, budgets));
 }
 
-test "bench --check requires at least one budget" {
-    const budgets: BenchBudgets = .{};
-    try std.testing.expect(!validateBenchBudgetFlags(true, true, true, budgets));
+test "bench --check uses default budgets" {
+    const budgets = benchBudgetsWithDefaults(true, true, true, .{});
+    try std.testing.expect(budgets.max_startup_p95_ms != null);
+    try std.testing.expect(budgets.max_eval_ns_per_op != null);
+    try std.testing.expect(validateBenchBudgetFlags(true, true, true, budgets));
+}
+
+test "bench --check does not apply defaults when a budget is provided" {
+    const budgets = benchBudgetsWithDefaults(true, true, true, .{ .max_startup_p95_ms = 1 });
+    try std.testing.expectEqual(@as(?u64, 1), budgets.max_startup_p95_ms);
+    try std.testing.expect(budgets.max_eval_ns_per_op == null);
+    try std.testing.expect(validateBenchBudgetFlags(true, true, true, budgets));
 }
 
 test "bench rejects budgets for disabled benches" {
