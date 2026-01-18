@@ -88,6 +88,7 @@ Must:
 - Status (prototype, 2026-01-17): Map/set literals dedupe duplicates (map last-wins), and `=` compares maps/sets ignoring order.
 - Modules/namespaces (a stable import story).
 - Status (prototype, 2026-01-17): Add `(ns <name>)` for basic namespaces; `def!`/`defmacro!`/`deftest` define `<ns>/<sym>` by default, and unqualified symbol lookup falls back to the current namespace.
+- Status (prototype, 2026-01-18): Extend `(ns <name> ...)` to accept `(require ...)` / `(load ...)` directives (e.g. `(ns user (require foo.bar :as fb))`).
 - Status (prototype, 2026-01-17): Add `(load "<path>")` to evaluate another file in the root environment (leading shebang line is ignored).
 - Status (prototype, 2026-01-17): Add `(require "<path>")` to load a file at most once (canonicalizes paths); `load`/`require` resolve relative paths against the current file directory when available.
 - Status (prototype, 2026-01-18): Extend `load`/`require` to also accept module symbols (e.g. `(require foo.bar)` resolves `foo/bar.zl`) in addition to string paths.

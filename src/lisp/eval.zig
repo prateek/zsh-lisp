@@ -205,7 +205,7 @@ fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 }
 
 fn evalNs(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len != 2) return errors.failExpectedArity("ns", 1, 1, items.len - 1);
+    if (items.len < 2) return errors.failExpectedArity("ns", 1, null, items.len - 1);
 
     const ns_name = switch (items[1]) {
         .symbol => |sym| sym,
@@ -214,6 +214,25 @@ fn evalNs(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
 
     const root = rootEnv(env);
     try root.set(namespace_binding_name, .{ .symbol = ns_name });
+
+    for (items[2..]) |directive| {
+        const directive_items = switch (directive) {
+            .list => |list_items| list_items,
+            else => return error.ExpectedList,
+        };
+        if (directive_items.len == 0) return error.ExpectedList;
+
+        const head = switch (directive_items[0]) {
+            .symbol => |sym| sym,
+            else => return error.ExpectedSymbol,
+        };
+        const is_valid_directive = std.mem.eql(u8, head, "require") or std.mem.eql(u8, head, "load");
+        if (!is_valid_directive) return error.InvalidNsDirective;
+
+        var out = try eval(allocator, env, directive);
+        defer out.deinit(allocator);
+    }
+
     return items[1].clone(allocator);
 }
 
@@ -8780,6 +8799,43 @@ test "require supports :as namespace aliases for module symbols" {
         var out = try evalOne(allocator, env, "(require foo.bar :as fb)");
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "fb/meaning");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+}
+
+test "ns supports require directives" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! meaning 42)
+        \\
+        ,
+    });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(ns user (require foo.bar :as fb))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("user", out.symbol);
     }
     {
         var out = try evalOne(allocator, env, "fb/meaning");

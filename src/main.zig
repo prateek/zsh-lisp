@@ -3306,7 +3306,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
     if (std.mem.eql(u8, name, "if")) return "`if` — conditional evaluation.";
     if (std.mem.eql(u8, name, "do")) return "`do` — evaluate forms in order and return the last value.";
-    if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.";
+    if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.\n\nExample: `(ns user (require foo.bar :as fb))`";
     if (std.mem.eql(u8, name, "load")) return "`load` — evaluate a file.";
     if (std.mem.eql(u8, name, "require")) return "`require` — load a file once (by canonical path).";
     if (std.mem.eql(u8, name, "with-exec-stub")) return "`with-exec-stub` — temporarily stub `exec` results during tests.";

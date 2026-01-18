@@ -833,13 +833,27 @@ const Checker = struct {
     }
 
     fn checkNs(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
-        _ = scope;
-        _ = realized;
         if (items.len < 2) return;
         self.current_ns = switch (items[1]) {
             .symbol => |sym| sym,
             else => null,
         };
+
+        for (items[2..]) |form| {
+            const directive_items = switch (form) {
+                .list => |list_items| list_items,
+                else => continue,
+            };
+            if (directive_items.len == 0) continue;
+
+            const head = switch (directive_items[0]) {
+                .symbol => |sym| sym,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, head, "load") and !std.mem.eql(u8, head, "require")) continue;
+
+            try self.checkValue(scope, form, realized);
+        }
     }
 
     fn checkMacroexpand(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -1828,6 +1842,43 @@ test "checkFormsWithSourcePath resolves require :as namespace aliases" {
     const main_source =
         \\(ns user)
         \\(require foo.bar :as fb)
+        \\(fb/baz 1)
+    ;
+    const forms = try readAll(allocator, main_source);
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkFormsWithSourcePath(allocator, forms, main_path);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkFormsWithSourcePath resolves require :as aliases declared in ns" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! baz (fn* [x] x))
+        ,
+    });
+
+    const main_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "main.zl" });
+    defer allocator.free(main_path);
+
+    const main_source =
+        \\(ns user (require foo.bar :as fb))
         \\(fb/baz 1)
     ;
     const forms = try readAll(allocator, main_source);
