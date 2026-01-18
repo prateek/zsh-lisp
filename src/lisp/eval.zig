@@ -604,8 +604,6 @@ fn evalDeftest(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     var fn_value: Value = .{ .lambda = lambda };
     errdefer fn_value.deinit(allocator);
 
-    try compileLambdaBody(lambda);
-
     const root = rootEnv(env);
     try root.set(qualified_name, fn_value);
     try registerTest(allocator, root, qualified_name);
@@ -1159,7 +1157,6 @@ fn evalFn(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
     const captured_env: *anyopaque = @ptrCast(env);
     const lambda = try Lambda.create(allocator, captured_env, envRetainOpaque, envReleaseOpaque, params, items[2..]);
     errdefer lambda.release();
-    try compileLambdaBody(lambda);
     return .{ .lambda = lambda };
 }
 
@@ -1173,6 +1170,9 @@ pub fn callLambda(allocator: std.mem.Allocator, callee_name: ?[]const u8, func: 
     for (func.params, args) |name, arg| {
         try call_env.set(name, arg);
     }
+
+    if (func.compiled == null) try compileLambdaBody(func);
+
     if (func.compiled) |compiled| return evalCompiledForms(allocator, call_env, compiled.body);
     return evalForms(allocator, call_env, func.body);
 }
@@ -5715,6 +5715,31 @@ test "fn* supports def! and escaping closures without leaks" {
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 5), out.integer);
     }
+}
+
+test "fn* bodies compile lazily on first call" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(fn* [] 42)");
+    defer out.deinit(allocator);
+
+    const lambda = switch (out) {
+        .lambda => |ptr| ptr,
+        else => {
+            try std.testing.expect(false);
+            return;
+        },
+    };
+
+    try std.testing.expect(lambda.compiled == null);
+
+    var called = try callLambda(allocator, null, lambda, &.{});
+    defer called.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), called.integer);
+
+    try std.testing.expect(lambda.compiled != null);
 }
 
 test "defmacro! defines a macro and expands during eval" {

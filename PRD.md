@@ -205,6 +205,7 @@ Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
 - Fast startup for scripts (compile cache + prelude snapshots).
+- Status (prototype, 2026-01-18): `fn*`/`deftest` bodies compile lazily on first call (avoids eager compilation overhead for unused defs).
 - Status (prototype, 2026-01-17): Add an on-disk reader parse cache for file evaluation (`run`/`load`/`require`) under `.zsh-lisp/cache/parse/` (stores forms + SourceMap spans; invalidated by content hash).
 - Explicit performance budgets for both startup (cold/warm) and throughput (hot loops).
 - Status (prototype, 2026-01-18): `zsh-lisp bench --check` enforces default budgets: `startup_help.p95_ms <= 200ms` and `eval.ns_per_op <= 250_000ns` (override with `--max-startup-p95-ms` / `--max-eval-ns-per-op`; when any budget flags are provided, only those budgets are enforced).

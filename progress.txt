@@ -86,3 +86,4 @@
 2026-01-18 05:09 Add core `env/get` builtin (environment variables) + check/LSP wiring + tests
 2026-01-18 05:31 Add causal error contexts for nested `load`/`require` failures (cause chain) + tests
 2026-01-18 06:03 Add cached in-memory compiled IR for `fn*`/`deftest` bodies (compiled eval for common forms) + tests
+2026-01-18 06:31 Make `fn*`/`deftest` body compilation lazy (compile on first call) + tests
