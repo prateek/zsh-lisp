@@ -38,6 +38,7 @@ const help =
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
+    \\  - Note: `fmt` currently refuses to format sources containing `;` comments (to avoid dropping them).
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
@@ -407,6 +408,11 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
 
     formatSource(allocator, source, stdout) catch |err| {
+        if (err == error.CommentsNotSupported) {
+            stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them.\n") catch {};
+            stderr.flush() catch {};
+            return 1;
+        }
         writeReplError(stderr, err);
         return 1;
     };
@@ -2536,6 +2542,10 @@ const LspServer = struct {
         defer formatted.deinit();
 
         formatSource(self.allocator, source, formatted.writer()) catch |err| {
+            if (err == error.CommentsNotSupported) {
+                try self.sendResponse(id, empty_edits);
+                return;
+            }
             try self.sendError(id, -32603, @errorName(err));
             return;
         };
@@ -4840,28 +4850,27 @@ fn runCachedProgram(
 }
 
 fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
-    const rest = try writeShebangIfPresent(source, stdout);
-    const forms = try zsh_lisp.lisp.readAll(allocator, rest);
+    const parts = shebang.splitShebang(source);
+
+    const parsed = try zsh_lisp.lisp.readAllWithMeta(allocator, parts.rest);
     defer {
-        for (forms) |*form| form.deinit(allocator);
-        allocator.free(forms);
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
     }
 
-    for (forms) |form| {
+    if (parsed.saw_comment) return error.CommentsNotSupported;
+
+    if (parts.line) |line| {
+        try stdout.writeAll(line);
+        if (line.len == 0 or line[line.len - 1] != '\n') {
+            try stdout.writeByte('\n');
+        }
+    }
+
+    for (parsed.forms) |form| {
         try zsh_lisp.lisp.writeValue(stdout, form);
         try stdout.writeByte('\n');
     }
-}
-
-fn writeShebangIfPresent(source: []const u8, stdout: anytype) anyerror![]const u8 {
-    const parts = shebang.splitShebang(source);
-    const line = parts.line orelse return parts.rest;
-
-    try stdout.writeAll(line);
-    if (line.len == 0 or line[line.len - 1] != '\n') {
-        try stdout.writeByte('\n');
-    }
-    return parts.rest;
 }
 
 fn flushIfPossible(writer: anytype) anyerror!void {
@@ -6035,6 +6044,17 @@ test "formatSource preserves shebang line" {
     ;
     try formatSource(allocator, source, out.writer());
     try std.testing.expectEqualStrings("#!/usr/bin/env zsh-lisp\n(+ 1 2)\n", out.items);
+}
+
+test "formatSource refuses to format sources with comments" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const source = "(+ 1 2) ; keep this\n";
+    try std.testing.expectError(error.CommentsNotSupported, formatSource(allocator, source, out.writer()));
+    try std.testing.expectEqualStrings("", out.items);
 }
 
 test "writeCheckDiagnostic prefixes path:line:col when span exists" {

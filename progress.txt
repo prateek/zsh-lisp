@@ -95,3 +95,4 @@
 2026-01-18 09:11 Add `$ZSH_LISP_PATH` search paths for load/require resolution (runtime + check)
 2026-01-18 09:47 Speed up warm `run`/`load`/`require` by adding file-metadata headers to the parse cache (skip re-reading/hashing source on cache hits) + lazy stack trace locations
 2026-01-18 10:25 Add core builtin `zsh/glob` (zsh glob expansion) + tests + check/LSP wiring + errors
+2026-01-18 10:50 Make `fmt` refuse to format sources with `;` comments (avoid dropping comments) + tests

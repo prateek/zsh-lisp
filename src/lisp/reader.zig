@@ -34,6 +34,7 @@ pub const Reader = struct {
     index: usize = 0,
     line: usize = 1,
     column: usize = 1,
+    saw_comment: bool = false,
     source_map: ?*SourceMap = null,
 
     pub fn init(input: []const u8) Reader {
@@ -88,6 +89,7 @@ pub const Reader = struct {
                 continue;
             }
             if (ch == ';') {
+                self.saw_comment = true;
                 _ = self.advance();
                 while (self.peek()) |c2| {
                     _ = self.advance();
@@ -349,6 +351,16 @@ fn findEntryIndex(entries: []const MapEntry, needle: Value) ?usize {
 }
 
 pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Value {
+    const result = try readAllWithMeta(allocator, input);
+    return result.forms;
+}
+
+pub const ReadAllResult = struct {
+    forms: []Value,
+    saw_comment: bool,
+};
+
+pub fn readAllWithMeta(allocator: std.mem.Allocator, input: []const u8) ReadError!ReadAllResult {
     var reader = Reader.init(input);
     var out = std.array_list.Managed(Value).init(allocator);
     errdefer {
@@ -356,13 +368,14 @@ pub fn readAll(allocator: std.mem.Allocator, input: []const u8) ReadError![]Valu
         out.deinit();
     }
     while (true) {
-        {
-            var next = try reader.readNext(allocator) orelse break;
-            errdefer next.deinit(allocator);
-            try out.append(next);
-        }
+        var next = try reader.readNext(allocator) orelse break;
+        errdefer next.deinit(allocator);
+        try out.append(next);
     }
-    return out.toOwnedSlice();
+    return .{
+        .forms = try out.toOwnedSlice(),
+        .saw_comment = reader.saw_comment,
+    };
 }
 
 pub const ReadAllWithSourceMapResult = struct {

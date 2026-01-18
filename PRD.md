@@ -175,7 +175,7 @@ Should:
 Must:
 - Official formatter with stable output (idempotent).
 - CLI integration: `zsh-lisp fmt` for files/stdin.
-- Status (prototype, 2026-01-16): `zsh-lisp fmt [<file>]` prints canonical formatting to stdout (preserves a leading shebang line; comments are not preserved yet).
+- Status (prototype, 2026-01-16): `zsh-lisp fmt [<file>]` prints canonical formatting to stdout (preserves a leading shebang line; comments are not preserved yet, and `fmt` refuses to format sources containing `;` comments to avoid dropping them).
 
 Should:
 - Minimal config surface, with “house style” defaults.
