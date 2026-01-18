@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check [--ci | --dev] <file>
     \\  zsh-lisp fmt [--drop-comments] [<file>]
-    \\  zsh-lisp run <file> [-- <args...>]
+    \\  zsh-lisp run [--trace] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp shell
@@ -39,6 +39,8 @@ const help =
     \\  - `shell` starts a shell-first interactive mode: run shell commandlines by default, and evaluate Lisp with `, <form>`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
+    \\  - `run --trace` enables JSON trace events for `exec`/`pipe` (printed to stderr).
+    \\  - If `<file>` begins with `-`, use `zsh-lisp run -- <file>` to stop option parsing.
     \\  - `fmt` prints formatted source to stdout.
     \\  - Note: `fmt` refuses to format sources containing `;` comments unless `--drop-comments` is set (drops comments).
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
@@ -444,14 +446,49 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
+    return runScriptWithIo(allocator, args_z, stdout, stderr);
+}
+
+const RunProgramOptions = struct {
+    trace: bool = false,
+};
+
+fn runScriptWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
     if (args_z.len < 3) {
         writeHelp(std.fs.File.stderr()) catch {};
         return 2;
     }
 
-    const path = argSlice(args_z[2]);
-    var args_start: usize = 3;
-    if (args_start < args_z.len and std.mem.eql(u8, argSlice(args_z[args_start]), "--")) args_start += 1;
+    var trace = false;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--trace")) {
+            trace = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return usageError();
+        break;
+    }
+
+    if (i >= args_z.len) return usageError();
+
+    const path = argSlice(args_z[i]);
+    i += 1;
+
+    if (i < args_z.len and std.mem.eql(u8, argSlice(args_z[i]), "--")) i += 1;
+    const args_start = i;
 
     const script_args = allocator.alloc([]const u8, args_z.len - args_start) catch |err| {
         writeReplError(stderr, err);
@@ -480,7 +517,7 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
         };
         if (cached_opt) |cached_const| {
             var cached = cached_const;
-            runCachedProgram(arena_allocator, &cached, path, script_args, stdout, stderr) catch |err| {
+            runCachedProgram(arena_allocator, &cached, path, script_args, stdout, stderr, .{ .trace = trace }) catch |err| {
                 writeReplError(stderr, err);
                 return 1;
             };
@@ -495,12 +532,47 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    runProgram(allocator, source, path, script_args, stdout, stderr) catch |err| {
+    runProgram(allocator, source, path, script_args, stdout, stderr, .{ .trace = trace }) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
     stdout.flush() catch return 1;
     return 0;
+}
+
+fn evalTopLevelForms(
+    allocator: std.mem.Allocator,
+    env: *zsh_lisp.lisp.Env,
+    forms: []const zsh_lisp.lisp.Value,
+    options: RunProgramOptions,
+) anyerror!zsh_lisp.lisp.Value {
+    if (forms.len == 0) return .nil;
+
+    if (options.trace) {
+        const list_items = try allocator.alloc(zsh_lisp.lisp.Value, forms.len + 2);
+        list_items[0] = .{ .symbol = try allocator.dupe(u8, "with-exec") };
+
+        const opts_entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 1);
+        opts_entries[0] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "trace") },
+            .value = .{ .boolean = true },
+        };
+        list_items[1] = .{ .map = opts_entries };
+        for (forms, 0..) |form, idx| list_items[2 + idx] = form;
+
+        return zsh_lisp.lisp.eval(allocator, env, .{ .list = list_items });
+    }
+
+    var last: zsh_lisp.lisp.Value = .nil;
+    errdefer last.deinit(allocator);
+
+    for (forms) |form| {
+        const next = try zsh_lisp.lisp.eval(allocator, env, form);
+        last.deinit(allocator);
+        last = next;
+    }
+
+    return last;
 }
 
 fn runBench(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
@@ -5387,6 +5459,7 @@ fn runProgram(
     script_args: []const []const u8,
     stdout: *std.io.Writer,
     stderr: *std.io.Writer,
+    options: RunProgramOptions,
 ) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -5453,14 +5526,8 @@ fn runProgram(
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
 
-    var last: zsh_lisp.lisp.Value = .nil;
+    var last = try evalTopLevelForms(arena_allocator, env, parsed.forms, options);
     defer last.deinit(arena_allocator);
-
-    for (parsed.forms) |form| {
-        const next = try zsh_lisp.lisp.eval(arena_allocator, env, form);
-        last.deinit(arena_allocator);
-        last = next;
-    }
 
     if (std.meta.activeTag(last) == .nil) return;
 
@@ -5476,6 +5543,7 @@ fn runCachedProgram(
     script_args: []const []const u8,
     stdout: *std.io.Writer,
     stderr: *std.io.Writer,
+    options: RunProgramOptions,
 ) anyerror!void {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
@@ -5512,14 +5580,8 @@ fn runCachedProgram(
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
 
-    var last: zsh_lisp.lisp.Value = .nil;
+    var last = try evalTopLevelForms(allocator, env, cached.forms, options);
     defer last.deinit(allocator);
-
-    for (cached.forms) |form| {
-        const next = try zsh_lisp.lisp.eval(allocator, env, form);
-        last.deinit(allocator);
-        last = next;
-    }
 
     if (std.meta.activeTag(last) == .nil) return;
 
@@ -6734,7 +6796,7 @@ test "runProgram evaluates forms and prints the last non-nil result" {
     var stderr_alloc = std.io.Writer.Allocating.init(allocator);
     defer stderr_alloc.deinit();
 
-    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer);
+    try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer, .{});
     try std.testing.expectEqualStrings("7\n", stdout_alloc.written());
 }
 
@@ -6746,7 +6808,7 @@ test "runProgram exposes script args via *args*" {
     var stderr_alloc = std.io.Writer.Allocating.init(allocator);
     defer stderr_alloc.deinit();
 
-    try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, &stdout_alloc.writer, &stderr_alloc.writer);
+    try runProgram(allocator, "*args*", null, &[_][]const u8{ "a", "b" }, &stdout_alloc.writer, &stderr_alloc.writer, .{});
     try std.testing.expectEqualStrings("[\"a\" \"b\"]\n", stdout_alloc.written());
 }
 
@@ -6758,8 +6820,35 @@ test "runProgram supports println for script output" {
     var stderr_alloc = std.io.Writer.Allocating.init(allocator);
     defer stderr_alloc.deinit();
 
-    try runProgram(allocator, "(println \"hello\")", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer);
+    try runProgram(allocator, "(println \"hello\")", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer, .{});
     try std.testing.expectEqualStrings("hello\n", stdout_alloc.written());
+}
+
+test "runProgram supports --trace to enable exec/pipe tracing without script changes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev = zsh_lisp.lisp.setTraceWriter(&trace_out.writer);
+    defer _ = zsh_lisp.lisp.setTraceWriter(prev);
+
+    try runProgram(
+        allocator,
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0}} (exec \"/does/not/exist\"))",
+        null,
+        &[_][]const u8{},
+        &stdout_alloc.writer,
+        &stderr_alloc.writer,
+        .{ .trace = true },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"exec\"") != null);
 }
 
 test "bench prints JSON results" {
@@ -6873,7 +6962,7 @@ test "runtime errors include stack trace with locations" {
     var err_out = std.array_list.Managed(u8).init(allocator);
     defer err_out.deinit();
 
-    runProgram(allocator, "(do (foo))", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer) catch |err| {
+    runProgram(allocator, "(do (foo))", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer, .{}) catch |err| {
         try zsh_lisp.lisp.writeError(err_out.writer(), err);
         try std.testing.expect(std.mem.indexOf(u8, err_out.items, "Stack trace:\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, err_out.items, "at do (line 1, column 2)\n") != null);

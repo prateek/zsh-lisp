@@ -64,6 +64,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).
 - Zig: `if (maybe_dir) |dir| { ... }` captures `dir` as `const`; to call methods requiring `*std.fs.Dir` (like `close()`), use `var tmp = dir; defer tmp.close();`.
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.
+- Trace events (`:trace`) write to the trace writer (`zsh_lisp.lisp.setTraceWriter`); `setStderrWriter` doesn’t affect it (default: process stderr).
 - Zig time: use `std.Thread.sleep(<ns>)` for sleeps (Zig 0.15 has no `std.time.sleep`).
 - Zig random: for deterministic tests use `var prng = std.Random.DefaultPrng.init(std.testing.random_seed); const random = prng.random();`.
 - Zig 0.15 `std.fmt`: `fmtSliceHexLower` doesn’t exist; use `std.fmt.bytesToHex(<bytes>, .lower)` for hex encoding.

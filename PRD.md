@@ -252,6 +252,7 @@ Must:
 - Status (prototype, 2026-01-17): Add a minimal VS Code TextMate grammar extension for `.zl` under `editors/vscode`.
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 - Status (prototype, 2026-01-18): `exec`/`pipe` support `:trace` (and default via `with-exec {:trace ...}`) to emit JSON trace events to stderr (includes best-effort callsite `path:line:col` when spans are available).
+- Status (prototype, 2026-01-18): Add `zsh-lisp run --trace` to enable `:trace` for all `exec`/`pipe` calls in a script (emits JSON trace events to stderr).
 
 Should:
 - Local playground (CLI + optional web UI).
