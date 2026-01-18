@@ -774,6 +774,10 @@ fn writeCheckDiagnostic(
         .unused_local => try stderr.print("Error: Unused local: {s}\n", .{diag.symbol}),
         .unreachable_form => try stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}),
         .suspicious_exec => try stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}),
+        .suspicious_exec_arg => try stderr.print(
+            "Error: Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}\n",
+            .{diag.symbol},
+        ),
         .unsafe_shell_exec => try stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}),
         .unchecked_exit => try stderr.writeAll("Error: Exit checks disabled (:check false)\n"),
     }
@@ -1861,6 +1865,7 @@ const LspServer = struct {
                 .unused_local => 2,
                 .unreachable_form => 2,
                 .suspicious_exec => 1,
+                .suspicious_exec_arg => 1,
                 .unsafe_shell_exec => 1,
                 .unchecked_exit => 2,
             };
@@ -1872,6 +1877,11 @@ const LspServer = struct {
                 .suspicious_exec => try std.fmt.allocPrint(
                     self.allocator,
                     "Suspicious exec commandline (missing :shell true?): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_exec_arg => try std.fmt.allocPrint(
+                    self.allocator,
+                    "Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}",
                     .{diag.symbol},
                 ),
                 .unsafe_shell_exec => try std.fmt.allocPrint(

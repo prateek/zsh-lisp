@@ -7,6 +7,7 @@ pub const DiagnosticKind = enum {
     unused_local,
     unreachable_form,
     suspicious_exec,
+    suspicious_exec_arg,
     unsafe_shell_exec,
     unchecked_exit,
 };
@@ -266,6 +267,17 @@ const Checker = struct {
 
         if (looksLikeShellCommandline(cmd_str)) {
             try self.diags.append(.{ .kind = .suspicious_exec, .symbol = cmd_str });
+            return;
+        }
+
+        for (items[cmd_index..]) |arg| {
+            const arg_str = switch (arg) {
+                .string => |s| s,
+                else => continue,
+            };
+            if (!looksLikeShellExpansionArg(arg_str)) continue;
+            try self.diags.append(.{ .kind = .suspicious_exec_arg, .symbol = arg_str });
+            return;
         }
     }
 
@@ -560,6 +572,19 @@ fn looksLikeShellCommandline(cmd: []const u8) bool {
     const first_word = cmd[0..split_at];
     if (std.mem.indexOfScalar(u8, first_word, '/') != null) return false;
     return true;
+}
+
+fn looksLikeShellExpansionArg(arg: []const u8) bool {
+    if (arg.len == 0) return false;
+    if (arg[0] == '~') return true;
+    if (std.mem.indexOfAny(u8, arg, "*?") != null) return true;
+
+    const open = std.mem.indexOfScalar(u8, arg, '[') orelse return false;
+    const close = std.mem.indexOfScalarPos(u8, arg, open + 1, ']') orelse return false;
+    const inner = arg[(open + 1)..close];
+    if (std.mem.indexOfScalar(u8, inner, '-') != null) return true;
+    if (std.mem.indexOfAny(u8, inner, "!^") != null) return true;
+    return false;
 }
 
 const Binding = struct {
@@ -995,6 +1020,34 @@ test "checkForms does not flag exec argv calls or :shell exec" {
     defer allocator.free(diags);
 
     try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms flags suspicious exec argv args that look like shell expansions" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(exec "ls" "*.zig")
+        \\(exec "echo" "[a-z].txt")
+        \\(exec "~/bin/tool" "--version")
+        \\(exec "cat" "~/.zshrc")
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 4), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec_arg, diags[0].kind);
+    try std.testing.expectEqualStrings("*.zig", diags[0].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec_arg, diags[1].kind);
+    try std.testing.expectEqualStrings("[a-z].txt", diags[1].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec_arg, diags[2].kind);
+    try std.testing.expectEqualStrings("~/bin/tool", diags[2].symbol);
+    try std.testing.expectEqual(DiagnosticKind.suspicious_exec_arg, diags[3].kind);
+    try std.testing.expectEqualStrings("~/.zshrc", diags[3].symbol);
 }
 
 test "checkForms flags suspicious exec even when args include slashes" {

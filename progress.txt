@@ -70,3 +70,4 @@
 2026-01-17 22:49 Add core collection builtin `conj` (lists/vectors/sets) + update check/LSP + tests
 2026-01-17 23:07 Add core collection builtin `map` + update check/LSP + tests
 2026-01-17 23:32 Add on-disk reader parse cache for file evaluation (`run`/`load`/`require`) + tests
+2026-01-17 23:55 Extend `zsh-lisp check` to flag `exec` argv args that look like globs/tilde paths (missing `:shell true`) + tests
