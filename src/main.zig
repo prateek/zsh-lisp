@@ -2230,6 +2230,17 @@ const LspPublishDiagnosticsParams = struct {
     diagnostics: []const LspDiagnostic,
 };
 
+const LspDiagnosticsResult = struct {
+    diagnostics: []LspDiagnostic,
+    owned_messages: [][]u8,
+
+    pub fn deinit(self: @This(), allocator: std.mem.Allocator) void {
+        for (self.owned_messages) |msg| allocator.free(msg);
+        allocator.free(self.owned_messages);
+        allocator.free(self.diagnostics);
+    }
+};
+
 const LspLocation = struct {
     uri: []const u8,
     range: LspRange,
@@ -2678,121 +2689,15 @@ const LspServer = struct {
         };
 
         const publish_method = "textDocument/publishDiagnostics";
-        const zero_pos: LspPosition = .{ .line = 0, .character = 0 };
-        const zero_range: LspRange = .{ .start = zero_pos, .end = zero_pos };
-
-        const parts = shebang.splitShebang(source);
-        const base_offset: usize = if (parts.line) |line| line.len else 0;
-
-        var diagnostics = std.array_list.Managed(LspDiagnostic).init(self.allocator);
-        defer diagnostics.deinit();
-
-        var owned_messages = std.array_list.Managed([]u8).init(self.allocator);
-        defer {
-            for (owned_messages.items) |msg| self.allocator.free(msg);
-            owned_messages.deinit();
-        }
-
-        var parsed = zsh_lisp.lisp.readAllWithSourceMap(self.allocator, parts.rest) catch |err| {
-            const msg = try std.fmt.allocPrint(self.allocator, "Parse error: {s}", .{@errorName(err)});
-            try owned_messages.append(msg);
-            try diagnostics.append(.{
-                .range = zero_range,
-                .severity = 1,
-                .message = msg,
-            });
-            try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
-                .uri = uri,
-                .diagnostics = diagnostics.items,
-            });
-            return;
-        };
-        defer {
-            for (parsed.forms) |*form| form.deinit(self.allocator);
-            self.allocator.free(parsed.forms);
-            parsed.source_map.deinit(self.allocator);
-        }
-
         const uri_path = lspUriToPathAlloc(self.allocator, uri) catch null;
         defer if (uri_path) |buf| self.allocator.free(buf);
 
-        const diags = zsh_lisp.lisp.checkFormsWithSourcePath(self.allocator, parsed.forms, if (uri_path) |p| p else null) catch |err| {
-            const msg = try std.fmt.allocPrint(self.allocator, "Check error: {s}", .{@errorName(err)});
-            try owned_messages.append(msg);
-            try diagnostics.append(.{
-                .range = zero_range,
-                .severity = 1,
-                .message = msg,
-            });
-            try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
-                .uri = uri,
-                .diagnostics = diagnostics.items,
-            });
-            return;
-        };
-        defer self.allocator.free(diags);
-
-        for (diags) |diag| {
-            const span = parsed.source_map.get(.{ .ptr = @intFromPtr(diag.symbol.ptr), .len = diag.symbol.len }) orelse continue;
-
-            const start_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.start);
-            const end_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.end);
-
-            const severity: u8 = switch (diag.kind) {
-                .unbound_symbol => 1,
-                .unused_local => 2,
-                .unreachable_form => 2,
-                .suspicious_exec => 1,
-                .suspicious_exec_arg => 1,
-                .suspicious_pipe => 1,
-                .suspicious_pipe_arg => 1,
-                .unsafe_shell_exec => 1,
-                .unchecked_exit => 2,
-            };
-
-            const msg = switch (diag.kind) {
-                .unbound_symbol => try std.fmt.allocPrint(self.allocator, "Unbound symbol: {s}", .{diag.symbol}),
-                .unused_local => try std.fmt.allocPrint(self.allocator, "Unused local: {s}", .{diag.symbol}),
-                .unreachable_form => try std.fmt.allocPrint(self.allocator, "Unreachable form: {s}", .{diag.symbol}),
-                .suspicious_exec => try std.fmt.allocPrint(
-                    self.allocator,
-                    "Suspicious exec commandline (missing :shell true?): {s}",
-                    .{diag.symbol},
-                ),
-                .suspicious_exec_arg => try std.fmt.allocPrint(
-                    self.allocator,
-                    "Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}",
-                    .{diag.symbol},
-                ),
-                .suspicious_pipe => try std.fmt.allocPrint(
-                    self.allocator,
-                    "Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}",
-                    .{diag.symbol},
-                ),
-                .suspicious_pipe_arg => try std.fmt.allocPrint(
-                    self.allocator,
-                    "Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}",
-                    .{diag.symbol},
-                ),
-                .unsafe_shell_exec => try std.fmt.allocPrint(
-                    self.allocator,
-                    "Unsafe :shell exec command (non-literal string): {s}",
-                    .{diag.symbol},
-                ),
-                .unchecked_exit => try std.fmt.allocPrint(self.allocator, "Exit checks disabled (:check false)", .{}),
-            };
-            try owned_messages.append(msg);
-
-            try diagnostics.append(.{
-                .range = .{ .start = start_pos, .end = end_pos },
-                .severity = severity,
-                .message = msg,
-            });
-        }
+        const result = try lspDiagnosticsAlloc(self.allocator, source, if (uri_path) |p| p else null);
+        defer result.deinit(self.allocator);
 
         try self.sendNotification(publish_method, LspPublishDiagnosticsParams{
             .uri = uri,
-            .diagnostics = diagnostics.items,
+            .diagnostics = result.diagnostics,
         });
     }
 
@@ -2820,17 +2725,30 @@ const LspServer = struct {
             return self.sendResponse(id, empty_locations);
         }
 
-        var parsed = zsh_lisp.lisp.readAllWithSourceMap(self.allocator, parts.rest) catch {
-            return self.sendResponse(id, empty_locations);
-        };
+        var source_map: zsh_lisp.lisp.SourceMap = .empty;
+        defer source_map.deinit(self.allocator);
+
+        var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(self.allocator);
         defer {
-            for (parsed.forms) |*form| form.deinit(self.allocator);
-            self.allocator.free(parsed.forms);
-            parsed.source_map.deinit(self.allocator);
+            for (forms.items) |*form| form.deinit(self.allocator);
+            forms.deinit();
+        }
+
+        var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+        while (true) {
+            const maybe_next = reader.readNext(self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    zsh_lisp.lisp.clearReaderErrorContext();
+                    break;
+                },
+            };
+            const next = maybe_next orelse break;
+            try forms.append(next);
         }
 
         const cursor = cursor_byte_index - base_offset;
-        const span = findDefinitionSpanAtCursor(self.allocator, parsed.forms, &parsed.source_map, cursor) catch {
+        const span = findDefinitionSpanAtCursor(self.allocator, forms.items, &source_map, cursor) catch {
             return self.sendResponse(id, empty_locations);
         } orelse return self.sendResponse(id, empty_locations);
 
@@ -3468,6 +3386,144 @@ fn lspHoverAtCursorAlloc(
             .range = range,
         },
         .owned_markdown = owned_markdown,
+    };
+}
+
+fn lspDiagnosticsAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    source_path: ?[]const u8,
+) std.mem.Allocator.Error!LspDiagnosticsResult {
+    const zero_pos: LspPosition = .{ .line = 0, .character = 0 };
+    const zero_range: LspRange = .{ .start = zero_pos, .end = zero_pos };
+
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var diagnostics = std.array_list.Managed(LspDiagnostic).init(allocator);
+    errdefer diagnostics.deinit();
+
+    var owned_messages = std.array_list.Managed([]u8).init(allocator);
+    errdefer {
+        for (owned_messages.items) |msg| allocator.free(msg);
+        owned_messages.deinit();
+    }
+
+    var source_map: zsh_lisp.lisp.SourceMap = .empty;
+    defer source_map.deinit(allocator);
+
+    var forms = std.array_list.Managed(zsh_lisp.lisp.Value).init(allocator);
+    defer {
+        for (forms.items) |*form| form.deinit(allocator);
+        forms.deinit();
+    }
+
+    var reader = zsh_lisp.lisp.Reader.initWithSourceMap(parts.rest, &source_map);
+    while (true) {
+        const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const loc = reader.location();
+                const pos = lspPositionFromByteIndexUtf16(source, base_offset + loc.index);
+                const msg = try std.fmt.allocPrint(allocator, "Parse error: {s}", .{@errorName(err)});
+                try owned_messages.append(msg);
+                try diagnostics.append(.{
+                    .range = .{ .start = pos, .end = pos },
+                    .severity = 1,
+                    .message = msg,
+                });
+                zsh_lisp.lisp.clearReaderErrorContext();
+                break;
+            },
+        };
+        const next = maybe_next orelse break;
+        try forms.append(next);
+    }
+
+    const maybe_diags: ?[]zsh_lisp.lisp.Diagnostic = zsh_lisp.lisp.checkFormsWithSourcePath(allocator, forms.items, source_path) catch |err| blk: {
+        const msg = try std.fmt.allocPrint(allocator, "Check error: {s}", .{@errorName(err)});
+        try owned_messages.append(msg);
+        try diagnostics.append(.{
+            .range = zero_range,
+            .severity = 1,
+            .message = msg,
+        });
+        break :blk null;
+    };
+    defer if (maybe_diags) |diags| allocator.free(diags);
+
+    if (maybe_diags) |diags| {
+        for (diags) |diag| {
+            const span = source_map.get(.{ .ptr = @intFromPtr(diag.symbol.ptr), .len = diag.symbol.len }) orelse continue;
+
+            const start_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.start);
+            const end_pos = lspPositionFromByteIndexUtf16(source, base_offset + span.end);
+
+            const severity: u8 = switch (diag.kind) {
+                .unbound_symbol => 1,
+                .unused_local => 2,
+                .unreachable_form => 2,
+                .suspicious_exec => 1,
+                .suspicious_exec_arg => 1,
+                .suspicious_pipe => 1,
+                .suspicious_pipe_arg => 1,
+                .unsafe_shell_exec => 1,
+                .unchecked_exit => 2,
+            };
+
+            const msg = switch (diag.kind) {
+                .unbound_symbol => try std.fmt.allocPrint(allocator, "Unbound symbol: {s}", .{diag.symbol}),
+                .unused_local => try std.fmt.allocPrint(allocator, "Unused local: {s}", .{diag.symbol}),
+                .unreachable_form => try std.fmt.allocPrint(allocator, "Unreachable form: {s}", .{diag.symbol}),
+                .suspicious_exec => try std.fmt.allocPrint(
+                    allocator,
+                    "Suspicious exec commandline (missing :shell true?): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_exec_arg => try std.fmt.allocPrint(
+                    allocator,
+                    "Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_pipe => try std.fmt.allocPrint(
+                    allocator,
+                    "Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}",
+                    .{diag.symbol},
+                ),
+                .suspicious_pipe_arg => try std.fmt.allocPrint(
+                    allocator,
+                    "Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}",
+                    .{diag.symbol},
+                ),
+                .unsafe_shell_exec => try std.fmt.allocPrint(
+                    allocator,
+                    "Unsafe :shell exec command (non-literal string): {s}",
+                    .{diag.symbol},
+                ),
+                .unchecked_exit => try std.fmt.allocPrint(allocator, "Exit checks disabled (:check false)", .{}),
+            };
+            try owned_messages.append(msg);
+
+            try diagnostics.append(.{
+                .range = .{ .start = start_pos, .end = end_pos },
+                .severity = severity,
+                .message = msg,
+            });
+        }
+    }
+
+    const diags_owned = try diagnostics.toOwnedSlice();
+    errdefer allocator.free(diags_owned);
+
+    const owned_messages_owned = try owned_messages.toOwnedSlice();
+    errdefer {
+        for (owned_messages_owned) |m| allocator.free(m);
+        allocator.free(owned_messages_owned);
+    }
+
+    return .{
+        .diagnostics = diags_owned,
+        .owned_messages = owned_messages_owned,
     };
 }
 
@@ -6269,6 +6325,32 @@ test "lspUriToPathAlloc returns null for invalid percent escapes" {
     defer if (path) |buf| allocator.free(buf);
 
     try std.testing.expect(path == null);
+}
+
+test "lspDiagnosticsAlloc includes check diagnostics even with trailing parse errors" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\(unknown)
+        \\(def! x 1
+    ;
+
+    const result = try lspDiagnosticsAlloc(allocator, source, null);
+    defer result.deinit(allocator);
+
+    var saw_unbound = false;
+    var saw_parse_error = false;
+
+    for (result.diagnostics) |diag| {
+        if (std.mem.eql(u8, diag.message, "Unbound symbol: unknown")) saw_unbound = true;
+        if (std.mem.startsWith(u8, diag.message, "Parse error:")) {
+            saw_parse_error = true;
+            try std.testing.expect(!(diag.range.start.line == 0 and diag.range.start.character == 0));
+        }
+    }
+
+    try std.testing.expect(saw_unbound);
+    try std.testing.expect(saw_parse_error);
 }
 
 test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {
