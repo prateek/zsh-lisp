@@ -1147,6 +1147,8 @@ const Scope = struct {
             "path/join",
             "path/dirname",
             "path/basename",
+            "time/now-ms",
+            "time/sleep-ms",
             "env/get",
             "zsh/glob",
             "exec",

@@ -106,6 +106,7 @@ Should:
 - Status (prototype, 2026-01-17): Add core collection builtins: `count`, `first`, `rest`, `nth`, `get`, `assoc`, `dissoc`, `conj`, `map`.
 - Status (prototype, 2026-01-18): Add core collection builtin `filter`.
 - Status (prototype, 2026-01-18): Add core path helpers: `path/join`, `path/dirname`, `path/basename`.
+- Status (prototype, 2026-01-18): Add core time helpers: `time/now-ms` and `time/sleep-ms`.
 - Deterministic printing/serialization for stable tests and tooling.
 
 ### 8.2 Shell integration (zsh-first)

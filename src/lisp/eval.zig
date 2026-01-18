@@ -65,6 +65,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     try env.set("path/join", .{ .builtin = builtinPathJoin });
     try env.set("path/dirname", .{ .builtin = builtinPathDirname });
     try env.set("path/basename", .{ .builtin = builtinPathBasename });
+    try env.set("time/now-ms", .{ .builtin = builtinTimeNowMs });
+    try env.set("time/sleep-ms", .{ .builtin = builtinTimeSleepMs });
     try env.set("env/get", .{ .builtin = builtinEnvGet });
     try env.set("zsh/glob", .{ .builtin = builtinZshGlob });
     try env.set("exec", .{ .builtin = builtinExec });
@@ -2825,6 +2827,31 @@ fn builtinPathBasename(allocator: std.mem.Allocator, args: []const Value) anyerr
 
     const base = std.fs.path.basename(path);
     return .{ .string = try allocator.dupe(u8, base) };
+}
+
+fn builtinTimeNowMs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len != 0) return errors.failExpectedArity("time/now-ms", 0, 0, args.len);
+    return .{ .integer = std.time.milliTimestamp() };
+}
+
+fn builtinTimeSleepMs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    _ = allocator;
+    if (args.len != 1) return errors.failExpectedArity("time/sleep-ms", 1, 1, args.len);
+
+    const ms_i64 = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.ExpectedInteger,
+    };
+    if (ms_i64 < 0) return error.ExpectedNonNegativeInteger;
+
+    const ms: u64 = @intCast(ms_i64);
+    const max_ms: u64 = std.math.maxInt(u64) / std.time.ns_per_ms;
+    if (ms > max_ms) return error.DurationTooLarge;
+
+    const ns = ms * std.time.ns_per_ms;
+    std.Thread.sleep(ns);
+    return .nil;
 }
 
 fn builtinEnvGet(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -6144,6 +6171,26 @@ test "path builtins: join/dirname/basename" {
         try std.testing.expect(std.meta.activeTag(out) == .string);
         try std.testing.expectEqualStrings(".", out.string);
     }
+}
+
+test "time builtins: now-ms and sleep-ms" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(time/now-ms)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(time/sleep-ms 0)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    try std.testing.expectError(error.ExpectedNonNegativeInteger, evalOne(allocator, env, "(time/sleep-ms -1)"));
 }
 
 test "env/get reads env vars and supports default" {
