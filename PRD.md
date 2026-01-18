@@ -179,6 +179,7 @@ Must:
 
 Should:
 - Property testing for core language semantics.
+- Status (prototype, 2026-01-18): Add a Zig property test for printer/reader roundtrips over randomly-generated core values (including nested collections).
 - Fuzzing for the reader/parser + compiler front-end.
 - Conformance suite borrowing ideas from MAL’s stepwise tests (adapted to this language).
 

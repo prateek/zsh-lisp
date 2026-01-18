@@ -115,3 +115,4 @@
 2026-01-18 18:29 Add `zsh-lisp fmt --drop-comments` to optionally format sources containing `;` comments (drops comments) + tests
 2026-01-18 18:53 Add `print`/`println` + `eprint`/`eprintln` builtins for stdout/stderr output; make `run` print only the last form result when non-nil + tests + check/LSP wiring
 2026-01-18 19:13 Add core collection builtin `reduce` + tests + check/LSP wiring
+2026-01-18 19:32 Add Zig property test for printer/reader roundtrips over randomly-generated core values

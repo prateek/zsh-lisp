@@ -163,3 +163,153 @@ test "printer formats core values" {
         try std.testing.expectEqualStrings("#{1 2}", printed);
     }
 }
+
+fn randomIdentifierAlloc(allocator: std.mem.Allocator, random: std.Random, max_len: usize) std.mem.Allocator.Error![]u8 {
+    std.debug.assert(max_len > 0);
+    const len = random.uintLessThan(usize, max_len) + 1;
+    const buf = try allocator.alloc(u8, len);
+    errdefer allocator.free(buf);
+
+    const first = random.uintLessThan(u8, 26);
+    buf[0] = 'a' + first;
+
+    var i: usize = 1;
+    while (i < len) : (i += 1) {
+        const pick = random.uintLessThan(u8, 28);
+        buf[i] = switch (pick) {
+            0...25 => 'a' + @as(u8, @intCast(pick)),
+            26 => '_',
+            27 => '-',
+            else => unreachable,
+        };
+    }
+
+    if (std.mem.eql(u8, buf, "nil") or std.mem.eql(u8, buf, "true") or std.mem.eql(u8, buf, "false")) {
+        buf[0] = 'x';
+    }
+
+    return buf;
+}
+
+fn randomStringAlloc(allocator: std.mem.Allocator, random: std.Random, max_len: usize) std.mem.Allocator.Error![]u8 {
+    const len = random.uintLessThan(usize, max_len + 1);
+    const buf = try allocator.alloc(u8, len);
+    errdefer allocator.free(buf);
+
+    for (buf) |*ch| {
+        const pick = random.uintLessThan(u8, 12);
+        ch.* = switch (pick) {
+            0...6 => @as(u8, 'a') + pick,
+            7 => ' ',
+            8 => '\t',
+            9 => '\\',
+            10 => '\n',
+            11 => '"',
+            else => unreachable,
+        };
+    }
+
+    return buf;
+}
+
+fn randomLeafValue(allocator: std.mem.Allocator, random: std.Random) std.mem.Allocator.Error!Value {
+    const pick = random.uintLessThan(u8, 6);
+    return switch (pick) {
+        0 => .nil,
+        1 => .{ .boolean = random.boolean() },
+        2 => .{ .integer = @as(i64, random.int(i32)) },
+        3 => blk: {
+            const denom_pow = random.uintLessThan(u8, 5);
+            const denom_int: i64 = @as(i64, 1) << @as(u6, @intCast(denom_pow));
+            const numerator: i32 = random.int(i32);
+            const value: f64 = @as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denom_int));
+            break :blk .{ .float = value };
+        },
+        4 => .{ .string = try randomStringAlloc(allocator, random, 24) },
+        5 => blk: {
+            const name = try randomIdentifierAlloc(allocator, random, 16);
+            if (random.boolean()) {
+                break :blk .{ .symbol = name };
+            }
+            break :blk .{ .keyword = name };
+        },
+        else => unreachable,
+    };
+}
+
+fn randomMapKey(allocator: std.mem.Allocator, random: std.Random) std.mem.Allocator.Error!Value {
+    return switch (random.uintLessThan(u8, 3)) {
+        0 => .{ .keyword = try randomIdentifierAlloc(allocator, random, 12) },
+        1 => .{ .symbol = try randomIdentifierAlloc(allocator, random, 12) },
+        2 => .{ .integer = @as(i64, random.int(i32)) },
+        else => unreachable,
+    };
+}
+
+fn randomValueSliceAlloc(allocator: std.mem.Allocator, random: std.Random, depth: usize) std.mem.Allocator.Error![]Value {
+    const len = random.uintLessThan(usize, 4);
+    const items = try allocator.alloc(Value, len);
+    var i: usize = 0;
+    errdefer {
+        for (items[0..i]) |*item| item.deinit(allocator);
+        allocator.free(items);
+    }
+    while (i < len) : (i += 1) items[i] = try randomValue(allocator, random, depth);
+    return items;
+}
+
+fn randomValue(allocator: std.mem.Allocator, random: std.Random, depth: usize) std.mem.Allocator.Error!Value {
+    if (depth == 0) return randomLeafValue(allocator, random);
+
+    return switch (random.uintLessThan(u8, 10)) {
+        0...5 => randomLeafValue(allocator, random),
+        6 => .{ .list = try randomValueSliceAlloc(allocator, random, depth - 1) },
+        7 => .{ .vector = try randomValueSliceAlloc(allocator, random, depth - 1) },
+        8 => blk: {
+            const len = random.uintLessThan(usize, 4);
+            const entries = try allocator.alloc(MapEntry, len);
+            var i: usize = 0;
+            errdefer {
+                for (entries[0..i]) |*entry| {
+                    entry.key.deinit(allocator);
+                    entry.value.deinit(allocator);
+                }
+                allocator.free(entries);
+            }
+            while (i < len) : (i += 1) {
+                entries[i].key = try randomMapKey(allocator, random);
+                errdefer entries[i].key.deinit(allocator);
+                entries[i].value = try randomValue(allocator, random, depth - 1);
+            }
+            break :blk .{ .map = entries };
+        },
+        9 => .{ .set = try randomValueSliceAlloc(allocator, random, depth - 1) },
+        else => unreachable,
+    };
+}
+
+test "printer and reader roundtrip (property)" {
+    const allocator = std.testing.allocator;
+    const Reader = @import("reader.zig").Reader;
+
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        var value = try randomValue(allocator, random, 3);
+        defer value.deinit(allocator);
+
+        const printed = try valueToStringAlloc(allocator, value);
+        defer allocator.free(printed);
+
+        var reader = Reader.init(printed);
+        const parsed_opt = try reader.readNext(allocator);
+        try std.testing.expect(parsed_opt != null);
+        var parsed = parsed_opt.?;
+        defer parsed.deinit(allocator);
+        try std.testing.expect((try reader.readNext(allocator)) == null);
+
+        try std.testing.expect(Value.eql(value, parsed));
+    }
+}
