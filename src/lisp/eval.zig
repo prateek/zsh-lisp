@@ -199,13 +199,63 @@ fn evalNs(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
     return items[1].clone(allocator);
 }
 
+const LoadSpec = struct {
+    path: []const u8,
+    owned: ?[]u8,
+
+    fn deinit(self: LoadSpec, allocator: std.mem.Allocator) void {
+        if (self.owned) |buf| allocator.free(buf);
+    }
+};
+
+fn moduleSymbolToPathAlloc(allocator: std.mem.Allocator, sym: []const u8) anyerror![]u8 {
+    const has_ext = std.mem.endsWith(u8, sym, ".zl");
+    const extra_len: usize = if (has_ext) 0 else ".zl".len;
+    const ext_dot_index: usize = if (has_ext) sym.len - ".zl".len else 0;
+
+    var out = try allocator.alloc(u8, sym.len + extra_len);
+    errdefer allocator.free(out);
+
+    const sep = std.fs.path.sep;
+    for (sym, 0..) |c, i| {
+        const is_extension_dot = has_ext and c == '.' and i == ext_dot_index;
+        const is_sep = c == '/' or c == '\\' or (c == '.' and !is_extension_dot);
+        out[i] = if (is_sep) sep else c;
+    }
+
+    if (!has_ext) @memcpy(out[sym.len..], ".zl");
+    return out;
+}
+
+fn loadSpecFromSymbol(allocator: std.mem.Allocator, sym: []const u8) anyerror!LoadSpec {
+    const buf = try moduleSymbolToPathAlloc(allocator, sym);
+    return .{ .path = buf, .owned = buf };
+}
+
+fn loadSpecFromValue(allocator: std.mem.Allocator, value: Value) anyerror!LoadSpec {
+    switch (value) {
+        .string => |s| return .{ .path = s, .owned = null },
+        .symbol => |sym| return loadSpecFromSymbol(allocator, sym),
+        .list => |items| {
+            if (items.len == 2 and isSymbol(items[0], "quote")) {
+                switch (items[1]) {
+                    .string => |s| return .{ .path = s, .owned = null },
+                    .symbol => |sym| return loadSpecFromSymbol(allocator, sym),
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+
+    return error.ExpectedString;
+}
+
 fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len != 2) return errors.failExpectedArity("load", 1, 1, items.len - 1);
 
-    const path = switch (items[1]) {
-        .string => |s| s,
-        else => return error.ExpectedString,
-    };
+    const load_spec = try loadSpecFromValue(allocator, items[1]);
+    defer load_spec.deinit(allocator);
 
     const root = rootEnv(env);
     var prev_ns: Value = .nil;
@@ -226,7 +276,7 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     defer prev_load_dir.deinit(allocator);
     errdefer restoreLoadDirAfterLoadBestEffort(allocator, root, had_prev_load_dir, prev_load_dir);
 
-    const resolved_path = try resolveLoadPathAlloc(allocator, root, path);
+    const resolved_path = try resolveLoadPathAlloc(allocator, root, load_spec.path);
     defer allocator.free(resolved_path);
 
     const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
@@ -266,13 +316,11 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len != 2) return errors.failExpectedArity("require", 1, 1, items.len - 1);
 
-    const path = switch (items[1]) {
-        .string => |s| s,
-        else => return error.ExpectedString,
-    };
+    const load_spec = try loadSpecFromValue(allocator, items[1]);
+    defer load_spec.deinit(allocator);
 
     const root = rootEnv(env);
-    const resolved_path = try resolveLoadPathAlloc(allocator, root, path);
+    const resolved_path = try resolveLoadPathAlloc(allocator, root, load_spec.path);
     defer allocator.free(resolved_path);
 
     if (isAlreadyRequired(root, resolved_path)) return .nil;
@@ -6636,6 +6684,58 @@ test "require resolves paths under .zsh-lisp/deps" {
     }
     {
         var out = try evalOne(allocator, env, "loaded-from-deps");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+}
+
+test "load/require accept module symbols (foo.bar => foo/bar.zl)" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.makePath("foo");
+    try tmp.dir.writeFile(.{
+        .sub_path = "foo/bar.zl",
+        .data =
+        \\(ns foo.bar)
+        \\(def! meaning 42)
+        \\
+        ,
+    });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    {
+        var out = try evalOne(allocator, env, "(load foo.bar)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+    {
+        var out = try evalOne(allocator, env, "(load foo.bar.zl)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 42), out.integer);
+    }
+    {
+        var out = try evalOne(allocator, env, "(require foo.bar)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "(require foo.bar.zl)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+    {
+        var out = try evalOne(allocator, env, "foo.bar/meaning");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 42), out.integer);
     }

@@ -78,3 +78,4 @@
 2026-01-18 01:39 Add core path helpers (`path/join`, `path/dirname`, `path/basename`) + tests + check/LSP wiring
 2026-01-18 02:03 Add `zsh-lisp update` (GitHub Releases self-update) + tests
 2026-01-18 02:29 Add core `(kill <pid> [<signal>])` builtin (signals) + check/LSP wiring + tests
+2026-01-18 02:54 Extend `load`/`require` to accept module symbols (`foo.bar` => `foo/bar.zl`) + tests

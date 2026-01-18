@@ -172,8 +172,8 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "ns")) return self.checkNs(scope, items, realized);
-            if (std.mem.eql(u8, sym, "load")) return self.checkDo(scope, items, realized);
-            if (std.mem.eql(u8, sym, "require")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "load")) return self.checkLoadOrRequire(scope, items, realized);
+            if (std.mem.eql(u8, sym, "require")) return self.checkLoadOrRequire(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec-stub")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
@@ -375,6 +375,11 @@ const Checker = struct {
 
     fn checkDo(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
         for (items[1..]) |form| try self.checkValue(scope, form, realized);
+    }
+
+    fn checkLoadOrRequire(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
+        if (items.len <= 2) return;
+        for (items[2..]) |form| try self.checkValue(scope, form, realized);
     }
 
     fn checkNs(self: *Checker, scope: *Scope, items: []const Value, realized: usize) CheckError!void {
@@ -717,6 +722,20 @@ test "checkForms treats core builtins as defined" {
 test "checkForms understands load/require special forms" {
     const allocator = std.testing.allocator;
     const forms = try readAll(allocator, "(do (load \"foo.zl\") (require \"bar.zl\"))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms ignores load/require module symbols" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(allocator, "(do (load foo.bar) (require foo.baz))");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);
