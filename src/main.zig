@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check [--ci | --dev] <file>
     \\  zsh-lisp fmt [--drop-comments] [--check | --write] [<file>]
-    \\  zsh-lisp run [--trace] <file> [-- <args...>]
+    \\  zsh-lisp run [--trace] [--trace-file <path>] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp koans [<dir>]
     \\  zsh-lisp repl
@@ -41,6 +41,7 @@ const help =
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `run --trace` enables JSON trace events for `exec`/`pipe` (printed to stderr).
+    \\  - `run --trace-file <path>` writes JSON trace events for `exec`/`pipe` to a file (one JSON object per line).
     \\  - If `<file>` begins with `-`, use `zsh-lisp run -- <file>` to stop option parsing.
     \\  - If `<file>` begins with `-`, use `zsh-lisp fmt -- <file>` to stop option parsing.
     \\  - `fmt` prints formatted source to stdout (or use `--check` / `--write`).
@@ -581,6 +582,7 @@ fn runScriptWithIo(
     }
 
     var trace = false;
+    var trace_file_path: ?[]const u8 = null;
 
     var i: usize = 2;
     while (i < args_z.len) {
@@ -590,6 +592,14 @@ fn runScriptWithIo(
             break;
         }
         if (std.mem.eql(u8, arg, "--trace")) {
+            trace = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--trace-file")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            trace_file_path = argSlice(args_z[i]);
             trace = true;
             i += 1;
             continue;
@@ -613,6 +623,35 @@ fn runScriptWithIo(
     defer allocator.free(script_args);
     for (script_args, 0..) |*slot, idx| slot.* = argSlice(args_z[args_start + idx]);
 
+    if (trace_file_path) |p| {
+        var trace_file = std.fs.cwd().createFile(p, .{ .truncate = true }) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
+        defer trace_file.close();
+
+        var trace_file_buf: [4096]u8 = undefined;
+        var trace_writer = trace_file.writerStreaming(&trace_file_buf);
+        const prev_writer = zsh_lisp.lisp.setTraceWriter(&trace_writer.interface);
+        defer {
+            trace_writer.interface.flush() catch {};
+            _ = zsh_lisp.lisp.setTraceWriter(prev_writer);
+        }
+
+        return runScriptWithIoInner(allocator, path, script_args, stdout, stderr, trace);
+    }
+
+    return runScriptWithIoInner(allocator, path, script_args, stdout, stderr, trace);
+}
+
+fn runScriptWithIoInner(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    script_args: []const []const u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+    trace: bool,
+) u8 {
     var cache_key_path: ?[]u8 = null;
     defer if (cache_key_path) |buf| allocator.free(buf);
 
@@ -7020,6 +7059,55 @@ test "runProgram supports --trace to enable exec/pipe tracing without script cha
         .{ .trace = true },
     );
     try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"kind\":\"exec\"") != null);
+}
+
+test "run --trace-file writes exec/pipe tracing to a file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "main.zl",
+        .data = "(do (with-exec-stub {[\"/does/not/exist\"] {:exit 0}} (exec \"/does/not/exist\")) nil)\n",
+    });
+
+    const script_path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(script_path);
+
+    const tmp_root = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_root);
+    const trace_path = try std.fs.path.join(allocator, &.{ tmp_root, "trace.jsonl" });
+    defer allocator.free(trace_path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "run");
+    defer allocator.free(arg1_z);
+    const trace_file_z = try allocator.dupeZ(u8, "--trace-file");
+    defer allocator.free(trace_file_z);
+    const trace_path_z = try allocator.dupeZ(u8, trace_path);
+    defer allocator.free(trace_path_z);
+    const script_path_z = try allocator.dupeZ(u8, script_path);
+    defer allocator.free(script_path_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, trace_file_z, trace_path_z, script_path_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runScriptWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    const trace_out = try std.fs.cwd().readFileAlloc(allocator, trace_path, 1024 * 1024);
+    defer allocator.free(trace_out);
+
+    try std.testing.expect(std.mem.indexOf(u8, trace_out, "\"kind\":\"exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "\"kind\":\"exec\"") == null);
 }
 
 test "bench prints JSON results" {

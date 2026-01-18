@@ -126,3 +126,4 @@
 2026-01-18 22:40 Add `zsh-lisp koans` to scaffold a `koans/` directory with guided exercises
 2026-01-18 22:55 Add `CONTRIBUTING.md` + GitHub issue/PR templates for contributor onboarding
 2026-01-18 23:10 Docs: update `README.md` fmt workflow (`fmt --write`, mention `fmt --check` for CI)
+2026-01-18 23:22 Add `zsh-lisp run --trace-file <path>` to write exec/pipe JSON trace events to a file + tests

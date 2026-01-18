@@ -255,6 +255,7 @@ Must:
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 - Status (prototype, 2026-01-18): `exec`/`pipe` support `:trace` (and default via `with-exec {:trace ...}`) to emit JSON trace events to stderr (includes best-effort callsite `path:line:col` when spans are available).
 - Status (prototype, 2026-01-18): Add `zsh-lisp run --trace` to enable `:trace` for all `exec`/`pipe` calls in a script (emits JSON trace events to stderr).
+- Status (prototype, 2026-01-18): Add `zsh-lisp run --trace-file <path>` to write JSON trace events for `exec`/`pipe` to a file (one JSON object per line).
 
 Should:
 - Local playground (CLI + optional web UI).
