@@ -1,7 +1,7 @@
 # PRD: zsh-lisp (working name)
 
 Status: Draft  
-Last updated: 2026-01-17  
+Last updated: 2026-01-18  
 
 ## 1) Summary
 
@@ -232,6 +232,7 @@ Must:
 - Dependency story starts with git/path deps + a lockfile (no registry required initially).
 - Status (prototype, 2026-01-17): Add `zsh-lisp deps` to sync `deps.zl` (git/path deps) into `.zsh-lisp/deps/` and write a pinned `deps.lock.zl`; `load`/`require` also resolve paths under `.zsh-lisp/deps/`.
 - Clear caching model (build cache, dependency cache, compiled artifacts).
+  - Status (prototype, 2026-01-18): Add `zsh-lisp cache` to show and clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
 - Ship as a single self-contained binary across major platforms (leverage Zig’s cross-compilation story).
 - Status (prototype, 2026-01-17): Add `zig build dist` to build ReleaseFast binaries for macOS/Linux/Windows into `zig-out/dist/<target>/`.
 

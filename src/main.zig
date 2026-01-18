@@ -16,6 +16,8 @@ const help =
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
     \\  zsh-lisp lsp
+    \\  zsh-lisp cache [--dir <dir>]
+    \\  zsh-lisp cache clear [--dir <dir>] [--parse] [--deps] [--all]
     \\  zsh-lisp deps [--dir <dir>]
     \\  zsh-lisp init [<dir>]
     \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-eval-ns-per-op <n>]
@@ -32,6 +34,7 @@ const help =
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
+    \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` with `--max-startup-p95-ms` / `--max-eval-ns-per-op` to enforce budgets (budget flags require `--check`).
@@ -83,6 +86,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "lsp")) {
         return runLsp(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "cache")) {
+        return runCache(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "deps")) {
@@ -998,6 +1005,18 @@ fn runDeps(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return runDepsWithIo(allocator, args_z, stdout, stderr);
 }
 
+fn runCache(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    return runCacheWithIo(allocator, args_z, stdout, stderr);
+}
+
 fn failWithError(stderr: *std.io.Writer, err: anyerror) u8 {
     stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
     stderr.flush() catch {};
@@ -1008,6 +1027,129 @@ fn failWithMessage(stderr: *std.io.Writer, message: []const u8) u8 {
     stderr.writeAll(message) catch {};
     stderr.flush() catch {};
     return 1;
+}
+
+fn runCacheWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    var dir_path: []const u8 = ".";
+
+    const action = if (args_z.len >= 3 and std.mem.eql(u8, argSlice(args_z[2]), "clear"))
+        CacheAction.clear
+    else
+        CacheAction.show;
+
+    var clear_parse = false;
+    var clear_deps = false;
+    var clear_all = false;
+
+    var i: usize = switch (action) {
+        .show => 2,
+        .clear => 3,
+    };
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--dir")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            dir_path = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+
+        switch (action) {
+            .show => return usageError(),
+            .clear => {
+                if (std.mem.eql(u8, arg, "--parse")) {
+                    clear_parse = true;
+                    i += 1;
+                    continue;
+                }
+                if (std.mem.eql(u8, arg, "--deps")) {
+                    clear_deps = true;
+                    i += 1;
+                    continue;
+                }
+                if (std.mem.eql(u8, arg, "--all")) {
+                    clear_all = true;
+                    i += 1;
+                    continue;
+                }
+                return usageError();
+            },
+        }
+    }
+
+    const project_abs = std.fs.cwd().realpathAlloc(allocator, dir_path) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer allocator.free(project_abs);
+
+    var project_dir = std.fs.openDirAbsolute(project_abs, .{}) catch |err| {
+        return failWithError(stderr, err);
+    };
+    defer project_dir.close();
+
+    switch (action) {
+        .show => {
+            const parse_cache_path = ".zsh-lisp/cache/parse";
+            const deps_path = ".zsh-lisp/deps";
+            const deps_lock_path = "deps.lock.zl";
+
+            stdout.print("dir: {s}\n", .{project_abs}) catch return 1;
+            stdout.print("parse-cache: {s}\n", .{if (dirExists(project_dir, parse_cache_path)) "present" else "missing"}) catch return 1;
+            stdout.print("deps-dir: {s}\n", .{if (dirExists(project_dir, deps_path)) "present" else "missing"}) catch return 1;
+            stdout.print("deps-lock: {s}\n", .{if (fileExists(project_dir, deps_lock_path)) "present" else "missing"}) catch return 1;
+            stdout.flush() catch return 1;
+            return 0;
+        },
+        .clear => {
+            if (!clear_all and !clear_parse and !clear_deps) clear_parse = true;
+
+            if (clear_all) {
+                removePathIfExists(project_dir, ".zsh-lisp") catch |err| {
+                    return failWithError(stderr, err);
+                };
+                stdout.writeAll("Cleared .zsh-lisp\n") catch return 1;
+                stdout.flush() catch return 1;
+                return 0;
+            }
+
+            if (clear_parse) {
+                removePathIfExists(project_dir, ".zsh-lisp/cache") catch |err| {
+                    return failWithError(stderr, err);
+                };
+                stdout.writeAll("Cleared .zsh-lisp/cache\n") catch return 1;
+            }
+
+            if (clear_deps) {
+                removePathIfExists(project_dir, ".zsh-lisp/deps") catch |err| {
+                    return failWithError(stderr, err);
+                };
+                stdout.writeAll("Cleared .zsh-lisp/deps\n") catch return 1;
+            }
+
+            stdout.flush() catch return 1;
+            return 0;
+        },
+    }
+}
+
+const CacheAction = enum { show, clear };
+
+fn dirExists(dir: std.fs.Dir, path: []const u8) bool {
+    var sub = dir.openDir(path, .{}) catch return false;
+    sub.close();
+    return true;
+}
+
+fn fileExists(dir: std.fs.Dir, path: []const u8) bool {
+    var file = dir.openFile(path, .{}) catch return false;
+    file.close();
+    return true;
 }
 
 fn runDepsWithIo(
@@ -5755,6 +5897,156 @@ test "deps installs git and path deps and writes deps.lock.zl" {
     const path_lib = try project_dir.readFileAlloc(allocator, ".zsh-lisp/deps/bar/lib.zl", 1024 * 1024);
     defer allocator.free(path_lib);
     try std.testing.expect(std.mem.indexOf(u8, path_lib, "from-path") != null);
+}
+
+test "cache shows cache locations and clears parse cache by default" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("project/.zsh-lisp/cache/parse");
+    try tmp.dir.makePath("project/.zsh-lisp/deps/foo");
+    try tmp.dir.writeFile(.{ .sub_path = "project/.zsh-lisp/cache/parse/a.zlpc", .data = "x" });
+
+    const project_abs = try tmp.dir.realpathAlloc(allocator, "project");
+    defer allocator.free(project_abs);
+
+    {
+        const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+        defer allocator.free(arg0_z);
+        const arg1_z = try allocator.dupeZ(u8, "cache");
+        defer allocator.free(arg1_z);
+        const dir_flag_z = try allocator.dupeZ(u8, "--dir");
+        defer allocator.free(dir_flag_z);
+        const project_z = try allocator.dupeZ(u8, project_abs);
+        defer allocator.free(project_z);
+
+        const args_z = [_][:0]u8{ arg0_z, arg1_z, dir_flag_z, project_z };
+
+        var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stdout_alloc.deinit();
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const code = runCacheWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+
+        const out = stdout_alloc.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "parse-cache: present\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "deps-dir: present\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "deps-lock: missing\n") != null);
+    }
+
+    {
+        const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+        defer allocator.free(arg0_z);
+        const arg1_z = try allocator.dupeZ(u8, "cache");
+        defer allocator.free(arg1_z);
+        const clear_z = try allocator.dupeZ(u8, "clear");
+        defer allocator.free(clear_z);
+        const dir_flag_z = try allocator.dupeZ(u8, "--dir");
+        defer allocator.free(dir_flag_z);
+        const project_z = try allocator.dupeZ(u8, project_abs);
+        defer allocator.free(project_z);
+
+        const args_z = [_][:0]u8{ arg0_z, arg1_z, clear_z, dir_flag_z, project_z };
+
+        var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stdout_alloc.deinit();
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const code = runCacheWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+
+    var project_dir = try std.fs.openDirAbsolute(project_abs, .{});
+    defer project_dir.close();
+
+    try std.testing.expectError(error.FileNotFound, project_dir.openDir(".zsh-lisp/cache", .{}));
+    var deps_dir = try project_dir.openDir(".zsh-lisp/deps", .{});
+    deps_dir.close();
+}
+
+test "cache clear is idempotent when caches are missing" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("project");
+
+    const project_abs = try tmp.dir.realpathAlloc(allocator, "project");
+    defer allocator.free(project_abs);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "cache");
+    defer allocator.free(arg1_z);
+    const clear_z = try allocator.dupeZ(u8, "clear");
+    defer allocator.free(clear_z);
+    const dir_flag_z = try allocator.dupeZ(u8, "--dir");
+    defer allocator.free(dir_flag_z);
+    const project_z = try allocator.dupeZ(u8, project_abs);
+    defer allocator.free(project_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, clear_z, dir_flag_z, project_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runCacheWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    var project_dir = try std.fs.openDirAbsolute(project_abs, .{});
+    defer project_dir.close();
+
+    try std.testing.expectError(error.FileNotFound, project_dir.openDir(".zsh-lisp", .{}));
+}
+
+test "cache clear --all removes .zsh-lisp" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("project/.zsh-lisp/cache/parse");
+    try tmp.dir.makePath("project/.zsh-lisp/deps/foo");
+    try tmp.dir.writeFile(.{ .sub_path = "project/.zsh-lisp/cache/parse/a.zlpc", .data = "x" });
+
+    const project_abs = try tmp.dir.realpathAlloc(allocator, "project");
+    defer allocator.free(project_abs);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "cache");
+    defer allocator.free(arg1_z);
+    const clear_z = try allocator.dupeZ(u8, "clear");
+    defer allocator.free(clear_z);
+    const all_z = try allocator.dupeZ(u8, "--all");
+    defer allocator.free(all_z);
+    const dir_flag_z = try allocator.dupeZ(u8, "--dir");
+    defer allocator.free(dir_flag_z);
+    const project_z = try allocator.dupeZ(u8, project_abs);
+    defer allocator.free(project_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, clear_z, all_z, dir_flag_z, project_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runCacheWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    var project_dir = try std.fs.openDirAbsolute(project_abs, .{});
+    defer project_dir.close();
+
+    try std.testing.expectError(error.FileNotFound, project_dir.openDir(".zsh-lisp", .{}));
 }
 
 test "test --json prints a JSON summary" {
