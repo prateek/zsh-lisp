@@ -133,7 +133,7 @@ Must:
   - Status (prototype, 2026-01-17): Shell-mode `exec` enables `pipefail` by default (zsh: `zsh -o pipefail`, bash: `bash -o pipefail`).
   - Status (prototype, 2026-01-17): Lisp builtin `exec` throws on non-zero exit or signals by default; opt out with `{:check false}` to always receive the structured result map.
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
-  - Status (prototype, 2026-01-17): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error` and `:message`).
+  - Status (prototype, 2026-01-18): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error`, `:message`, and `:trace` frames).
   - Status (prototype, 2026-01-18): Add `zsh-lisp shell` for a shell-first interactive mode (runs shell commandlines by default; evaluate Lisp with `, <form>`).
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.

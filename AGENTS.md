@@ -84,5 +84,6 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Reader nuance: `error.MapMissingValue` can mean **EOF** *or* “next char is `}`”; for REPL multi-line continuation, treat it as incomplete only when `reader.index >= input.len`.
 - Reader parse errors: set `errors.setSourceContext` before calling `readAll*` so `writeError` can report `file:line:col` correctly (including shebang offsets via `base_offset`).
 - Error cause context: use `errors.pushFileContext(.load|.require, <path>)` (often via `errdefer`) to add “while loading/requiring” context printed as a cause chain by `writeError`.
+- `writeError` clears the stored error context after formatting; if you need to surface trace/contexts as data (e.g. REPL `*e*`), capture them before calling `writeError`.
 - Reader/values: keywords are stored without the leading `:` (`Value.keyword == "cwd"`), but `SourceMap` spans cover the full token including `:` and the printer re-adds `:`.
 - Progress log timestamps use UTC: `date -u '+%Y-%m-%d %H:%M'`

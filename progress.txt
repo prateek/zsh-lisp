@@ -110,3 +110,4 @@
 2026-01-18 16:10 Extend `(ns ...)` to support inline `(require ...)` / `(load ...)` directives (including `:as` aliases) + tests + LSP hover update
 2026-01-18 16:40 Add LSP `textDocument/codeAction` quick-fix for suspicious `exec` (missing `:shell true`) + tests
 2026-01-18 17:11 Add `zsh-lisp check` rule packs (`--ci`/`--dev`) to control warnings-as-errors + tests
+2026-01-18 17:39 Add structured stack trace frames to REPL `*e*` (`:trace` vector) + tests

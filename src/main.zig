@@ -5725,11 +5725,65 @@ fn replErrorMessageOwned(allocator: std.mem.Allocator, err: anytype) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn replErrorValueOwned(allocator: std.mem.Allocator, err_name: []const u8, message: []u8) !zsh_lisp.lisp.Value {
+fn replErrorTraceValueOwned(
+    allocator: std.mem.Allocator,
+    trace: *zsh_lisp.lisp.CapturedTrace,
+) !zsh_lisp.lisp.Value {
+    const frames_out = try allocator.alloc(zsh_lisp.lisp.Value, trace.frames.len);
+    errdefer {
+        for (frames_out) |*frame| frame.deinit(allocator);
+        allocator.free(frames_out);
+    }
+    for (frames_out) |*item| item.* = .nil;
+
+    for (trace.frames, 0..) |*frame, i| {
+        const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 4);
+        errdefer {
+            for (entries) |*entry| {
+                entry.key.deinit(allocator);
+                entry.value.deinit(allocator);
+            }
+            allocator.free(entries);
+        }
+        for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+
+        entries[0].key = .{ .keyword = try allocator.dupe(u8, "label") };
+        entries[0].value = .{ .string = frame.label };
+        frame.label = frame.label[0..0];
+
+        entries[1].key = .{ .keyword = try allocator.dupe(u8, "path") };
+        if (frame.path) |path| {
+            entries[1].value = .{ .string = path };
+            frame.path = null;
+        } else {
+            entries[1].value = .nil;
+        }
+
+        entries[2].key = .{ .keyword = try allocator.dupe(u8, "line") };
+        entries[2].value = if (frame.line) |line| .{ .integer = @intCast(line) } else .nil;
+
+        entries[3].key = .{ .keyword = try allocator.dupe(u8, "column") };
+        entries[3].value = if (frame.column) |column| .{ .integer = @intCast(column) } else .nil;
+
+        frames_out[i] = .{ .map = entries };
+    }
+
+    return .{ .vector = frames_out };
+}
+
+fn replErrorValueOwned(
+    allocator: std.mem.Allocator,
+    err_name: []const u8,
+    message: []u8,
+    trace: ?*zsh_lisp.lisp.CapturedTrace,
+) !zsh_lisp.lisp.Value {
     var owned_message: ?[]u8 = message;
     errdefer if (owned_message) |buf| allocator.free(buf);
 
-    var entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 2);
+    const include_trace_truncated = if (trace) |t| t.truncated else false;
+    const entry_count: usize = if (include_trace_truncated) 4 else 3;
+
+    var entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, entry_count);
     errdefer {
         for (entries) |*entry| {
             entry.key.deinit(allocator);
@@ -5745,11 +5799,28 @@ fn replErrorValueOwned(allocator: std.mem.Allocator, err_name: []const u8, messa
     entries[1].value = .{ .string = owned_message.? };
     owned_message = null;
 
+    entries[2].key = .{ .keyword = try allocator.dupe(u8, "trace") };
+    entries[2].value = .{ .vector = try allocator.alloc(zsh_lisp.lisp.Value, 0) };
+    if (trace) |t| {
+        if (replErrorTraceValueOwned(allocator, t)) |trace_value| {
+            entries[2].value.deinit(allocator);
+            entries[2].value = trace_value;
+        } else |_| {}
+    }
+
+    if (include_trace_truncated) {
+        entries[3].key = .{ .keyword = try allocator.dupe(u8, "trace-truncated") };
+        entries[3].value = .{ .boolean = true };
+    }
+
     return .{ .map = entries };
 }
 
 fn replRememberError(allocator: std.mem.Allocator, env: *zsh_lisp.lisp.Env, stderr: *std.io.Writer, err: anytype) void {
     const err_name = @errorName(err);
+
+    var captured_trace: ?zsh_lisp.lisp.CapturedTrace = zsh_lisp.lisp.captureLastTraceAlloc(allocator) catch null;
+    defer if (captured_trace) |*trace| trace.deinit(allocator);
 
     const message = replErrorMessageOwned(allocator, err) catch {
         stderr.print("Error: {s}\n", .{err_name}) catch {};
@@ -5760,7 +5831,7 @@ fn replRememberError(allocator: std.mem.Allocator, env: *zsh_lisp.lisp.Env, stde
     stderr.writeAll(message) catch {};
     stderr.flush() catch {};
 
-    const err_value = replErrorValueOwned(allocator, err_name, message) catch return;
+    const err_value = replErrorValueOwned(allocator, err_name, message, if (captured_trace) |*trace| trace else null) catch return;
     const old = env.replaceOwned("*e*", err_value) catch {
         var tmp = err_value;
         tmp.deinit(allocator);
@@ -7481,6 +7552,7 @@ test "repl remembers last values and last error" {
 
         var err_name: ?[]const u8 = null;
         var message: ?[]const u8 = null;
+        var trace: ?[]const zsh_lisp.lisp.Value = null;
 
         for (map_entries) |entry| {
             const key = switch (entry.key) {
@@ -7497,6 +7569,11 @@ test "repl remembers last values and last error" {
                     .string => |s| s,
                     else => null,
                 };
+            } else if (std.mem.eql(u8, key, "trace")) {
+                trace = switch (entry.value) {
+                    .vector => |items| items,
+                    else => null,
+                };
             }
         }
 
@@ -7504,6 +7581,27 @@ test "repl remembers last values and last error" {
         const msg = message orelse return error.TestExpectedEqual;
         try std.testing.expect(std.mem.indexOf(u8, msg, "Unbound symbol") != null);
         try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Unbound symbol") != null);
+
+        const trace_items = trace orelse return error.TestExpectedEqual;
+        try std.testing.expect(trace_items.len > 0);
+
+        const frame_map = switch (trace_items[0]) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+        var label: ?[]const u8 = null;
+        for (frame_map) |entry| {
+            const key = switch (entry.key) {
+                .keyword => |k| k,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, key, "label")) continue;
+            label = switch (entry.value) {
+                .string => |s| s,
+                else => null,
+            };
+        }
+        try std.testing.expectEqualStrings("nope", label orelse return error.TestExpectedEqual);
         return;
     };
 

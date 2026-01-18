@@ -41,6 +41,33 @@ pub const TraceSite = struct {
     column: ?usize = null,
 };
 
+pub const CapturedTraceFrame = struct {
+    label: []u8,
+    path: ?[]u8,
+    line: ?usize,
+    column: ?usize,
+
+    pub fn deinit(self: *CapturedTraceFrame, allocator: std.mem.Allocator) void {
+        if (self.label.len > 0) allocator.free(self.label);
+        if (self.path) |path| {
+            if (path.len > 0) allocator.free(path);
+        }
+        self.* = undefined;
+    }
+};
+
+pub const CapturedTrace = struct {
+    frames: []CapturedTraceFrame,
+    truncated: bool,
+    owned_frames: bool,
+
+    pub fn deinit(self: *CapturedTrace, allocator: std.mem.Allocator) void {
+        for (self.frames) |*frame| frame.deinit(allocator);
+        if (self.owned_frames) allocator.free(self.frames);
+        self.* = undefined;
+    }
+};
+
 const Trace = struct {
     frames: [max_trace_frames]TraceFrame = [_]TraceFrame{.{}} ** max_trace_frames,
     len: usize = 0,
@@ -127,6 +154,51 @@ const ShortString = struct {
 threadlocal var last_context: ErrorContext = .{};
 threadlocal var active_source_context: SourceContext = .{};
 threadlocal var trace_stack: Trace = .{};
+
+pub fn captureLastTraceAlloc(allocator: std.mem.Allocator) std.mem.Allocator.Error!CapturedTrace {
+    captureTraceIfEmpty();
+
+    if (last_context.trace.len == 0) return .{ .frames = &.{}, .truncated = false, .owned_frames = false };
+
+    var out = std.array_list.Managed(CapturedTraceFrame).init(allocator);
+    errdefer {
+        for (out.items) |*frame| frame.deinit(allocator);
+        out.deinit();
+    }
+
+    var idx = last_context.trace.len;
+    while (idx > 0) {
+        idx -= 1;
+        const frame = last_context.trace.frames[idx];
+        const label = frame.label.slice();
+        if (label.len == 0) continue;
+
+        const has_path = frame.path.len > 0;
+        var line = frame.line;
+        var column = frame.column;
+        if ((line == 0 or column == 0) and has_path and !frame.path_truncated and frame.byte_index != std.math.maxInt(usize)) {
+            if (lineColumnFromFileByteIndexBestEffort(frame.path.slice(), frame.byte_index)) |loc| {
+                line = loc.line;
+                column = loc.column;
+            }
+        }
+
+        try out.append(.{
+            .label = try allocator.dupe(u8, label),
+            .path = if (has_path) try allocator.dupe(u8, frame.path.slice()) else null,
+            .line = if (line != 0) line else null,
+            .column = if (column != 0) column else null,
+        });
+    }
+
+    const frames = try out.toOwnedSlice();
+    out.deinit();
+    return .{
+        .frames = frames,
+        .truncated = last_context.trace.truncated,
+        .owned_frames = true,
+    };
+}
 
 pub fn currentTraceSite() ?TraceSite {
     if (trace_stack.len == 0) return null;
