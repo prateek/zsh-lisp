@@ -280,6 +280,7 @@ Should:
 - `zsh-lisp init` generates a project with sensible defaults (tests, config, CI hints).
   - Status (prototype, 2026-01-17): `init` scaffolds a minimal runnable script + a basic test file + `.gitignore` + a GitHub Actions CI template.
 - Reproducible builds + pinned toolchain versions (lockfile for language deps, and for toolchain if needed).
+- Status (prototype, 2026-01-18): Add `.tool-versions` pinning Zig `0.15.2` (matches CI).
 
 ## 9) MVP scope (v0)
 

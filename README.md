@@ -5,7 +5,7 @@ A modern, batteries-included Lisp for shell automation (and interactive use), wi
 ## Build
 
 Prereqs:
-- Zig >= 0.15.2
+- Zig 0.15.2 (see `.tool-versions`)
 
 Commands:
 - Build: `zig build` (binary: `zig-out/bin/zsh-lisp`)
