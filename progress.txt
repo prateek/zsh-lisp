@@ -103,3 +103,4 @@
 2026-01-18 13:01 Improve LSP diagnostics + go-to-definition with best-effort parsing on incomplete buffers + tests
 2026-01-18 13:29 Add `bench` warm script startup (`startup_run`) + `--max-startup-run-p95-ms` budget + defaults/tests
 2026-01-18 13:47 Add core time helpers (`time/now-ms`, `time/sleep-ms`) + tests + check/LSP wiring
+2026-01-18 14:29 Add `exec`/`pipe` stream redirection (`:stderr :stdout` / `:stdout :stderr`) + tests

@@ -2982,6 +2982,8 @@ const ExecStream = union(enum) {
     inherit,
     ignore,
     file: ExecFileRedirect,
+    to_stdout,
+    to_stderr,
 };
 
 const ExecStdin = union(enum) {
@@ -3051,11 +3053,169 @@ fn execStreamFromValue(value: Value) anyerror!ExecStream {
     }
 }
 
+fn execStreamFromValueForKey(key: []const u8, value: Value) anyerror!ExecStream {
+    if (std.mem.eql(u8, key, "stdout")) {
+        switch (value) {
+            .keyword => |kw| {
+                if (std.mem.eql(u8, kw, "stderr")) return .to_stderr;
+                if (std.mem.eql(u8, kw, "stdout")) return error.InvalidOptionValue;
+                return execStreamFromKeyword(kw) orelse error.UnknownOption;
+            },
+            else => return execStreamFromValue(value),
+        }
+    }
+
+    if (std.mem.eql(u8, key, "stderr")) {
+        switch (value) {
+            .keyword => |kw| {
+                if (std.mem.eql(u8, kw, "stdout")) return .to_stdout;
+                if (std.mem.eql(u8, kw, "stderr")) return error.InvalidOptionValue;
+                return execStreamFromKeyword(kw) orelse error.UnknownOption;
+            },
+            else => return execStreamFromValue(value),
+        }
+    }
+
+    return execStreamFromValue(value);
+}
+
 fn execStreamChildStdIo(stream: ExecStream) std.process.Child.StdIo {
     return switch (stream) {
-        .capture, .file => .Pipe,
+        .capture, .file, .to_stdout, .to_stderr => .Pipe,
         .inherit => .Inherit,
         .ignore => .Ignore,
+    };
+}
+
+const ExecStreamTarget = enum { stdout, stderr };
+
+const ExecStreamSink = union(enum) {
+    discard,
+    capture_stdout,
+    capture_stderr,
+    inherit_stdout,
+    inherit_stderr,
+    stdout_file,
+    stderr_file,
+};
+
+fn execCaptureTargetForSink(sink: ExecStreamSink) ?ExecStreamTarget {
+    return switch (sink) {
+        .capture_stdout => .stdout,
+        .capture_stderr => .stderr,
+        else => null,
+    };
+}
+
+fn execSinkFromResolvedStream(dest: ExecStreamTarget, stream: ExecStream) ExecStreamSink {
+    return switch (stream) {
+        .capture => if (dest == .stdout) .capture_stdout else .capture_stderr,
+        .inherit => if (dest == .stdout) .inherit_stdout else .inherit_stderr,
+        .ignore => .discard,
+        .file => if (dest == .stdout) .stdout_file else .stderr_file,
+        .to_stdout, .to_stderr => .discard,
+    };
+}
+
+fn execSinkForStdoutPipe(stdout_stream: ExecStream, stderr_stream: ExecStream) ExecStreamSink {
+    return switch (stdout_stream) {
+        .to_stderr => execSinkFromResolvedStream(.stderr, stderr_stream),
+        else => execSinkFromResolvedStream(.stdout, stdout_stream),
+    };
+}
+
+fn execSinkForStderrPipe(stdout_stream: ExecStream, stderr_stream: ExecStream) ExecStreamSink {
+    return switch (stderr_stream) {
+        .to_stdout => execSinkFromResolvedStream(.stdout, stdout_stream),
+        else => execSinkFromResolvedStream(.stderr, stderr_stream),
+    };
+}
+
+fn execRedirectFileForSink(
+    sink: ExecStreamSink,
+    stdout_file: *std.fs.File,
+    stderr_file: *std.fs.File,
+    shared_redirect_file: bool,
+) ?std.fs.File {
+    return switch (sink) {
+        .stdout_file => stdout_file.*,
+        .stderr_file => if (shared_redirect_file) stdout_file.* else stderr_file.*,
+        .inherit_stdout => std.fs.File.stdout(),
+        .inherit_stderr => std.fs.File.stderr(),
+        else => null,
+    };
+}
+
+fn execWriteSink(
+    sink: ExecStreamSink,
+    buf: []const u8,
+    stdout_capture: *std.array_list.Managed(u8),
+    stderr_capture: *std.array_list.Managed(u8),
+    max_capture_bytes: usize,
+    stdout_file: *std.fs.File,
+    stderr_file: *std.fs.File,
+    shared_redirect_file: bool,
+) anyerror!void {
+    switch (sink) {
+        .discard => {},
+        .capture_stdout => {
+            if (stdout_capture.items.len + buf.len > max_capture_bytes) return errors.failStdoutStreamTooLong(max_capture_bytes);
+            try stdout_capture.appendSlice(buf);
+        },
+        .capture_stderr => {
+            if (stderr_capture.items.len + buf.len > max_capture_bytes) return errors.failStderrStreamTooLong(max_capture_bytes);
+            try stderr_capture.appendSlice(buf);
+        },
+        .inherit_stdout => try std.fs.File.stdout().writeAll(buf),
+        .inherit_stderr => try std.fs.File.stderr().writeAll(buf),
+        .stdout_file => try stdout_file.writeAll(buf),
+        .stderr_file => {
+            const file: *std.fs.File = if (shared_redirect_file) stdout_file else stderr_file;
+            try file.writeAll(buf);
+        },
+    }
+}
+
+fn execWriteSinkStub(
+    sink: ExecStreamSink,
+    buf: []const u8,
+    stdout_capture: *std.array_list.Managed(u8),
+    stderr_capture: *std.array_list.Managed(u8),
+    max_capture_bytes: usize,
+    stdout_file: *std.fs.File,
+    stderr_file: *std.fs.File,
+    shared_redirect_file: bool,
+) anyerror!void {
+    return switch (sink) {
+        .discard, .inherit_stdout, .inherit_stderr => {},
+        .capture_stdout => {
+            if (stdout_capture.items.len + buf.len > max_capture_bytes) return errors.failStdoutStreamTooLong(max_capture_bytes);
+            try stdout_capture.appendSlice(buf);
+        },
+        .capture_stderr => {
+            if (stderr_capture.items.len + buf.len > max_capture_bytes) return errors.failStderrStreamTooLong(max_capture_bytes);
+            try stderr_capture.appendSlice(buf);
+        },
+        .stdout_file => try stdout_file.writeAll(buf),
+        .stderr_file => {
+            const file: *std.fs.File = if (shared_redirect_file) stdout_file else stderr_file;
+            try file.writeAll(buf);
+        },
+    };
+}
+
+fn concatBytesAlloc(allocator: std.mem.Allocator, a: []const u8, b: []const u8) ![]u8 {
+    const out = try allocator.alloc(u8, a.len + b.len);
+    std.mem.copyForwards(u8, out[0..a.len], a);
+    std.mem.copyForwards(u8, out[a.len..], b);
+    return out;
+}
+
+fn pipeDrainerError(max_output_bytes: usize, err: anyerror) anyerror {
+    return switch (err) {
+        error.StdoutStreamTooLong => errors.failStdoutStreamTooLong(max_output_bytes),
+        error.StderrStreamTooLong => errors.failStderrStreamTooLong(max_output_bytes),
+        else => err,
     };
 }
 
@@ -3651,7 +3811,112 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     if (output_piped) {
-        if (stdout_behavior == .Pipe and stderr_behavior == .Pipe) {
+        const has_redirect = stdout_stream == .to_stderr or stderr_stream == .to_stdout;
+        if (has_redirect) {
+            if (stdout_stream == .to_stderr and stderr_stream == .to_stdout) return error.InvalidOptionValue;
+
+            const stdout_sink = execSinkForStdoutPipe(stdout_stream, stderr_stream);
+            const stderr_sink = execSinkForStderrPipe(stdout_stream, stderr_stream);
+
+            const want_capture_stdout = stdout_sink == .capture_stdout or stderr_sink == .capture_stdout;
+            const want_capture_stderr = stdout_sink == .capture_stderr or stderr_sink == .capture_stderr;
+
+            var stdout_capture = std.array_list.Managed(u8).init(allocator);
+            defer stdout_capture.deinit();
+            var stderr_capture = std.array_list.Managed(u8).init(allocator);
+            defer stderr_capture.deinit();
+
+            if (stdout_behavior == .Pipe and stderr_behavior == .Pipe) {
+                var poller = std.Io.poll(allocator, enum { stdout, stderr }, .{
+                    .stdout = child.stdout.?,
+                    .stderr = child.stderr.?,
+                });
+                defer poller.deinit();
+
+                while (try poller.poll()) {
+                    const out_r = poller.reader(.stdout);
+                    const out_buf = out_r.buffered();
+                    if (out_buf.len > 0) {
+                        try execWriteSink(
+                            stdout_sink,
+                            out_buf,
+                            &stdout_capture,
+                            &stderr_capture,
+                            max_output_bytes,
+                            &stdout_file,
+                            &stderr_file,
+                            shared_redirect_file,
+                        );
+                        out_r.seek = 0;
+                        out_r.end = 0;
+                    }
+
+                    const err_r = poller.reader(.stderr);
+                    const err_buf = err_r.buffered();
+                    if (err_buf.len > 0) {
+                        try execWriteSink(
+                            stderr_sink,
+                            err_buf,
+                            &stdout_capture,
+                            &stderr_capture,
+                            max_output_bytes,
+                            &stdout_file,
+                            &stderr_file,
+                            shared_redirect_file,
+                        );
+                        err_r.seek = 0;
+                        err_r.end = 0;
+                    }
+                }
+            } else if (stdout_behavior == .Pipe) {
+                var poller = std.Io.poll(allocator, enum { stdout }, .{ .stdout = child.stdout.? });
+                defer poller.deinit();
+
+                while (try poller.poll()) {
+                    const out_r = poller.reader(.stdout);
+                    const out_buf = out_r.buffered();
+                    if (out_buf.len > 0) {
+                        try execWriteSink(
+                            stdout_sink,
+                            out_buf,
+                            &stdout_capture,
+                            &stderr_capture,
+                            max_output_bytes,
+                            &stdout_file,
+                            &stderr_file,
+                            shared_redirect_file,
+                        );
+                        out_r.seek = 0;
+                        out_r.end = 0;
+                    }
+                }
+            } else {
+                var poller = std.Io.poll(allocator, enum { stderr }, .{ .stderr = child.stderr.? });
+                defer poller.deinit();
+
+                while (try poller.poll()) {
+                    const err_r = poller.reader(.stderr);
+                    const err_buf = err_r.buffered();
+                    if (err_buf.len > 0) {
+                        try execWriteSink(
+                            stderr_sink,
+                            err_buf,
+                            &stdout_capture,
+                            &stderr_capture,
+                            max_output_bytes,
+                            &stdout_file,
+                            &stderr_file,
+                            shared_redirect_file,
+                        );
+                        err_r.seek = 0;
+                        err_r.end = 0;
+                    }
+                }
+            }
+
+            if (want_capture_stdout) stdout_bytes = try stdout_capture.toOwnedSlice();
+            if (want_capture_stderr) stderr_bytes = try stderr_capture.toOwnedSlice();
+        } else if (stdout_behavior == .Pipe and stderr_behavior == .Pipe) {
             var poller = std.Io.poll(allocator, enum { stdout, stderr }, .{
                 .stdout = child.stdout.?,
                 .stderr = child.stderr.?,
@@ -4004,6 +4269,9 @@ fn execFromStub(
         }
     }
 
+    const has_redirect = stdout_stream == .to_stderr or stderr_stream == .to_stdout;
+    if (has_redirect and stdout_stream == .to_stderr and stderr_stream == .to_stdout) return error.InvalidOptionValue;
+
     var stdout_file: std.fs.File = undefined;
     var has_stdout_file = false;
     defer if (has_stdout_file) stdout_file.close();
@@ -4034,22 +4302,67 @@ fn execFromStub(
     if (stdout_redirect) |redirect| {
         stdout_file = try openRedirectFile(cwd, redirect.path, redirect.append);
         has_stdout_file = true;
-        try stdout_file.writeAll(stdout_bytes);
     }
 
     if (stderr_redirect) |redirect| {
-        const file: *std.fs.File = if (shared_redirect_file) &stdout_file else &stderr_file;
         if (!shared_redirect_file) {
             stderr_file = try openRedirectFile(cwd, redirect.path, redirect.append);
             has_stderr_file = true;
         }
-        try file.writeAll(stderr_bytes);
     }
 
-    if (stdout_stream == .capture and stdout_bytes.len > max_output_bytes)
-        return errors.failStdoutStreamTooLong(max_output_bytes);
-    if (stderr_stream == .capture and stderr_bytes.len > max_output_bytes)
-        return errors.failStderrStreamTooLong(max_output_bytes);
+    var stdout_capture = std.array_list.Managed(u8).init(allocator);
+    defer stdout_capture.deinit();
+    var stderr_capture = std.array_list.Managed(u8).init(allocator);
+    defer stderr_capture.deinit();
+
+    var stdout_captured_owned: ?[]u8 = null;
+    defer if (stdout_captured_owned) |buf| allocator.free(buf);
+    var stderr_captured_owned: ?[]u8 = null;
+    defer if (stderr_captured_owned) |buf| allocator.free(buf);
+
+    const stdout_sink = execSinkForStdoutPipe(stdout_stream, stderr_stream);
+    const stderr_sink = execSinkForStderrPipe(stdout_stream, stderr_stream);
+
+    const want_capture_stdout = stdout_sink == .capture_stdout or stderr_sink == .capture_stdout;
+    const want_capture_stderr = stdout_sink == .capture_stderr or stderr_sink == .capture_stderr;
+
+    if (has_redirect) {
+        try execWriteSinkStub(
+            stdout_sink,
+            stdout_bytes,
+            &stdout_capture,
+            &stderr_capture,
+            max_output_bytes,
+            &stdout_file,
+            &stderr_file,
+            shared_redirect_file,
+        );
+        try execWriteSinkStub(
+            stderr_sink,
+            stderr_bytes,
+            &stdout_capture,
+            &stderr_capture,
+            max_output_bytes,
+            &stdout_file,
+            &stderr_file,
+            shared_redirect_file,
+        );
+
+        if (want_capture_stdout) stdout_captured_owned = try stdout_capture.toOwnedSlice();
+        if (want_capture_stderr) stderr_captured_owned = try stderr_capture.toOwnedSlice();
+    } else {
+        if (stdout_redirect != null) try stdout_file.writeAll(stdout_bytes);
+        if (stderr_redirect != null) {
+            const file: *std.fs.File = if (shared_redirect_file) &stdout_file else &stderr_file;
+            try file.writeAll(stderr_bytes);
+        }
+
+        if (stdout_stream == .capture and stdout_bytes.len > max_output_bytes)
+            return errors.failStdoutStreamTooLong(max_output_bytes);
+        if (stderr_stream == .capture and stderr_bytes.len > max_output_bytes)
+            return errors.failStderrStreamTooLong(max_output_bytes);
+    }
 
     const entries = try allocator.alloc(MapEntry, 7);
     var count: usize = 0;
@@ -4079,8 +4392,10 @@ fn execFromStub(
     };
     count += 1;
 
-    try appendExecStreamEntries(allocator, entries, &count, stdout_stream, stdout_bytes, "out", "out-b64");
-    try appendExecStreamEntries(allocator, entries, &count, stderr_stream, stderr_bytes, "err", "err-b64");
+    const stdout_out_bytes = if (stdout_captured_owned) |buf| buf else stdout_bytes;
+    const stderr_out_bytes = if (stderr_captured_owned) |buf| buf else stderr_bytes;
+    try appendExecStreamEntries(allocator, entries, &count, stdout_stream, stdout_out_bytes, "out", "out-b64");
+    try appendExecStreamEntries(allocator, entries, &count, stderr_stream, stderr_out_bytes, "err", "err-b64");
 
     return .{ .map = entries };
 }
@@ -4479,6 +4794,19 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         if (stderr_bytes) |buf| allocator.free(buf);
     }
 
+    const stdout_sink = execSinkForStdoutPipe(stdout_stream, stderr_stream);
+    const stderr_sink = execSinkForStderrPipe(stdout_stream, stderr_stream);
+
+    const stdout_capture_target = execCaptureTargetForSink(stdout_sink);
+    const stderr_capture_target = execCaptureTargetForSink(stderr_sink);
+    const shared_capture_target: ?ExecStreamTarget = if (stdout_capture_target != null and stderr_capture_target != null and stdout_capture_target.? == stderr_capture_target.?)
+        stdout_capture_target.?
+    else
+        null;
+
+    var stdout_capture_total = std.atomic.Value(usize).init(0);
+    var stderr_capture_total = std.atomic.Value(usize).init(0);
+
     var stdout_drainer: PipeDrainer = undefined;
     var has_stdout_drainer = false;
     var stdout_thread_joined = false;
@@ -4490,15 +4818,25 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     if (children[stage_count - 1].stdout) |stdout_pipe| {
         children[stage_count - 1].stdout = null;
-        const redirect_file: ?std.fs.File = if (stdout_redirect != null) stdout_file else null;
+
+        const redirect_file: ?std.fs.File = execRedirectFileForSink(stdout_sink, &stdout_file, &stderr_file, shared_redirect_file);
+        const too_long_error: anyerror = if (stdout_capture_target) |target| switch (target) {
+            .stdout => error.StdoutStreamTooLong,
+            .stderr => error.StderrStreamTooLong,
+        } else error.StdoutStreamTooLong;
+        const capture_total: ?*std.atomic.Value(usize) = if (stdout_capture_target != null and shared_capture_target != null and stdout_capture_target.? == shared_capture_target.?) switch (stdout_capture_target.?) {
+            .stdout => &stdout_capture_total,
+            .stderr => &stderr_capture_total,
+        } else null;
+
         stdout_drainer = .{
             .src = stdout_pipe,
             .redirect = redirect_file,
-            .capture = stdout_stream == .capture,
+            .capture = stdout_capture_target != null,
             .out = std.array_list.Managed(u8).init(allocator),
             .max_capture_bytes = max_output_bytes,
-            .capture_total = null,
-            .too_long_error = error.StdoutStreamTooLong,
+            .capture_total = capture_total,
+            .too_long_error = too_long_error,
             .err = null,
         };
         stdout_thread = std.Thread.spawn(.{}, PipeDrainer.threadMain, .{&stdout_drainer}) catch |err| {
@@ -4512,7 +4850,6 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var stderr_drainers: ?[]PipeDrainer = null;
     var stderr_threads: ?[]std.Thread = null;
     var stderr_started: usize = 0;
-    var stderr_capture_total = std.atomic.Value(usize).init(0);
     errdefer {
         if (stderr_threads) |threads| {
             for (threads[0..stderr_started]) |t| t.join();
@@ -4525,9 +4862,14 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     if (stderr_behavior_all == .Pipe) {
-        const redirect_file: ?std.fs.File = if (stderr_redirect != null) blk: {
-            if (shared_redirect_file) break :blk stdout_file;
-            break :blk stderr_file;
+        const redirect_file: ?std.fs.File = execRedirectFileForSink(stderr_sink, &stdout_file, &stderr_file, shared_redirect_file);
+        const too_long_error: anyerror = if (stderr_capture_target) |target| switch (target) {
+            .stdout => error.StdoutStreamTooLong,
+            .stderr => error.StderrStreamTooLong,
+        } else error.StderrStreamTooLong;
+        const capture_total: ?*std.atomic.Value(usize) = if (stderr_capture_target) |target| switch (target) {
+            .stdout => &stdout_capture_total,
+            .stderr => &stderr_capture_total,
         } else null;
 
         const drainers = try allocator.alloc(PipeDrainer, stage_count);
@@ -4542,11 +4884,11 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             drainers[idx] = .{
                 .src = stderr_pipe,
                 .redirect = redirect_file,
-                .capture = stderr_stream == .capture,
+                .capture = stderr_capture_target != null,
                 .out = std.array_list.Managed(u8).init(allocator),
                 .max_capture_bytes = max_output_bytes,
-                .capture_total = if (stderr_stream == .capture) &stderr_capture_total else null,
-                .too_long_error = error.StderrStreamTooLong,
+                .capture_total = capture_total,
+                .too_long_error = too_long_error,
                 .err = null,
             };
 
@@ -4580,11 +4922,8 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (has_stdout_drainer) {
         stdout_thread.join();
         stdout_thread_joined = true;
-        if (stdout_drainer.err) |err| switch (err) {
-            error.StdoutStreamTooLong => return errors.failStdoutStreamTooLong(max_output_bytes),
-            else => return err,
-        };
-        if (stdout_stream == .capture) {
+        if (stdout_drainer.err) |err| return pipeDrainerError(max_output_bytes, err);
+        if (stdout_capture_target != null) {
             stdout_bytes = try stdout_drainer.out.toOwnedSlice();
         }
         stdout_drainer.out.deinit();
@@ -4598,13 +4937,10 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     if (stderr_drainers) |drainers| {
-        if (stderr_stream == .capture) {
+        if (stderr_capture_target != null) {
             var total_len: usize = 0;
             for (drainers) |*d| {
-                if (d.err) |err| switch (err) {
-                    error.StderrStreamTooLong => return errors.failStderrStreamTooLong(max_output_bytes),
-                    else => return err,
-                };
+                if (d.err) |err| return pipeDrainerError(max_output_bytes, err);
                 total_len += d.out.items.len;
             }
 
@@ -4620,15 +4956,29 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             }
         } else {
             for (drainers) |*d| {
-                if (d.err) |err| switch (err) {
-                    error.StderrStreamTooLong => return errors.failStderrStreamTooLong(max_output_bytes),
-                    else => return err,
-                };
+                if (d.err) |err| return pipeDrainerError(max_output_bytes, err);
                 d.out.deinit();
             }
         }
         allocator.free(drainers);
         stderr_drainers = null;
+    }
+
+    if (shared_capture_target) |target| {
+        const stdout_buf: []const u8 = if (stdout_bytes) |buf| buf else "";
+        const stderr_buf: []const u8 = if (stderr_bytes) |buf| buf else "";
+        const combined = try concatBytesAlloc(allocator, stdout_buf, stderr_buf);
+
+        if (stdout_bytes) |buf| allocator.free(buf);
+        if (stderr_bytes) |buf| allocator.free(buf);
+
+        if (target == .stdout) {
+            stdout_bytes = combined;
+            stderr_bytes = null;
+        } else {
+            stderr_bytes = combined;
+            stdout_bytes = null;
+        }
     }
 
     const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
@@ -4795,13 +5145,13 @@ fn applyPipeOptions(
 
         if (std.mem.eql(u8, key, "stdout")) {
             stdout_set = true;
-            stdout_value = try execStreamFromValue(entry.value);
+            stdout_value = try execStreamFromValueForKey("stdout", entry.value);
             continue;
         }
 
         if (std.mem.eql(u8, key, "stderr")) {
             stderr_set = true;
-            stderr_value = try execStreamFromValue(entry.value);
+            stderr_value = try execStreamFromValueForKey("stderr", entry.value);
             continue;
         }
 
@@ -4892,6 +5242,7 @@ fn applyPipeOptions(
     }
     if (stdout_set) stdout_stream.* = stdout_value;
     if (stderr_set) stderr_stream.* = stderr_value;
+    if (stdout_stream.* == .to_stderr and stderr_stream.* == .to_stdout) return error.InvalidOptionValue;
 }
 
 fn applyExecOptions(
@@ -5002,13 +5353,13 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "stdout")) {
             stdout_set = true;
-            stdout_value = try execStreamFromValue(entry.value);
+            stdout_value = try execStreamFromValueForKey("stdout", entry.value);
             continue;
         }
 
         if (std.mem.eql(u8, key, "stderr")) {
             stderr_set = true;
-            stderr_value = try execStreamFromValue(entry.value);
+            stderr_value = try execStreamFromValueForKey("stderr", entry.value);
             continue;
         }
 
@@ -5103,6 +5454,7 @@ fn applyExecOptions(
     }
     if (stdout_set) stdout_stream.* = stdout_value;
     if (stderr_set) stderr_stream.* = stderr_value;
+    if (stdout_stream.* == .to_stderr and stderr_stream.* == .to_stdout) return error.InvalidOptionValue;
 }
 
 fn envKeySlice(value: Value) anyerror![]const u8 {
@@ -7644,6 +7996,79 @@ test "exec shares a redirect file target even when paths differ" {
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
 }
 
+test "exec supports :stderr :stdout to redirect stderr into stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:stderr :stdout} \"/bin/sh\" \"-c\" \"echo hello >&2\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "out") orelse "<missing>");
+    try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "<missing>");
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+    try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+}
+
+test "exec supports :stdout :stderr to redirect stdout into stderr" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:stdout :stderr} \"/bin/echo\" \"hello\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+    try std.testing.expectEqualStrings("hello\n", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+    try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+}
+
+test "exec supports redirecting stderr into stdout file via :stderr :stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const out_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "combined.txt" });
+    defer allocator.free(out_path);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:stdout {{:file \"{s}\"}} :stderr :stdout}} \"/bin/sh\" \"-c\" \"echo out; echo err >&2\")",
+        .{out_path},
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "combined.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "out\n"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
+}
+
 test "pipe supports redirecting stdout and stderr to files" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -7684,6 +8109,70 @@ test "pipe supports redirecting stdout and stderr to files" {
     const stderr_contents = try tmp.dir.readFileAlloc(allocator, "work/err.txt", 16 * 1024);
     defer allocator.free(stderr_contents);
     try std.testing.expectEqualStrings("err\n", stderr_contents);
+}
+
+test "pipe supports redirecting stderr into stdout capture via :stderr :stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(pipe {:stdio :capture :stderr :stdout} [\"/bin/sh\" \"-c\" \"echo out; echo err >&2\"] [\"/bin/cat\"])",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+
+    const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout, 1, "out\n"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, stdout, 1, "err\n"));
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") != null);
+
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+    try std.testing.expect(mapKeywordString(out.map, "err-b64") == null);
+}
+
+test "pipe supports redirecting stderr into stdout file via :stderr :stdout" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const out_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "combined.txt" });
+    defer allocator.free(out_path);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(pipe {{:stdout {{:file \"{s}\"}} :stderr :stdout}} [\"/bin/sh\" \"-c\" \"echo out; echo err >&2\"] [\"/bin/cat\"])",
+        .{out_path},
+    );
+    defer allocator.free(input);
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "err") == null);
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "combined.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "out\n"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "err\n"));
 }
 
 test "pipe shares a redirect file target even when paths differ" {

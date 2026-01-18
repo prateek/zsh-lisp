@@ -77,6 +77,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig HTTP: with `std.http.Client.fetch`, put `Authorization` in `privileged_headers` so it’s stripped on cross-domain redirects (e.g. GitHub Releases assets redirect to `objects.githubusercontent.com`).
 - When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.
 - Zig: `std.process.Child.StdIo` has no “redirect to file” option; implement output redirection via `.Pipe` + `std.Io.poll(...)` to drain stdout/stderr to files (and/or capture).
+- Stream-to-stream redirection (`:stderr :stdout`, `:stdout :stderr`) is implemented via `.Pipe` + forwarding, so redirected streams may not see a TTY (and interleaving can differ from true fd-dup semantics like `2>&1`).
 - Reader nuance: `error.MapMissingValue` can mean **EOF** *or* “next char is `}`”; for REPL multi-line continuation, treat it as incomplete only when `reader.index >= input.len`.
 - Reader parse errors: set `errors.setSourceContext` before calling `readAll*` so `writeError` can report `file:line:col` correctly (including shebang offsets via `base_offset`).
 - Error cause context: use `errors.pushFileContext(.load|.require, <path>)` (often via `errdefer`) to add “while loading/requiring” context printed as a cause chain by `writeError`.

@@ -135,6 +135,7 @@ Must:
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
   - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
+  - Status (prototype, 2026-01-18): Lisp builtins `exec`/`pipe` support redirecting streams via `:stderr :stdout` and `:stdout :stderr` (similar to `2>&1` / `1>&2`; implemented via piping/forwarding so TTY-ness and interleaving may differ).
   - Status (prototype, 2026-01-18): Lisp builtins `exec`/`pipe` support streaming stdin from a file via `:stdin-file`.
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
