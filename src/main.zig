@@ -3410,6 +3410,8 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "filter")) return "`filter` — return the items where the predicate is truthy.\n\nExample: `(filter (fn* [x] (= x 2)) [1 2 3])`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
+    if (std.mem.eql(u8, name, "json/parse")) return "`json/parse` — parse a JSON string into Lisp values.\n\nObjects become maps with string keys; arrays become vectors.\n\nExample: `(get (json/parse \"{\\\"a\\\":1}\") \"a\")`";
+    if (std.mem.eql(u8, name, "json/stringify")) return "`json/stringify` — serialize a Lisp value to a JSON string.\n\nExample: `(json/stringify {:a 1 :b true})`";
     if (std.mem.eql(u8, name, "slurp")) return "`slurp` — read a file into a string.\n\nExample: `(slurp \"./file.txt\")`";
     if (std.mem.eql(u8, name, "spit")) return "`spit` — write a string to a file.\n\nExample: `(spit {:append true} \"./file.txt\" \"hello\")`";
     if (std.mem.eql(u8, name, "path/join")) return "`path/join` — join path segments.\n\nExample: `(path/join \"foo\" \"bar\" \"baz.txt\")`";
@@ -4300,6 +4302,8 @@ fn addStaticCompletionCandidates(
         "filter",
         "str",
         "pr-str",
+        "json/parse",
+        "json/stringify",
         "slurp",
         "spit",
         "path/join",

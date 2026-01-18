@@ -66,6 +66,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "filter", .func = builtinFilter },
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
+        .{ .name = "json/parse", .func = builtinJsonParse },
+        .{ .name = "json/stringify", .func = builtinJsonStringify },
         .{ .name = "slurp", .func = builtinSlurp },
         .{ .name = "spit", .func = builtinSpit },
         .{ .name = "path/join", .func = builtinPathJoin },
@@ -2737,6 +2739,179 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
         if (i > 0) try writer.writeByte(' ');
         try printer.writeValue(writer, arg);
     }
+
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+fn jsonObjectKeySlice(key: Value) anyerror![]const u8 {
+    return switch (key) {
+        .string => |s| s,
+        .keyword => |kw| kw,
+        .symbol => |sym| sym,
+        else => error.ExpectedString,
+    };
+}
+
+fn insertionSortOrderByKey(order: []usize, keys: []const []const u8) void {
+    var idx: usize = 1;
+    while (idx < order.len) : (idx += 1) {
+        var j: usize = idx;
+        while (j > 0) : (j -= 1) {
+            const a_idx = order[j];
+            const b_idx = order[j - 1];
+            if (!std.mem.lessThan(u8, keys[a_idx], keys[b_idx])) break;
+            const tmp = order[j - 1];
+            order[j - 1] = order[j];
+            order[j] = tmp;
+        }
+    }
+}
+
+fn insertionSortMapEntriesByStringKey(entries: []MapEntry) void {
+    var idx: usize = 1;
+    while (idx < entries.len) : (idx += 1) {
+        var j: usize = idx;
+        while (j > 0) : (j -= 1) {
+            const a_key = switch (entries[j].key) {
+                .string => |s| s,
+                else => "",
+            };
+            const b_key = switch (entries[j - 1].key) {
+                .string => |s| s,
+                else => "",
+            };
+            if (!std.mem.lessThan(u8, a_key, b_key)) break;
+            const tmp = entries[j - 1];
+            entries[j - 1] = entries[j];
+            entries[j] = tmp;
+        }
+    }
+}
+
+fn lispValueFromJsonAlloc(allocator: std.mem.Allocator, json_value: std.json.Value) anyerror!Value {
+    return switch (json_value) {
+        .null => .nil,
+        .bool => |b| .{ .boolean = b },
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        .number_string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .array => |arr| blk: {
+            var out = std.array_list.Managed(Value).init(allocator);
+            errdefer {
+                for (out.items) |*item| item.deinit(allocator);
+                out.deinit();
+            }
+
+            try out.ensureTotalCapacity(arr.items.len);
+            for (arr.items) |item| {
+                var converted = try lispValueFromJsonAlloc(allocator, item);
+                errdefer converted.deinit(allocator);
+                try out.append(converted);
+            }
+
+            break :blk .{ .vector = try out.toOwnedSlice() };
+        },
+        .object => |obj| blk: {
+            var out = std.array_list.Managed(MapEntry).init(allocator);
+            errdefer {
+                for (out.items) |*entry| {
+                    entry.key.deinit(allocator);
+                    entry.value.deinit(allocator);
+                }
+                out.deinit();
+            }
+
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                var key_value: Value = .{ .string = try allocator.dupe(u8, key) };
+                errdefer key_value.deinit(allocator);
+
+                var value_value = try lispValueFromJsonAlloc(allocator, entry.value_ptr.*);
+                errdefer value_value.deinit(allocator);
+
+                try out.append(.{ .key = key_value, .value = value_value });
+            }
+
+            insertionSortMapEntriesByStringKey(out.items);
+            break :blk .{ .map = try out.toOwnedSlice() };
+        },
+    };
+}
+
+fn jsonWriteArray(allocator: std.mem.Allocator, jws: *std.json.Stringify, items: []const Value) anyerror!void {
+    try jws.beginArray();
+    for (items) |item| try jsonWriteValue(allocator, jws, item);
+    try jws.endArray();
+}
+
+fn jsonWriteValue(allocator: std.mem.Allocator, jws: *std.json.Stringify, value: Value) anyerror!void {
+    switch (value) {
+        .nil => try jws.write(null),
+        .boolean => |b| try jws.write(b),
+        .integer => |v| try jws.write(v),
+        .float => |v| {
+            if (!std.math.isFinite(v)) return error.InvalidNumber;
+            try jws.write(v);
+        },
+        .string => |s| try jws.write(s),
+        .keyword => |kw| try jws.write(kw),
+        .symbol => |sym| try jws.write(sym),
+        .list => |items| try jsonWriteArray(allocator, jws, items),
+        .vector => |items| try jsonWriteArray(allocator, jws, items),
+        .map => |entries| {
+            try jws.beginObject();
+
+            const keys = try allocator.alloc([]const u8, entries.len);
+            defer allocator.free(keys);
+            const order = try allocator.alloc(usize, entries.len);
+            defer allocator.free(order);
+
+            for (entries, 0..) |entry, idx| {
+                keys[idx] = try jsonObjectKeySlice(entry.key);
+                order[idx] = idx;
+            }
+
+            insertionSortOrderByKey(order, keys);
+            for (order) |idx| {
+                try jws.objectField(keys[idx]);
+                try jsonWriteValue(allocator, jws, entries[idx].value);
+            }
+
+            try jws.endObject();
+        },
+        .set, .builtin, .lambda, .macro => return error.JsonUnsupportedType,
+    }
+}
+
+fn builtinJsonParse(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("json/parse", 1, 1, args.len);
+
+    const input = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, input, .{
+        .duplicate_field_behavior = .use_last,
+    });
+    defer parsed.deinit();
+
+    return try lispValueFromJsonAlloc(allocator, parsed.value);
+}
+
+fn builtinJsonStringify(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("json/stringify", 1, 1, args.len);
+
+    var out = std.io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+
+    var jws: std.json.Stringify = .{
+        .writer = &out.writer,
+        .options = .{ .whitespace = .minified },
+    };
+    try jsonWriteValue(allocator, &jws, args[0]);
 
     return .{ .string = try out.toOwnedSlice() };
 }
@@ -6145,6 +6320,74 @@ test "pr-str renders values into a string" {
         var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
+}
+
+test "json/parse parses JSON into core values" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(get (json/parse \"{\\\"a\\\": 1}\") \"a\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(get (json/parse \"{\\\"f\\\": 1.5}\") \"f\")");
+        defer out.deinit(allocator);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.5), out.float, 0.000001);
+    }
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(get (json/parse \"{\\\"xs\\\": [1, 2, 3]}\") \"xs\")",
+        );
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 3), out.vector.len);
+        try std.testing.expectEqual(@as(i64, 1), out.vector[0].integer);
+        try std.testing.expectEqual(@as(i64, 2), out.vector[1].integer);
+        try std.testing.expectEqual(@as(i64, 3), out.vector[2].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str (json/parse \"{\\\"b\\\": 2, \\\"a\\\": 1}\"))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{\"a\" 1 \"b\" 2}", out.string);
+    }
+}
+
+test "json/stringify serializes core values to JSON" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(json/stringify {:b true :a 1})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{\"a\":1,\"b\":true}", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(json/stringify {:status :ok})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{\"status\":\"ok\"}", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(json/stringify [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("[1,2,3]", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(json/stringify (json/parse \"{\\\"a\\\": 1, \\\"b\\\": [2]}\"))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{\"a\":1,\"b\":[2]}", out.string);
     }
 }
 

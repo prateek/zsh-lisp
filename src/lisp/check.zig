@@ -1156,6 +1156,8 @@ const Scope = struct {
             "filter",
             "str",
             "pr-str",
+            "json/parse",
+            "json/stringify",
             "slurp",
             "spit",
             "path/join",
