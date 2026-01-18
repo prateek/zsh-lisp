@@ -71,7 +71,8 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig `std.io.Writer.Allocating` has no `.reset()`; to clear captured output, `deinit()` and re-`init(allocator)` (or create a new instance).
 - Zig JSON: `std.json.ParseOptions.duplicate_field_behavior` defaults to `."error"`; use `.use_last` for “last-wins” parsing when desired.
 - LSP JSON: when a response needs runtime/dynamic object keys (e.g. `WorkspaceEdit.changes` mapping `uri` → edits), implement `jsonStringify` and call `jws.objectField(uri)` instead of building `std.json.Value`.
-- LSP quick-fixes: `textDocument/codeAction` is implemented in `src/main.zig` via `lspCodeActionsAlloc` (currently adds `:shell true` for `suspicious_exec`).
+- LSP quick-fixes: `textDocument/codeAction` is implemented in `src/main.zig` via `lspCodeActionsAlloc` (adds `{:shell true}` for `suspicious_exec`, and splits simple `suspicious_pipe` stage strings into argv).
+- LSP code actions: `LspTextEdit.newText` isn’t owned by the result; prefer constant `newText` (or thread ownership through `LspCodeActionsResult` if allocating).
 - Zig modules: if you see `file exists in modules 'root' and 'zsh_lisp'`, you’re importing the same file by path from both `src/main.zig` and the `zsh_lisp` module; export shared helpers from `src/root.zig` and reference them via `zsh_lisp.<helper>` in `src/main.zig`.
 - Windows cross-compilation: `std.posix.Sigaction` is `void`; gate `std.posix.*` usage with `if (builtin.os.tag != .windows)`.
 - If you hit `unable to resolve inferred error set` (often from mutually-recursive `!void` fns), add an explicit error set like `std.mem.Allocator.Error!void`.

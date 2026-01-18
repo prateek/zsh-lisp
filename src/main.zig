@@ -3991,55 +3991,116 @@ fn lspCodeActionsAlloc(
     }
 
     for (diags) |diag| {
-        if (diag.kind != .suspicious_exec) continue;
+        switch (diag.kind) {
+            .suspicious_exec => {
+                const cmd_span = spanForSlice(&source_map, diag.symbol) orelse continue;
+                const span_start = base_offset + cmd_span.start;
+                const span_end = base_offset + cmd_span.end;
+                if (!selectionIntersects(request_start, request_end, span_start, span_end)) continue;
 
-        const cmd_span = spanForSlice(&source_map, diag.symbol) orelse continue;
-        const span_start = base_offset + cmd_span.start;
-        const span_end = base_offset + cmd_span.end;
-        if (!selectionIntersects(request_start, request_end, span_start, span_end)) continue;
+                var found_items: ?[]const zsh_lisp.lisp.Value = null;
+                for (forms.items) |form| {
+                    found_items = findExecCallForCommandToken(form, diag.symbol);
+                    if (found_items != null) break;
+                }
+                const items = found_items orelse continue;
+                if (items.len < 2) continue;
 
-        var found_items: ?[]const zsh_lisp.lisp.Value = null;
-        for (forms.items) |form| {
-            found_items = findExecCallForCommandToken(form, diag.symbol);
-            if (found_items != null) break;
-        }
-        const items = found_items orelse continue;
-        if (items.len < 2) continue;
+                const exec_sym = switch (items[0]) {
+                    .symbol => |s| s,
+                    else => continue,
+                };
+                const exec_span = spanForSlice(&source_map, exec_sym) orelse continue;
 
-        const exec_sym = switch (items[0]) {
-            .symbol => |s| s,
+                const has_options_map = switch (items[1]) {
+                    .map => true,
+                    else => false,
+                };
+
+                var insert_at: usize = base_offset + exec_span.end;
+                if (has_options_map) {
+                    const map_open = skipLispTrivia(parts.rest, exec_span.end);
+                    if (map_open >= parts.rest.len or parts.rest[map_open] != '{') continue;
+                    const map_close = findMatchingCloseBrace(parts.rest, map_open) orelse continue;
+                    insert_at = base_offset + map_close;
+                }
+
+                const insert_pos = lspPositionFromByteIndexUtf16(source, insert_at);
+                const title = if (has_options_map) "Add `:shell true` to `exec` options" else "Add `{:shell true}` to `exec`";
+                const new_text = if (has_options_map) " :shell true" else " {:shell true}";
+
+                const edits = blk: {
+                    const tmp = try allocator.alloc(LspTextEdit, 1);
+                    errdefer allocator.free(tmp);
+                    tmp[0] = .{
+                        .range = .{ .start = insert_pos, .end = insert_pos },
+                        .newText = new_text,
+                    };
+                    try owned_edits.append(tmp);
+                    break :blk tmp;
+                };
+
+                try actions.append(.{
+                    .title = title,
+                    .edit = .{ .uri = uri, .edits = edits },
+                });
+            },
+            .suspicious_pipe => {
+                const cmd_span = spanForSlice(&source_map, diag.symbol) orelse continue;
+                const span_start = base_offset + cmd_span.start;
+                const span_end = base_offset + cmd_span.end;
+                if (!selectionIntersects(request_start, request_end, span_start, span_end)) continue;
+                if (span_start >= source.len or span_end > source.len or span_end <= span_start) continue;
+
+                const token = source[span_start..span_end];
+                if (token.len < 2 or token[0] != '"' or token[token.len - 1] != '"') continue;
+
+                const inner = token[1 .. token.len - 1];
+                if (inner.len < 3) continue;
+                if (inner[0] == ' ' or inner[inner.len - 1] == ' ') continue;
+                if (std.mem.indexOf(u8, inner, "  ") != null) continue;
+
+                if (std.mem.indexOfAny(u8, inner, "\\\t\r\n") != null) continue;
+                if (std.mem.indexOfAny(u8, inner, "\"'|;&><") != null) continue;
+
+                const space_count = std.mem.count(u8, inner, " ");
+                if (space_count == 0) continue;
+
+                const edits = blk: {
+                    const tmp = try allocator.alloc(LspTextEdit, space_count);
+                    errdefer allocator.free(tmp);
+
+                    var edit_i: usize = 0;
+                    var i: usize = inner.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (inner[i] != ' ') continue;
+
+                        const start_byte = span_start + 1 + i;
+                        const start_pos = lspPositionFromByteIndexUtf16(source, start_byte);
+                        const end_pos = lspPositionFromByteIndexUtf16(source, start_byte + 1);
+
+                        tmp[edit_i] = .{
+                            .range = .{ .start = start_pos, .end = end_pos },
+                            .newText = "\" \"",
+                        };
+                        edit_i += 1;
+                    }
+                    if (edit_i != space_count) {
+                        allocator.free(tmp);
+                        continue;
+                    }
+
+                    try owned_edits.append(tmp);
+                    break :blk tmp;
+                };
+                try actions.append(.{
+                    .title = "Split `pipe` stage into argv",
+                    .edit = .{ .uri = uri, .edits = edits },
+                });
+            },
             else => continue,
-        };
-        const exec_span = spanForSlice(&source_map, exec_sym) orelse continue;
-
-        const has_options_map = switch (items[1]) {
-            .map => true,
-            else => false,
-        };
-
-        var insert_at: usize = base_offset + exec_span.end;
-        if (has_options_map) {
-            const map_open = skipLispTrivia(parts.rest, exec_span.end);
-            if (map_open >= parts.rest.len or parts.rest[map_open] != '{') continue;
-            const map_close = findMatchingCloseBrace(parts.rest, map_open) orelse continue;
-            insert_at = base_offset + map_close;
         }
-
-        const insert_pos = lspPositionFromByteIndexUtf16(source, insert_at);
-        const title = if (has_options_map) "Add `:shell true` to `exec` options" else "Add `{:shell true}` to `exec`";
-        const new_text = if (has_options_map) " :shell true" else " {:shell true}";
-
-        const edits = try allocator.alloc(LspTextEdit, 1);
-        edits[0] = .{
-            .range = .{ .start = insert_pos, .end = insert_pos },
-            .newText = new_text,
-        };
-        try owned_edits.append(edits);
-
-        try actions.append(.{
-            .title = title,
-            .edit = .{ .uri = uri, .edits = edits },
-        });
     }
 
     if (actions.items.len == 0) {
@@ -7262,6 +7323,83 @@ test "lspCodeActionsAlloc does not offer quickfix when exec already uses :shell 
 
     const uri = "file:///tmp/main.zl";
     const source = "(exec {:shell true} \"echo hello | sed 's/hello/world/'\")";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), result.actions.len);
+}
+
+fn applyTextEditsAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    edits: []const LspTextEdit,
+) std.mem.Allocator.Error![]u8 {
+    var current = try allocator.dupe(u8, source);
+    errdefer allocator.free(current);
+
+    for (edits) |edit| {
+        const start_byte = lspByteIndexFromPositionUtf16(current, edit.range.start) orelse unreachable;
+        const end_byte = lspByteIndexFromPositionUtf16(current, edit.range.end) orelse unreachable;
+
+        const next = try std.fmt.allocPrint(
+            allocator,
+            "{s}{s}{s}",
+            .{ current[0..start_byte], edit.newText, current[end_byte..] },
+        );
+        allocator.free(current);
+        current = next;
+    }
+
+    return current;
+}
+
+test "lspCodeActionsAlloc offers quickfix for suspicious pipe stage (split argv)" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(pipe [\"echo hello\"] [\"cat\"])";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.actions.len);
+    try std.testing.expectEqualStrings(uri, result.actions[0].edit.uri);
+
+    const fixed = try applyTextEditsAlloc(allocator, source, result.actions[0].edit.edits);
+    defer allocator.free(fixed);
+
+    try std.testing.expectEqualStrings("(pipe [\"echo\" \"hello\"] [\"cat\"])", fixed);
+}
+
+test "lspCodeActionsAlloc splits multi-arg suspicious pipe stage into argv" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(pipe [\"git -C /tmp status\"] [\"cat\"])";
+    const cursor = std.mem.indexOfPos(u8, source, 0, "git") orelse return error.TestExpectedEqual;
+    const pos = lspPositionFromByteIndexUtf16(source, cursor);
+
+    const result = try lspCodeActionsAlloc(allocator, uri, source, null, .{ .start = pos, .end = pos });
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.actions.len);
+
+    const fixed = try applyTextEditsAlloc(allocator, source, result.actions[0].edit.edits);
+    defer allocator.free(fixed);
+
+    try std.testing.expectEqualStrings("(pipe [\"git\" \"-C\" \"/tmp\" \"status\"] [\"cat\"])", fixed);
+}
+
+test "lspCodeActionsAlloc does not offer split-argv quickfix for pipe stage with shell metachars" {
+    const allocator = std.testing.allocator;
+
+    const uri = "file:///tmp/main.zl";
+    const source = "(pipe [\"echo hello | sed 's/hello/world/'\"] [\"cat\"])";
     const cursor = std.mem.indexOfPos(u8, source, 0, "echo") orelse return error.TestExpectedEqual;
     const pos = lspPositionFromByteIndexUtf16(source, cursor);
 

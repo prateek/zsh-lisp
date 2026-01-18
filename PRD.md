@@ -216,7 +216,7 @@ Must:
 - Status (prototype, 2026-01-18): `zsh-lisp check <file>` reuses the on-disk reader parse cache (`.zsh-lisp/cache/parse/`) for faster repeated runs.
 
 Should:
-- Status (prototype, 2026-01-18): LSP supports `textDocument/codeAction` quick-fixes for some `check` diagnostics (starting with suspicious `exec` commandlines that are missing `:shell true`).
+- Status (prototype, 2026-01-18): LSP supports `textDocument/codeAction` quick-fixes for some `check` diagnostics (suspicious `exec` missing `:shell true`, and suspicious `pipe` stages by splitting commandlines into argv).
 - Status (prototype, 2026-01-18): `zsh-lisp check` supports rule packs for CI vs local dev: `--ci` (default; warnings are errors) and `--dev` (warnings are non-fatal).
 
 ### 8.6 Compiler / JIT (world-class)

@@ -118,3 +118,4 @@
 2026-01-18 19:32 Add Zig property test for printer/reader roundtrips over randomly-generated core values
 2026-01-18 19:54 Add Zig fuzz-style test that feeds random bytes into the reader (ensure it fails safely without crashing/leaking)
 2026-01-18 20:14 Add `.tool-versions` pinning Zig `0.15.2` for reproducible local builds
+2026-01-18 20:34 Add LSP codeAction quick-fix for suspicious `pipe` stages (split commandlines into argv) + tests
