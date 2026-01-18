@@ -211,7 +211,7 @@ Must:
 
 Should:
 - Status (prototype, 2026-01-18): LSP supports `textDocument/codeAction` quick-fixes for some `check` diagnostics (starting with suspicious `exec` commandlines that are missing `:shell true`).
-- Rule packs for CI vs local dev.
+- Status (prototype, 2026-01-18): `zsh-lisp check` supports rule packs for CI vs local dev: `--ci` (default; warnings are errors) and `--dev` (warnings are non-fatal).
 
 ### 8.6 Compiler / JIT (world-class)
 

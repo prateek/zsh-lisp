@@ -10,7 +10,7 @@ const help =
     \\Usage:
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmd> [args...]
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
-    \\  zsh-lisp check <file>
+    \\  zsh-lisp check [--ci | --dev] <file>
     \\  zsh-lisp fmt [<file>]
     \\  zsh-lisp run <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
@@ -924,13 +924,59 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    if (args_z.len != 3) {
-        writeHelp(std.fs.File.stderr()) catch {};
-        return 2;
+    return runCheckWithIo(allocator, args_z, stderr);
+}
+
+const CheckSeverity = enum {
+    @"error",
+    warning,
+};
+
+fn checkSeverityForDiagnosticKind(kind: zsh_lisp.lisp.DiagnosticKind) CheckSeverity {
+    return switch (kind) {
+        .unbound_symbol => .@"error",
+        .unused_local => .warning,
+        .unreachable_form => .warning,
+        .suspicious_exec => .@"error",
+        .suspicious_exec_arg => .@"error",
+        .suspicious_pipe => .@"error",
+        .suspicious_pipe_arg => .@"error",
+        .unsafe_shell_exec => .@"error",
+        .unchecked_exit => .warning,
+    };
+}
+
+fn runCheckWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stderr: *std.io.Writer) u8 {
+    var warnings_as_errors = true;
+    var path: ?[]const u8 = null;
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+
+        if (std.mem.eql(u8, arg, "--ci")) {
+            warnings_as_errors = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--dev")) {
+            warnings_as_errors = false;
+            i += 1;
+            continue;
+        }
+
+        if (path == null) {
+            path = arg;
+            i += 1;
+            continue;
+        }
+
+        return usageError();
     }
 
-    const path = argSlice(args_z[2]);
-    const abs_path = std.fs.cwd().realpathAlloc(allocator, path) catch |err| switch (err) {
+    const path_slice = path orelse return usageError();
+
+    const abs_path = std.fs.cwd().realpathAlloc(allocator, path_slice) catch |err| switch (err) {
         error.OutOfMemory => {
             writeReplError(stderr, err);
             return 1;
@@ -939,9 +985,9 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer if (abs_path) |buf| allocator.free(buf);
 
-    const cache_key = abs_path orelse path;
+    const cache_key = abs_path orelse path_slice;
 
-    const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
+    const source = std.fs.cwd().readFileAlloc(allocator, path_slice, 16 * 1024 * 1024) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -951,7 +997,7 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
     const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
-        .source_path = path,
+        .source_path = path_slice,
         .source = source,
         .base_offset = base_offset,
         .source_map = null,
@@ -984,10 +1030,33 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     if (diags.len == 0) return 0;
 
+    var error_count: usize = 0;
+    var warning_count: usize = 0;
+
     for (diags) |diag| {
-        writeCheckDiagnostic(stderr, path, source, base_offset, &parsed.source_map, diag) catch {};
+        const severity = checkSeverityForDiagnosticKind(diag.kind);
+        switch (severity) {
+            .@"error" => error_count += 1,
+            .warning => warning_count += 1,
+        }
+        writeCheckDiagnostic(stderr, path_slice, source, base_offset, &parsed.source_map, diag, severity) catch {};
     }
-    stderr.print("FAIL {d} issue(s)\n", .{diags.len}) catch {};
+
+    const fail_count: usize = error_count + (if (warnings_as_errors) warning_count else 0);
+    if (fail_count == 0) {
+        stderr.print("OK {d} error(s), {d} warning(s)\n", .{ error_count, warning_count }) catch {};
+        stderr.flush() catch {};
+        return 0;
+    }
+
+    if (warnings_as_errors and error_count == 0 and warning_count > 0) {
+        stderr.print(
+            "FAIL {d} error(s), {d} warning(s) (warnings treated as errors; use `zsh-lisp check --dev` to ignore warnings)\n",
+            .{ error_count, warning_count },
+        ) catch {};
+    } else {
+        stderr.print("FAIL {d} error(s), {d} warning(s)\n", .{ error_count, warning_count }) catch {};
+    }
     stderr.flush() catch {};
     return 1;
 }
@@ -1021,31 +1090,40 @@ fn writeCheckDiagnostic(
     base_offset: usize,
     source_map: *const zsh_lisp.lisp.SourceMap,
     diag: zsh_lisp.lisp.Diagnostic,
+    severity: CheckSeverity,
 ) anyerror!void {
+    const severity_text = switch (severity) {
+        .@"error" => "Error",
+        .warning => "Warning",
+    };
+
     if (spanForSlice(source_map, diag.symbol)) |token_span| {
         const loc = checkLineColumnFromByteIndex(source, base_offset + token_span.start);
         try stderr.print("{s}:{d}:{d}: ", .{ path, loc.line, loc.column });
     }
 
     switch (diag.kind) {
-        .unbound_symbol => try stderr.print("Error: Unbound symbol: {s}\n", .{diag.symbol}),
-        .unused_local => try stderr.print("Error: Unused local: {s}\n", .{diag.symbol}),
-        .unreachable_form => try stderr.print("Error: Unreachable form: {s}\n", .{diag.symbol}),
-        .suspicious_exec => try stderr.print("Error: Suspicious exec commandline (missing :shell true?): {s}\n", .{diag.symbol}),
+        .unbound_symbol => try stderr.print("{s}: Unbound symbol: {s}\n", .{ severity_text, diag.symbol }),
+        .unused_local => try stderr.print("{s}: Unused local: {s}\n", .{ severity_text, diag.symbol }),
+        .unreachable_form => try stderr.print("{s}: Unreachable form: {s}\n", .{ severity_text, diag.symbol }),
+        .suspicious_exec => try stderr.print(
+            "{s}: Suspicious exec commandline (missing :shell true?): {s}\n",
+            .{ severity_text, diag.symbol },
+        ),
         .suspicious_exec_arg => try stderr.print(
-            "Error: Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}\n",
-            .{diag.symbol},
+            "{s}: Suspicious exec argv argument (globs/tilde won't expand without :shell true): {s}\n",
+            .{ severity_text, diag.symbol },
         ),
         .suspicious_pipe => try stderr.print(
-            "Error: Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}\n",
-            .{diag.symbol},
+            "{s}: Suspicious pipe stage commandline (pipe stages are argv; split args or use exec with :shell true): {s}\n",
+            .{ severity_text, diag.symbol },
         ),
         .suspicious_pipe_arg => try stderr.print(
-            "Error: Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}\n",
-            .{diag.symbol},
+            "{s}: Suspicious pipe argv argument (globs/tilde won't expand in pipe stages): {s}\n",
+            .{ severity_text, diag.symbol },
         ),
-        .unsafe_shell_exec => try stderr.print("Error: Unsafe :shell exec command (non-literal string): {s}\n", .{diag.symbol}),
-        .unchecked_exit => try stderr.writeAll("Error: Exit checks disabled (:check false)\n"),
+        .unsafe_shell_exec => try stderr.print("{s}: Unsafe :shell exec command (non-literal string): {s}\n", .{ severity_text, diag.symbol }),
+        .unchecked_exit => try stderr.print("{s}: Exit checks disabled (:check false)\n", .{severity_text}),
     }
 }
 
@@ -6635,6 +6713,89 @@ test "formatSource refuses to format sources with comments" {
     try std.testing.expectEqualStrings("", out.items);
 }
 
+test "check rule packs control warnings-as-errors" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "(let* [x 1] 2)\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "check");
+    defer allocator.free(arg1_z);
+    const dev_z = try allocator.dupeZ(u8, "--dev");
+    defer allocator.free(dev_z);
+    const ci_z = try allocator.dupeZ(u8, "--ci");
+    defer allocator.free(ci_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    {
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z };
+        const code = runCheckWithIo(allocator, args_z[0..], &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 1), code);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Warning: Unused local: x") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "FAIL ") != null);
+    }
+
+    {
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const args_z = [_][:0]u8{ arg0_z, arg1_z, dev_z, path_z };
+        const code = runCheckWithIo(allocator, args_z[0..], &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Warning: Unused local: x") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "OK ") != null);
+    }
+
+    {
+        var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+        defer stderr_alloc.deinit();
+
+        const args_z = [_][:0]u8{ arg0_z, arg1_z, ci_z, path_z };
+        const code = runCheckWithIo(allocator, args_z[0..], &stderr_alloc.writer);
+        try std.testing.expectEqual(@as(u8, 1), code);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Warning: Unused local: x") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "FAIL ") != null);
+    }
+}
+
+test "check fails on errors even with --dev" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "(do y)\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "check");
+    defer allocator.free(arg1_z);
+    const dev_z = try allocator.dupeZ(u8, "--dev");
+    defer allocator.free(dev_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, dev_z, path_z };
+    const code = runCheckWithIo(allocator, args_z[0..], &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Error: Unbound symbol: y") != null);
+}
+
 test "writeCheckDiagnostic prefixes path:line:col when span exists" {
     const allocator = std.testing.allocator;
 
@@ -6655,7 +6816,7 @@ test "writeCheckDiagnostic prefixes path:line:col when span exists" {
     var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
 
-    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0]);
+    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0], .@"error");
     try std.testing.expectEqualStrings("tmp.zl:1:2: Error: Unbound symbol: foo\n", out.items);
 }
 
@@ -6683,7 +6844,7 @@ test "writeCheckDiagnostic accounts for shebang base offset" {
     var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
 
-    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0]);
+    try writeCheckDiagnostic(out.writer(), "tmp.zl", source, base_offset, &parsed.source_map, diags[0], .@"error");
     try std.testing.expectEqualStrings("tmp.zl:2:2: Error: Unbound symbol: foo\n", out.items);
 }
 
