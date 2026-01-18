@@ -2701,6 +2701,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.";
     if (std.mem.eql(u8, name, "load")) return "`load` — evaluate a file.";
     if (std.mem.eql(u8, name, "require")) return "`require` — load a file once (by canonical path).";
+    if (std.mem.eql(u8, name, "with-exec-stub")) return "`with-exec-stub` — temporarily stub `exec` results during tests.";
     if (std.mem.eql(u8, name, "with-exec")) return "`with-exec` — scope default exec options for nested `exec`/`pipe` (e.g. `:cwd`, `:env`, `:trace`).";
     if (std.mem.eql(u8, name, "def!")) return "`def!` — define a var in the current namespace.";
     if (std.mem.eql(u8, name, "let*")) return "`let*` — bind locals.";
@@ -3152,6 +3153,7 @@ fn addStaticCompletionCandidates(
         "ns",
         "load",
         "require",
+        "with-exec-stub",
         "with-exec",
         "def!",
         "let*",
@@ -5492,6 +5494,14 @@ test "lspHoverAtCursorAlloc returns static docs for builtins and keywords" {
     }
 
     {
+        const source = "(with-exec-stub {} 1)";
+        const cursor = std.mem.indexOfPos(u8, source, 0, "with-exec-stub") orelse return error.TestExpectedEqual;
+        const result = try lspHoverAtCursorAlloc(allocator, source, cursor + 1) orelse return error.TestExpectedEqual;
+        defer if (result.owned_markdown) |buf| allocator.free(buf);
+        try std.testing.expect(std.mem.indexOf(u8, result.hover.contents.value, "`with-exec-stub`") != null);
+    }
+
+    {
         const source = "(exec {:cwd \"/tmp\"} \"echo\" \"hi\")";
         const cursor = std.mem.indexOfPos(u8, source, 0, ":cwd") orelse return error.TestExpectedEqual;
         const result = try lspHoverAtCursorAlloc(allocator, source, cursor + 1) orelse return error.TestExpectedEqual;
@@ -5563,6 +5573,7 @@ test "collectCompletionCandidatesFromValue finds definitions and locals" {
     }
 
     try addStaticCompletionCandidates(allocator, &candidates);
+    try std.testing.expect(candidates.contains("with-exec-stub"));
 
     var current_ns: ?[]const u8 = null;
     for (forms) |form| try collectCompletionCandidatesFromValue(allocator, &candidates, &owned_names, &current_ns, form);

@@ -1098,6 +1098,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "with-exec") or
         isSymbol(value, "def!") or
         isSymbol(value, "deftest") or
+        isSymbol(value, "use-fixtures") or
         isSymbol(value, "snapshot") or
         isSymbol(value, "defmacro!") or
         isSymbol(value, "let*") or
