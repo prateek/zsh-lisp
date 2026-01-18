@@ -51,7 +51,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Snapshot tests: use `(snapshot :key <expr>)`; update snapshot files with `zig build run -- test <file> --update-snapshots` (writes `__snapshots__/*.snap.zl`).
 - Language: `def!` inside `fn*` defines in the call env (won’t mutate an outer/global var); use `set!` to update an existing binding.
 - Formatter prints to stdout; for in-place formatting: `zsh-lisp fmt <file> > <file>.tmp && mv <file>.tmp <file>` (don’t redirect to the same file).
-- Formatter currently refuses to format sources containing `;` comments (to avoid dropping them).
+- Formatter does not preserve `;` comments; it refuses by default, but `zsh-lisp fmt --drop-comments` formats while dropping comments.
 - Zig unit tests: use `zig build test` (direct `zig test src/lisp/*.zig` fails on Zig 0.15+ due to imports outside the module path, e.g. `src/lisp/errors.zig` importing `../shebang.zig`).
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig 0.15 treats unused function parameters as an error; remove them or rename to `_`.

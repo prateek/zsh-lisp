@@ -11,7 +11,7 @@ const help =
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmd> [args...]
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check [--ci | --dev] <file>
-    \\  zsh-lisp fmt [<file>]
+    \\  zsh-lisp fmt [--drop-comments] [<file>]
     \\  zsh-lisp run <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
@@ -40,7 +40,7 @@ const help =
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
-    \\  - Note: `fmt` currently refuses to format sources containing `;` comments (to avoid dropping them).
+    \\  - Note: `fmt` refuses to format sources containing `;` comments unless `--drop-comments` is set (drops comments).
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
@@ -385,12 +385,21 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     const max_bytes = 16 * 1024 * 1024;
 
-    const source = switch (args_z.len) {
-        2 => std.fs.File.stdin().readToEndAlloc(allocator, max_bytes) catch |err| {
+    var drop_comments = false;
+
+    var arg_idx: usize = 2;
+    if (arg_idx < args_z.len and std.mem.eql(u8, argSlice(args_z[arg_idx]), "--drop-comments")) {
+        drop_comments = true;
+        arg_idx += 1;
+    }
+
+    const remaining = args_z.len - arg_idx;
+    const source = switch (remaining) {
+        0 => std.fs.File.stdin().readToEndAlloc(allocator, max_bytes) catch |err| {
             writeReplError(stderr, err);
             return 1;
         },
-        3 => std.fs.cwd().readFileAlloc(allocator, argSlice(args_z[2]), max_bytes) catch |err| {
+        1 => std.fs.cwd().readFileAlloc(allocator, argSlice(args_z[arg_idx]), max_bytes) catch |err| {
             writeReplError(stderr, err);
             return 1;
         },
@@ -401,7 +410,7 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
-    const source_path: ?[]const u8 = if (args_z.len == 3) argSlice(args_z[2]) else null;
+    const source_path: ?[]const u8 = if (remaining == 1) argSlice(args_z[arg_idx]) else null;
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
@@ -413,9 +422,9 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
 
-    formatSource(allocator, source, stdout) catch |err| {
+    formatSourceWithOptions(allocator, source, stdout, .{ .drop_comments = drop_comments }) catch |err| {
         if (err == error.CommentsNotSupported) {
-            stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them.\n") catch {};
+            stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
             stderr.flush() catch {};
             return 1;
         }
@@ -5428,7 +5437,15 @@ fn runCachedProgram(
     }
 }
 
+const FormatSourceOptions = struct {
+    drop_comments: bool = false,
+};
+
 fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytype) anyerror!void {
+    return formatSourceWithOptions(allocator, source, stdout, .{});
+}
+
+fn formatSourceWithOptions(allocator: std.mem.Allocator, source: []const u8, stdout: anytype, options: FormatSourceOptions) anyerror!void {
     const parts = shebang.splitShebang(source);
 
     const parsed = try zsh_lisp.lisp.readAllWithMeta(allocator, parts.rest);
@@ -5437,7 +5454,7 @@ fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytyp
         allocator.free(parsed.forms);
     }
 
-    if (parsed.saw_comment) return error.CommentsNotSupported;
+    if (parsed.saw_comment and !options.drop_comments) return error.CommentsNotSupported;
 
     if (parts.line) |line| {
         try stdout.writeAll(line);
@@ -6786,6 +6803,17 @@ test "formatSource refuses to format sources with comments" {
     const source = "(+ 1 2) ; keep this\n";
     try std.testing.expectError(error.CommentsNotSupported, formatSource(allocator, source, out.writer()));
     try std.testing.expectEqualStrings("", out.items);
+}
+
+test "formatSourceWithOptions can drop comments" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const source = "( + 1 2 ) ; keep this\n(+ 3 4)\n";
+    try formatSourceWithOptions(allocator, source, out.writer(), .{ .drop_comments = true });
+    try std.testing.expectEqualStrings("(+ 1 2)\n(+ 3 4)\n", out.items);
 }
 
 test "check rule packs control warnings-as-errors" {

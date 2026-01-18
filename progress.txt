@@ -112,3 +112,4 @@
 2026-01-18 17:11 Add `zsh-lisp check` rule packs (`--ci`/`--dev`) to control warnings-as-errors + tests
 2026-01-18 17:39 Add structured stack trace frames to REPL `*e*` (`:trace` vector) + tests
 2026-01-18 18:10 Add `json/parse` and `json/stringify` core builtins for JSON parsing/serialization + tests + check/LSP wiring
+2026-01-18 18:29 Add `zsh-lisp fmt --drop-comments` to optionally format sources containing `;` comments (drops comments) + tests
