@@ -27,8 +27,10 @@ const max_context_frames = 8;
 const TraceFrame = struct {
     label: ShortString = .{},
     path: ShortString = .{},
+    path_truncated: bool = false,
     line: usize = 0,
     column: usize = 0,
+    byte_index: usize = std.math.maxInt(usize),
 };
 
 pub const TraceSite = struct {
@@ -124,6 +126,13 @@ pub fn currentTraceSite() ?TraceSite {
     if (trace_stack.len == 0) return null;
     const frame = &trace_stack.frames[trace_stack.len - 1];
 
+    if ((frame.line == 0 or frame.column == 0) and frame.path.len != 0 and !frame.path_truncated and frame.byte_index != std.math.maxInt(usize)) {
+        if (lineColumnFromFileByteIndexBestEffort(frame.path.slice(), frame.byte_index)) |loc| {
+            frame.line = loc.line;
+            frame.column = loc.column;
+        }
+    }
+
     var site: TraceSite = .{};
     const label = frame.label.slice();
     if (label.len != 0) site.label = label;
@@ -176,13 +185,19 @@ pub fn pushTraceFrame(label: []const u8, token_for_span: ?[]const u8) bool {
     frame.* = .{};
     frame.label.set(label);
 
-    if (active_source_context.source_path) |path| frame.path.set(path);
+    if (active_source_context.source_path) |path| {
+        frame.path.set(path);
+        frame.path_truncated = path.len > frame.path.buf.len;
+    }
 
     if (token_for_span) |token| {
         if (active_source_context.source_map) |source_map| {
             if (source_map.get(.{ .ptr = @intFromPtr(token.ptr), .len = token.len })) |span| {
+                const idx = active_source_context.base_offset + span.start;
+                frame.byte_index = idx;
+
                 if (active_source_context.source) |source| {
-                    const loc = lineColumnFromByteIndex(source, active_source_context.base_offset + span.start);
+                    const loc = lineColumnFromByteIndex(source, idx);
                     frame.line = loc.line;
                     frame.column = loc.column;
                 }
@@ -389,13 +404,21 @@ pub fn writeError(writer: anytype, err: anytype) !void {
             const frame = last_context.trace.frames[idx];
             const label = frame.label.slice();
             const has_path = frame.path.len > 0;
-            const has_loc = frame.line != 0 and frame.column != 0;
+            var line = frame.line;
+            var column = frame.column;
+            if ((line == 0 or column == 0) and has_path and !frame.path_truncated and frame.byte_index != std.math.maxInt(usize)) {
+                if (lineColumnFromFileByteIndexBestEffort(frame.path.slice(), frame.byte_index)) |loc| {
+                    line = loc.line;
+                    column = loc.column;
+                }
+            }
+            const has_loc = line != 0 and column != 0;
             if (label.len == 0) continue;
 
             if (has_path and has_loc) {
-                try writer.print("  at {s} ({s}:{d}:{d})\n", .{ label, frame.path.slice(), frame.line, frame.column });
+                try writer.print("  at {s} ({s}:{d}:{d})\n", .{ label, frame.path.slice(), line, column });
             } else if (has_loc) {
-                try writer.print("  at {s} (line {d}, column {d})\n", .{ label, frame.line, frame.column });
+                try writer.print("  at {s} (line {d}, column {d})\n", .{ label, line, column });
             } else {
                 try writer.print("  at {s}\n", .{label});
             }
@@ -438,6 +461,36 @@ fn lineColumnFromByteIndex(text: []const u8, byte_index: usize) LineColumn {
             continue;
         }
         column += 1;
+    }
+
+    return .{ .line = line, .column = column };
+}
+
+fn lineColumnFromFileByteIndexBestEffort(path: []const u8, byte_index: usize) ?LineColumn {
+    var file = std.fs.cwd().openFile(path, .{}) catch return null;
+    defer file.close();
+
+    var buf: [4096]u8 = undefined;
+    var remaining: usize = byte_index;
+
+    var line: usize = 1;
+    var column: usize = 1;
+
+    while (remaining > 0) {
+        const to_read = @min(remaining, buf.len);
+        const n = file.read(buf[0..to_read]) catch return null;
+        if (n == 0) break;
+
+        for (buf[0..n]) |ch| {
+            if (ch == '\n') {
+                line += 1;
+                column = 1;
+                continue;
+            }
+            column += 1;
+        }
+
+        remaining -= n;
     }
 
     return .{ .line = line, .column = column };
@@ -674,6 +727,44 @@ test "writeError includes parse error location" {
     }
 
     try std.testing.expect(false);
+}
+
+test "writeError computes stack trace locations without in-memory source" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "abc\nfoo\n" });
+
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const token = try allocator.dupe(u8, "foo");
+    defer allocator.free(token);
+
+    var source_map: SourceMap = .empty;
+    defer source_map.deinit(allocator);
+    try source_map.put(allocator, .{ .ptr = @intFromPtr(token.ptr), .len = token.len }, .{ .start = 4, .end = 7 });
+
+    clearContext();
+    const prev_ctx = setSourceContext(.{
+        .source_path = path,
+        .source = null,
+        .base_offset = 0,
+        .source_map = &source_map,
+    });
+    defer _ = setSourceContext(prev_ctx);
+
+    _ = pushTraceFrame("foo", token);
+    const err = failUnboundSymbol("x");
+    captureTraceIfEmpty();
+
+    var out = std.io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    try writeError(&out.writer, err);
+
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), ":2:1") != null);
 }
 
 test "writeError parse error location accounts for shebang base_offset" {

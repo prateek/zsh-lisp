@@ -8,12 +8,24 @@ const Span = reader.Span;
 const SourceMap = reader.SourceMap;
 
 const cache_magic = "ZLPC";
-const cache_version: u32 = 1;
+const cache_version: u32 = 2;
 const max_cache_bytes = 64 * 1024 * 1024;
 
 const DecodeError = std.mem.Allocator.Error || error{
     InvalidCache,
     UnexpectedEof,
+};
+
+pub const CacheMeta = struct {
+    source_len: u64,
+    source_mtime: i64,
+    base_offset: u32,
+};
+
+pub const ReadCachedFileResult = struct {
+    forms: []Value,
+    source_map: SourceMap,
+    base_offset: usize,
 };
 
 const WireTag = enum(u8) {
@@ -35,6 +47,7 @@ pub fn readAllWithSourceMapCached(
     cache_root: std.fs.Dir,
     cache_key_path: ?[]const u8,
     input: []const u8,
+    cache_meta: ?CacheMeta,
     cache_hit_out: ?*bool,
 ) reader.ReadError!reader.ReadAllWithSourceMapResult {
     if (cache_hit_out) |out| out.* = false;
@@ -51,6 +64,15 @@ pub fn readAllWithSourceMapCached(
 
     if (readCacheAlloc(allocator, cache_dir, cache_name, source_hash) catch null) |cached| {
         if (cache_hit_out) |out| out.* = true;
+        if (cache_meta) |meta| {
+            if (cached.meta.source_len != meta.source_len or cached.meta.source_mtime != meta.source_mtime or cached.meta.base_offset != meta.base_offset) {
+                const parsed: reader.ReadAllWithSourceMapResult = .{
+                    .forms = cached.forms,
+                    .source_map = cached.source_map,
+                };
+                writeCache(cache_dir, cache_name, source_hash, meta, &parsed) catch {};
+            }
+        }
         return .{ .forms = cached.forms, .source_map = cached.source_map };
     }
 
@@ -61,8 +83,41 @@ pub fn readAllWithSourceMapCached(
         parsed.source_map.deinit(allocator);
     }
 
-    writeCache(cache_dir, cache_name, source_hash, &parsed) catch {};
+    const meta: CacheMeta = cache_meta orelse .{
+        .source_len = input.len,
+        .source_mtime = 0,
+        .base_offset = 0,
+    };
+    writeCache(cache_dir, cache_name, source_hash, meta, &parsed) catch {};
     return parsed;
+}
+
+pub fn readCacheForFileAlloc(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?ReadCachedFileResult {
+    if (cache_hit_out) |out| out.* = false;
+
+    const path_hash = blake3Hash(cache_key_path);
+
+    var cache_dir = openCacheDir(cache_root) catch return null;
+    defer cache_dir.close();
+
+    const cache_name = try cacheFileNameAlloc(allocator, path_hash);
+    defer allocator.free(cache_name);
+
+    const cached = try readCacheAllocByMetadata(allocator, cache_dir, cache_name, source_len, source_mtime) orelse return null;
+
+    if (cache_hit_out) |out| out.* = true;
+    return .{
+        .forms = cached.forms,
+        .source_map = cached.source_map,
+        .base_offset = @intCast(cached.meta.base_offset),
+    };
 }
 
 fn openCacheDir(cache_root: std.fs.Dir) !std.fs.Dir {
@@ -79,7 +134,38 @@ fn cacheFileNameAlloc(allocator: std.mem.Allocator, digest: [32]u8) std.mem.Allo
 const CacheContents = struct {
     forms: []Value,
     source_map: SourceMap,
+    meta: CacheMeta,
 };
+
+const DecodedForms = struct {
+    forms: []Value,
+    source_map: SourceMap,
+};
+
+fn decodeFormsAlloc(allocator: std.mem.Allocator, r: *BytesReader, forms_len: usize) std.mem.Allocator.Error!?DecodedForms {
+    var source_map: SourceMap = .empty;
+    errdefer source_map.deinit(allocator);
+
+    const forms = allocator.alloc(Value, forms_len) catch |err| {
+        source_map.deinit(allocator);
+        return err;
+    };
+    var i: usize = 0;
+    errdefer deinitValuesPrefix(allocator, forms, i);
+
+    while (i < forms_len) : (i += 1) {
+        forms[i] = readValueAlloc(allocator, r, &source_map) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                deinitValuesPrefix(allocator, forms, i);
+                source_map.deinit(allocator);
+                return null;
+            },
+        };
+    }
+
+    return .{ .forms = forms, .source_map = source_map };
+}
 
 fn readCacheAlloc(
     allocator: std.mem.Allocator,
@@ -109,37 +195,79 @@ fn readCacheAlloc(
     std.mem.copyForwards(u8, digest[0..], digest_bytes);
     if (!std.mem.eql(u8, digest[0..], expected_hash[0..])) return null;
 
+    const source_len = r.readIntLittle(u64) catch return null;
+    const source_mtime = r.readIntLittle(i64) catch return null;
+    const base_offset = r.readIntLittle(u32) catch return null;
+
     const forms_len_u32 = r.readIntLittle(u32) catch return null;
     const forms_len: usize = @intCast(forms_len_u32);
 
-    var source_map: SourceMap = .empty;
-    errdefer source_map.deinit(allocator);
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len) orelse return null;
 
-    const forms = allocator.alloc(Value, forms_len) catch |err| {
-        source_map.deinit(allocator);
-        return err;
+    return .{
+        .forms = decoded.forms,
+        .source_map = decoded.source_map,
+        .meta = .{
+            .source_len = source_len,
+            .source_mtime = source_mtime,
+            .base_offset = base_offset,
+        },
     };
-    var i: usize = 0;
-    errdefer deinitValuesPrefix(allocator, forms, i);
+}
 
-    while (i < forms_len) : (i += 1) {
-        forms[i] = readValueAlloc(allocator, &r, &source_map) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                deinitValuesPrefix(allocator, forms, i);
-                source_map.deinit(allocator);
-                return null;
-            },
-        };
-    }
+fn readCacheAllocByMetadata(
+    allocator: std.mem.Allocator,
+    cache_dir: std.fs.Dir,
+    cache_name: []const u8,
+    expected_source_len: u64,
+    expected_source_mtime: i64,
+) std.mem.Allocator.Error!?CacheContents {
+    const file = cache_dir.openFile(cache_name, .{}) catch return null;
+    defer file.close();
 
-    return .{ .forms = forms, .source_map = source_map };
+    const bytes = file.readToEndAlloc(allocator, max_cache_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer allocator.free(bytes);
+
+    var r: BytesReader = .{ .bytes = bytes };
+
+    const magic = r.readBytes(cache_magic.len) catch return null;
+    if (!std.mem.eql(u8, magic, cache_magic)) return null;
+
+    const version = r.readIntLittle(u32) catch return null;
+    if (version != cache_version) return null;
+
+    _ = r.readBytes(32) catch return null;
+
+    const source_len = r.readIntLittle(u64) catch return null;
+    const source_mtime = r.readIntLittle(i64) catch return null;
+    const base_offset = r.readIntLittle(u32) catch return null;
+
+    if (source_len != expected_source_len or source_mtime != expected_source_mtime) return null;
+
+    const forms_len_u32 = r.readIntLittle(u32) catch return null;
+    const forms_len: usize = @intCast(forms_len_u32);
+
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len) orelse return null;
+
+    return .{
+        .forms = decoded.forms,
+        .source_map = decoded.source_map,
+        .meta = .{
+            .source_len = source_len,
+            .source_mtime = source_mtime,
+            .base_offset = base_offset,
+        },
+    };
 }
 
 fn writeCache(
     cache_dir: std.fs.Dir,
     cache_name: []const u8,
     digest: [32]u8,
+    meta: CacheMeta,
     parsed: *const reader.ReadAllWithSourceMapResult,
 ) !void {
     var nonce: [8]u8 = undefined;
@@ -159,6 +287,9 @@ fn writeCache(
     try w.writeAll(cache_magic);
     try writeIntLittle(w, u32, cache_version);
     try w.writeAll(digest[0..]);
+    try writeIntLittle(w, u64, meta.source_len);
+    try writeIntLittle(w, i64, meta.source_mtime);
+    try writeIntLittle(w, u32, meta.base_offset);
     try writeIntLittle(w, u32, @intCast(parsed.forms.len));
 
     for (parsed.forms) |form| {
@@ -377,7 +508,7 @@ test "readAllWithSourceMapCached writes and reads cache with spans" {
     const input = "(foo 1)\n(bar)";
 
     var hit = false;
-    var parsed1 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, &hit);
+    var parsed1 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, null, &hit);
     try std.testing.expect(!hit);
     defer {
         for (parsed1.forms) |*form| form.deinit(allocator);
@@ -386,7 +517,7 @@ test "readAllWithSourceMapCached writes and reads cache with spans" {
     }
 
     hit = false;
-    var parsed2 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, &hit);
+    var parsed2 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, null, &hit);
     try std.testing.expect(hit);
     defer {
         for (parsed2.forms) |*form| form.deinit(allocator);
@@ -407,4 +538,44 @@ test "readAllWithSourceMapCached writes and reads cache with spans" {
     try std.testing.expect(bar_span != null);
     try std.testing.expectEqual(@as(usize, 9), bar_span.?.start);
     try std.testing.expectEqual(@as(usize, 12), bar_span.?.end);
+}
+
+test "readAllWithSourceMapCached updates cache metadata on hash hit" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const input = "(foo 1)\n(bar)";
+
+    var parsed1 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, .{
+        .source_len = 123,
+        .source_mtime = 1,
+        .base_offset = 0,
+    }, null);
+    defer {
+        for (parsed1.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed1.forms);
+        parsed1.source_map.deinit(allocator);
+    }
+
+    var parsed2 = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, .{
+        .source_len = 456,
+        .source_mtime = 2,
+        .base_offset = 0,
+    }, null);
+    defer {
+        for (parsed2.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed2.forms);
+        parsed2.source_map.deinit(allocator);
+    }
+
+    var cached = try readCacheForFileAlloc(allocator, tmp.dir, "main.zl", 456, 2, null) orelse return error.TestExpectedCacheHit;
+    defer {
+        for (cached.forms) |*form| form.deinit(allocator);
+        allocator.free(cached.forms);
+        cached.source_map.deinit(allocator);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), cached.forms.len);
 }

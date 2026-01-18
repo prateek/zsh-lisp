@@ -288,6 +288,33 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
     try setLoadDirOwned(allocator, root, resolved_dir);
 
+    const stat = try std.fs.cwd().statFile(resolved_path);
+    const mtime: i64 = @intCast(stat.mtime);
+    if (try parse_cache.readCacheForFileAlloc(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null)) |cached_const| {
+        var cached = cached_const;
+        defer {
+            for (cached.forms) |*form| form.deinit(allocator);
+            allocator.free(cached.forms);
+            cached.source_map.deinit(allocator);
+        }
+
+        const prev_ctx = errors.setSourceContext(.{
+            .source_path = resolved_path,
+            .source = null,
+            .base_offset = cached.base_offset,
+            .source_map = &cached.source_map,
+        });
+        defer _ = errors.setSourceContext(prev_ctx);
+
+        var out = try evalForms(allocator, root, cached.forms);
+        errdefer out.deinit(allocator);
+
+        try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+        try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
+
+        return out;
+    }
+
     const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
     defer allocator.free(source);
 
@@ -302,7 +329,11 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     });
     defer _ = errors.setSourceContext(prev_parse_ctx);
 
-    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
+    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
+        .source_len = @intCast(source.len),
+        .source_mtime = mtime,
+        .base_offset = @intCast(base_offset),
+    }, null);
     defer parsed.source_map.deinit(allocator);
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,
@@ -383,6 +414,33 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     const resolved_dir = std.fs.path.dirname(resolved_path) orelse return error.InvalidPath;
     try setLoadDirOwned(allocator, root, resolved_dir);
 
+    const stat = try std.fs.cwd().statFile(resolved_path);
+    const mtime: i64 = @intCast(stat.mtime);
+    if (try parse_cache.readCacheForFileAlloc(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null)) |cached_const| {
+        var cached = cached_const;
+        defer {
+            for (cached.forms) |*form| form.deinit(allocator);
+            allocator.free(cached.forms);
+            cached.source_map.deinit(allocator);
+        }
+
+        const prev_ctx = errors.setSourceContext(.{
+            .source_path = resolved_path,
+            .source = null,
+            .base_offset = cached.base_offset,
+            .source_map = &cached.source_map,
+        });
+        defer _ = errors.setSourceContext(prev_ctx);
+
+        var out = try evalForms(allocator, root, cached.forms);
+        defer out.deinit(allocator);
+
+        try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+        try restoreLoadDirAfterLoad(allocator, root, had_prev_load_dir, &prev_load_dir);
+
+        return .nil;
+    }
+
     const source = try std.fs.cwd().readFileAlloc(allocator, resolved_path, max_load_bytes);
     defer allocator.free(source);
 
@@ -397,7 +455,11 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     });
     defer _ = errors.setSourceContext(prev_parse_ctx);
 
-    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
+    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
+        .source_len = @intCast(source.len),
+        .source_mtime = mtime,
+        .base_offset = @intCast(base_offset),
+    }, null);
     defer parsed.source_map.deinit(allocator);
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,

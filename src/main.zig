@@ -439,6 +439,37 @@ fn runScript(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     defer allocator.free(script_args);
     for (script_args, 0..) |*slot, idx| slot.* = argSlice(args_z[args_start + idx]);
 
+    var cache_key_path: ?[]u8 = null;
+    defer if (cache_key_path) |buf| allocator.free(buf);
+
+    var cache_key: []const u8 = path;
+    cache_key_path = std.fs.cwd().realpathAlloc(allocator, path) catch null;
+    if (cache_key_path) |abs| cache_key = abs;
+
+    const stat = std.fs.cwd().statFile(cache_key) catch null;
+    if (stat) |s| {
+        const mtime: i64 = @intCast(s.mtime);
+        const cached_opt = zsh_lisp.lisp.readCacheForFileAlloc(allocator, std.fs.cwd(), cache_key, s.size, mtime, null) catch |err| {
+            writeReplError(stderr, err);
+            return 1;
+        };
+        if (cached_opt) |cached_const| {
+            var cached = cached_const;
+            defer {
+                for (cached.forms) |*form| form.deinit(allocator);
+                allocator.free(cached.forms);
+                cached.source_map.deinit(allocator);
+            }
+
+            runCachedProgram(allocator, &cached, path, script_args, stdout) catch |err| {
+                writeReplError(stderr, err);
+                return 1;
+            };
+            stdout.flush() catch return 1;
+            return 0;
+        }
+    }
+
     const source = std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024) catch |err| {
         writeReplError(stderr, err);
         return 1;
@@ -814,7 +845,14 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
 
-    var parsed = zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, null) catch |err| {
+    const stat = std.fs.cwd().statFile(cache_key) catch null;
+    const mtime: i64 = if (stat) |s| @intCast(s.mtime) else 0;
+
+    var parsed = zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, .{
+        .source_len = @intCast(source.len),
+        .source_mtime = mtime,
+        .base_offset = @intCast(base_offset),
+    }, null) catch |err| {
         writeReplError(stderr, err);
         return 1;
     };
@@ -4717,7 +4755,15 @@ fn runProgram(
         if (cache_key_path) |abs| cache_key = abs;
     }
 
-    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, null);
+    const stat = if (cache_key) |key| std.fs.cwd().statFile(key) catch null else null;
+    const mtime: i64 = if (stat) |s| @intCast(s.mtime) else 0;
+    const cache_meta: ?zsh_lisp.lisp.CacheMeta = if (stat != null) .{
+        .source_len = @intCast(source.len),
+        .source_mtime = mtime,
+        .base_offset = @intCast(base_offset),
+    } else null;
+
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, cache_meta, null);
     defer parsed.source_map.deinit(allocator);
 
     const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
@@ -4735,6 +4781,53 @@ fn runProgram(
     }
 
     for (forms) |form| {
+        var out = try zsh_lisp.lisp.eval(allocator, env, form);
+        defer out.deinit(allocator);
+
+        try zsh_lisp.lisp.writeValue(stdout, out);
+        try stdout.writeByte('\n');
+        try flushIfPossible(stdout);
+    }
+}
+
+fn runCachedProgram(
+    allocator: std.mem.Allocator,
+    cached: *zsh_lisp.lisp.ReadCachedFileResult,
+    source_path: ?[]const u8,
+    script_args: []const []const u8,
+    stdout: anytype,
+) anyerror!void {
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    if (source_path) |path| {
+        try zsh_lisp.lisp.setLoadDirFromPath(allocator, env, path);
+    }
+
+    if (script_args.len > 0) {
+        var args_value: zsh_lisp.lisp.Value = .{
+            .vector = try allocator.alloc(zsh_lisp.lisp.Value, script_args.len),
+        };
+        errdefer args_value.deinit(allocator);
+
+        for (args_value.vector) |*item| item.* = .nil;
+        for (script_args, 0..) |arg, idx| {
+            args_value.vector[idx] = .{ .string = try allocator.dupe(u8, arg) };
+        }
+
+        try env.setOwned("*args*", args_value);
+        args_value = .nil;
+    }
+
+    const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = source_path,
+        .source = null,
+        .base_offset = cached.base_offset,
+        .source_map = &cached.source_map,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
+
+    for (cached.forms) |form| {
         var out = try zsh_lisp.lisp.eval(allocator, env, form);
         defer out.deinit(allocator);
 

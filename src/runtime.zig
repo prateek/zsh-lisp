@@ -52,7 +52,14 @@ pub const Runtime = struct {
         });
         defer _ = errors.setSourceContext(prev_parse_ctx);
 
-        var parsed = try lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), source_path, parts.rest, null);
+        const stat = if (source_path) |path| std.fs.cwd().statFile(path) catch null else null;
+        const mtime: i64 = if (stat) |s| @intCast(s.mtime) else 0;
+
+        var parsed = try lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), source_path, parts.rest, .{
+            .source_len = @intCast(source.len),
+            .source_mtime = mtime,
+            .base_offset = @intCast(base_offset),
+        }, null);
         defer parsed.source_map.deinit(allocator);
 
         const prev_ctx = errors.setSourceContext(.{
@@ -78,6 +85,27 @@ pub const Runtime = struct {
         defer allocator.free(abs_path);
 
         try lisp.setLoadDirFromPath(allocator, self.env, abs_path);
+
+        const stat = try std.fs.cwd().statFile(abs_path);
+        const mtime: i64 = @intCast(stat.mtime);
+        if (try lisp.readCacheForFileAlloc(allocator, std.fs.cwd(), abs_path, stat.size, mtime, null)) |cached_const| {
+            var cached = cached_const;
+            defer {
+                for (cached.forms) |*form| form.deinit(allocator);
+                allocator.free(cached.forms);
+                cached.source_map.deinit(allocator);
+            }
+
+            const prev_ctx = errors.setSourceContext(.{
+                .source_path = abs_path,
+                .source = null,
+                .base_offset = cached.base_offset,
+                .source_map = &cached.source_map,
+            });
+            defer _ = errors.setSourceContext(prev_ctx);
+
+            return evalForms(allocator, self.env, cached.forms);
+        }
 
         const source = try std.fs.cwd().readFileAlloc(allocator, abs_path, max_source_bytes);
         defer allocator.free(source);
