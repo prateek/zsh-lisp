@@ -14,6 +14,7 @@ const help =
     \\  zsh-lisp fmt [--drop-comments] [--check | --write] [<file>]
     \\  zsh-lisp run [--trace] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
+    \\  zsh-lisp koans [<dir>]
     \\  zsh-lisp repl
     \\  zsh-lisp shell
     \\  zsh-lisp lsp
@@ -49,6 +50,7 @@ const help =
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
+    \\  - `koans` writes a `koans/` directory with small, guided exercises (default: `./koans`).
     \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
     \\  - `update` downloads a prebuilt binary from GitHub Releases and replaces the current executable in place by default (Windows: downloads `*.new.exe` and prints manual replacement instructions).
     \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` to enforce default budgets. Passing any `--max-*` budget flag disables defaults for unspecified budgets (budget flags require `--check`).
@@ -92,6 +94,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "test")) {
         return runTest(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "koans")) {
+        return runKoans(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "repl")) {
@@ -5359,6 +5365,11 @@ const init_ci_yml =
     \\
 ;
 
+const koans_readme = @embedFile("assets/koans/README.md");
+const koans_01_basics = @embedFile("assets/koans/01_basics.zl");
+const koans_02_collections = @embedFile("assets/koans/02_collections.zl");
+const koans_03_shell = @embedFile("assets/koans/03_shell.zl");
+
 fn runInit(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     _ = allocator;
 
@@ -5392,6 +5403,39 @@ fn runInit(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return 0;
 }
 
+fn runKoans(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    _ = allocator;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    const path = switch (args_z.len) {
+        2 => ".",
+        3 => argSlice(args_z[2]),
+        else => return usageError(),
+    };
+
+    var dir = openOrCreateDir(path) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+    defer dir.close();
+
+    initKoans(dir) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
+
+    stdout.print("Initialized zsh-lisp koans in {s}/koans\n", .{path}) catch return 1;
+    stdout.flush() catch return 1;
+    return 0;
+}
+
 fn openOrCreateDir(path: []const u8) !std.fs.Dir {
     const cwd = std.fs.cwd();
     return cwd.openDir(path, .{}) catch |err| switch (err) {
@@ -5401,6 +5445,23 @@ fn openOrCreateDir(path: []const u8) !std.fs.Dir {
         },
         else => return err,
     };
+}
+
+fn initKoans(dir: std.fs.Dir) !void {
+    try initKoansPreflight(dir);
+
+    try dir.makePath("koans");
+    var koans_dir = try dir.openDir("koans", .{ .no_follow = true });
+    defer koans_dir.close();
+
+    try writeFileExclusive(koans_dir, "README.md", koans_readme);
+    try writeFileExclusive(koans_dir, "01_basics.zl", koans_01_basics);
+    try writeFileExclusive(koans_dir, "02_collections.zl", koans_02_collections);
+    try writeFileExclusive(koans_dir, "03_shell.zl", koans_03_shell);
+}
+
+fn initKoansPreflight(dir: std.fs.Dir) !void {
+    try requirePathAbsent(dir, "koans");
 }
 
 fn initProject(dir: std.fs.Dir) !void {
@@ -8340,6 +8401,25 @@ test "initProject creates a minimal project scaffold" {
     try std.testing.expect(std.mem.indexOf(u8, tests_source, "(deftest") != null);
 
     try std.testing.expectError(error.InitTargetExists, initProject(tmp.dir));
+}
+
+test "initKoans creates a koans scaffold" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try initKoans(tmp.dir);
+
+    const readme = try tmp.dir.readFileAlloc(allocator, "koans/README.md", 1024 * 1024);
+    defer allocator.free(readme);
+    try std.testing.expect(std.mem.indexOf(u8, readme, "Koans are small") != null);
+
+    const basics = try tmp.dir.readFileAlloc(allocator, "koans/01_basics.zl", 1024 * 1024);
+    defer allocator.free(basics);
+    try std.testing.expect(std.mem.indexOf(u8, basics, "(deftest") != null);
+
+    try std.testing.expectError(error.InitTargetExists, initKoans(tmp.dir));
 }
 
 test "install copies the current executable to a bin dir" {

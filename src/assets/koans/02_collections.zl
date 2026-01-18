@@ -1,0 +1,14 @@
+(ns koans.collections)
+
+(deftest sequences
+  (let* [xs [1 2 3]]
+    (is (= 1 (first xs)))
+    (is (= (list 2 3) (rest xs)))))
+
+(deftest maps
+  (let* [m {:a 1 :b 2}
+         m2 (assoc m :c nil)]
+    (is (= 1 (get m :a)))
+    (is (= 3 (count m2)))
+    (is (= 3 (get m2 :c)))))
+

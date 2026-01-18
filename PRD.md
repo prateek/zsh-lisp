@@ -262,6 +262,7 @@ Should:
   - run the interpreter in the browser
   - embed in other systems as a sandboxable runtime
 - Koans/katas as a first-class learning path.
+- Status (prototype, 2026-01-18): Add `zsh-lisp koans` to scaffold a `koans/` directory with guided exercises.
 - Contribution path that’s welcoming and fast (templates, good issues, extension points).
 
 ### 8.8 Distribution & “uv-like” strategy

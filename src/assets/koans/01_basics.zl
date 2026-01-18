@@ -1,0 +1,15 @@
+(ns koans.basics)
+
+(deftest arithmetic
+  (let* [answer nil]
+    (is (= 42 answer))))
+
+(deftest conditionals
+  (let* [x nil
+         y (if x 1 2)]
+    (is (= 1 y))))
+
+(deftest functions
+  (let* [inc2 (fn* [n] nil)]
+    (is (= 5 (inc2 3)))))
+

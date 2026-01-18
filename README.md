@@ -51,6 +51,7 @@ Run a script (supports shebang `#!/usr/bin/env -S zsh-lisp run`):
 - LSP over stdio: `./zig-out/bin/zsh-lisp lsp`
 - Project deps: `./zig-out/bin/zsh-lisp deps` (reads `deps.zl`, writes `deps.lock.zl`)
 - Caches: `./zig-out/bin/zsh-lisp cache` / `./zig-out/bin/zsh-lisp cache clear --all`
+- Koans (learning exercises): `./zig-out/bin/zsh-lisp koans` (then `./zig-out/bin/zsh-lisp test koans/01_basics.zl`)
 
 ## Install / update
 

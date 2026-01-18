@@ -21,6 +21,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`
+- CLI scaffolds can embed templates with `@embedFile("assets/...")` under `src/` (see `src/assets/koans/`).
 - Shell-mode exec backend is selectable: `--shell-backend zsh|bash` (CLI) or `:shell-backend :zsh|:bash` with `:shell true` (Lisp).
 - Shell-mode exec enables `pipefail` by default (zsh: `zsh -f -o pipefail -c ...`; bash: `bash --noprofile --norc -o pipefail -c ...`), so pipeline exit reflects failures.
 - Shell-mode exec defaults to no startup files; use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).

@@ -1,0 +1,10 @@
+(ns koans.shell)
+
+(deftest exec_stdout
+  (let* [res (exec "/bin/echo" "hello")]
+    (is (= "hello\n" (get res :out)))))
+
+(deftest pipe_capture
+  (let* [res (pipe {:stdio :capture} ["/bin/echo" "hello"] ["sed" "s/hello/world/"])]
+    (is (= nil (get res :out)))))
+
