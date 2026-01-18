@@ -45,6 +45,14 @@ pub const Runtime = struct {
         const parts = shebang.splitShebang(source);
         const base_offset: usize = if (parts.line) |line| line.len else 0;
 
+        const prev_parse_ctx = errors.setSourceContext(.{
+            .source_path = source_path,
+            .source = source,
+            .base_offset = base_offset,
+            .source_map = null,
+        });
+        defer _ = errors.setSourceContext(prev_parse_ctx);
+
         var parsed = try lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), source_path, parts.rest, null);
         defer parsed.source_map.deinit(allocator);
 

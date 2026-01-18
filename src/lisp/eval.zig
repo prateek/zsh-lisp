@@ -288,6 +288,14 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
+    const prev_parse_ctx = errors.setSourceContext(.{
+        .source_path = resolved_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = errors.setSourceContext(prev_parse_ctx);
+
     var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
     defer parsed.source_map.deinit(allocator);
     const prev_ctx = errors.setSourceContext(.{
@@ -370,6 +378,14 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    const prev_parse_ctx = errors.setSourceContext(.{
+        .source_path = resolved_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = errors.setSourceContext(prev_parse_ctx);
 
     var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, null);
     defer parsed.source_map.deinit(allocator);
@@ -1243,7 +1259,18 @@ fn loadSnapshotMapAlloc(allocator: std.mem.Allocator, path: []const u8) anyerror
     };
     defer allocator.free(source);
 
-    const forms = try @import("reader.zig").readAll(allocator, source);
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    const prev_ctx = errors.setSourceContext(.{
+        .source_path = path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = errors.setSourceContext(prev_ctx);
+
+    const forms = try @import("reader.zig").readAll(allocator, parts.rest);
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

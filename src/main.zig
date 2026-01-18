@@ -393,6 +393,18 @@ fn runFmt(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     };
     defer allocator.free(source);
 
+    const source_path: ?[]const u8 = if (args_z.len == 3) argSlice(args_z[2]) else null;
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = source_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
+
     formatSource(allocator, source, stdout) catch |err| {
         writeReplError(stderr, err);
         return 1;
@@ -793,6 +805,14 @@ fn runCheck(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
+    const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
+
     var parsed = zsh_lisp.lisp.readAllWithSourceMapCached(allocator, std.fs.cwd(), cache_key, parts.rest, null) catch |err| {
         writeReplError(stderr, err);
         return 1;
@@ -948,6 +968,14 @@ fn runTestWithIo(
 
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = path_slice,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
 
     var parsed = zsh_lisp.lisp.readAllWithSourceMap(allocator, parts.rest) catch |err| {
         writeReplError(stderr, err);
@@ -2435,7 +2463,10 @@ const LspServer = struct {
         while (true) {
             const maybe_next = reader.readNext(self.allocator) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => break,
+                else => {
+                    zsh_lisp.lisp.clearReaderErrorContext();
+                    break;
+                },
             };
             const next = maybe_next orelse break;
             try forms.append(next);
@@ -3210,7 +3241,10 @@ fn lspHoverAtCursorAlloc(
     while (true) {
         const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break,
+            else => {
+                zsh_lisp.lisp.clearReaderErrorContext();
+                break;
+            },
         };
         const next = maybe_next orelse break;
         try forms.append(next);
@@ -3363,7 +3397,10 @@ fn lspPrepareRenameRangeAlloc(
     while (true) {
         const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break,
+            else => {
+                zsh_lisp.lisp.clearReaderErrorContext();
+                break;
+            },
         };
         const next = maybe_next orelse break;
         try forms.append(next);
@@ -3407,7 +3444,10 @@ fn lspRenameEditsAtCursorAlloc(
     while (true) {
         const maybe_next = reader.readNext(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break,
+            else => {
+                zsh_lisp.lisp.clearReaderErrorContext();
+                break;
+            },
         };
         const next = maybe_next orelse break;
         try forms.append(next);
@@ -4546,6 +4586,14 @@ fn runProgram(
     const parts = shebang.splitShebang(source);
     const base_offset: usize = if (parts.line) |line| line.len else 0;
 
+    const prev_parse_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+        .source_path = source_path,
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_parse_ctx);
+
     var cache_key_path: ?[]u8 = null;
     defer if (cache_key_path) |buf| allocator.free(buf);
 
@@ -5458,6 +5506,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
                     const form_start = reader.index;
                     const maybe_form = reader.readNext(allocator) catch |err| {
                         if (replReadNeedsMoreInput(err, reader.index, input)) {
+                            zsh_lisp.lisp.clearReaderErrorContext();
                             buffer_consumed += form_start;
                             replCompactBuffer(&buffer, &buffer_consumed);
                             break :process;

@@ -19,6 +19,7 @@ pub const valueToStringAlloc = @import("lisp/printer.zig").valueToStringAlloc;
 pub const writeError = @import("lisp/errors.zig").writeError;
 pub const ErrorSourceContext = @import("lisp/errors.zig").SourceContext;
 pub const setErrorSourceContext = @import("lisp/errors.zig").setSourceContext;
+pub const clearReaderErrorContext = @import("lisp/reader_diagnostics.zig").clearReaderErrorContext;
 pub const Diagnostic = @import("lisp/check.zig").Diagnostic;
 pub const DiagnosticKind = @import("lisp/check.zig").DiagnosticKind;
 pub const checkForms = @import("lisp/check.zig").checkForms;

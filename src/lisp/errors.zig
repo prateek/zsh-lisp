@@ -1,5 +1,7 @@
 const std = @import("std");
 const reader = @import("reader.zig");
+const reader_diagnostics = @import("reader_diagnostics.zig");
+const shebang = @import("../shebang.zig");
 
 const SourceMap = reader.SourceMap;
 
@@ -96,6 +98,13 @@ threadlocal var trace_stack: Trace = .{};
 pub fn setSourceContext(ctx: SourceContext) SourceContext {
     const prev = active_source_context;
     active_source_context = ctx;
+
+    const base_line_offset = baseLineOffsetForContext(ctx);
+    _ = reader_diagnostics.setSourceHint(.{
+        .path = ctx.source_path,
+        .base_line_offset = base_line_offset,
+    });
+
     return prev;
 }
 
@@ -290,9 +299,25 @@ pub fn writeError(writer: anytype, err: anytype) !void {
         } else if (last_context.trace.len > 0) {
             clearContext();
         }
+
+        const reader_ctx = reader_diagnostics.getReaderErrorContext();
+        if (reader_ctx.err) |ctx_err| {
+            if (ctx_err == err_any) reader_diagnostics.clearReaderErrorContext();
+        }
     }
 
     switch (err_any) {
+        error.EmptyInput => try writeReaderError(writer, "Empty input", err_any),
+        error.InvalidKeyword => try writeReaderError(writer, "Invalid keyword", err_any),
+        error.InvalidStringEscape => try writeReaderError(writer, "Invalid string escape", err_any),
+        error.MapMissingValue => try writeReaderError(writer, "Map missing value", err_any),
+        error.MismatchedCloseDelimiter => try writeReaderError(writer, "Mismatched close delimiter", err_any),
+        error.TrailingInput => try writeReaderError(writer, "Trailing input", err_any),
+        error.UnexpectedChar => try writeReaderError(writer, "Unexpected character", err_any),
+        error.UnexpectedCloseDelimiter => try writeReaderError(writer, "Unexpected close delimiter", err_any),
+        error.UnexpectedEof => try writeReaderError(writer, "Unexpected EOF", err_any),
+        error.UnterminatedDelimited => try writeReaderError(writer, "Unterminated delimiter", err_any),
+        error.UnterminatedString => try writeReaderError(writer, "Unterminated string", err_any),
         error.UnboundSymbol => {
             const symbol = switch (last_context.payload) {
                 .unbound_symbol => |value| value.slice(),
@@ -469,6 +494,32 @@ fn lineColumnFromByteIndex(text: []const u8, byte_index: usize) LineColumn {
     return .{ .line = line, .column = column };
 }
 
+fn baseLineOffsetForContext(ctx: SourceContext) usize {
+    const source = ctx.source orelse return 0;
+    const limit = @min(ctx.base_offset, source.len);
+    var count: usize = 0;
+    for (source[0..limit]) |ch| {
+        if (ch == '\n') count += 1;
+    }
+    return count;
+}
+
+fn writeReaderError(writer: anytype, message: []const u8, err_any: anyerror) !void {
+    const ctx = reader_diagnostics.getReaderErrorContext();
+    const matches = if (ctx.err) |ctx_err| ctx_err == err_any else false;
+    if (!matches or ctx.line == 0 or ctx.column == 0) {
+        try writer.print("Error: {s}\n", .{message});
+        return;
+    }
+
+    const path = ctx.path.buf[0..ctx.path.len];
+    if (path.len > 0) {
+        try writer.print("Error: {s} ({s}:{d}:{d})\n", .{ message, path, ctx.line, ctx.column });
+        return;
+    }
+    try writer.print("Error: {s} (line {d}, column {d})\n", .{ message, ctx.line, ctx.column });
+}
+
 test "writeError includes unbound symbol name" {
     const allocator = std.testing.allocator;
 
@@ -511,4 +562,56 @@ test "writeError includes stream max-output-bytes" {
     const err = failStdoutStreamTooLong(1024);
     try writeError(out.writer(), err);
     try std.testing.expectEqualStrings("Error: stdout exceeded max-output-bytes (1024)\n", out.items);
+}
+
+test "writeError includes parse error location" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const forms = reader.readAll(allocator, "\"abc") catch |err| {
+        try writeError(out.writer(), err);
+        try std.testing.expectEqualStrings("Error: Unterminated string (line 1, column 5)\n", out.items);
+        return;
+    };
+
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    try std.testing.expect(false);
+}
+
+test "writeError parse error location accounts for shebang base_offset" {
+    const allocator = std.testing.allocator;
+
+    const source = "#!/usr/bin/env zsh-lisp\n\"abc";
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    const prev_ctx = setSourceContext(.{
+        .source_path = "main.zl",
+        .source = source,
+        .base_offset = base_offset,
+        .source_map = null,
+    });
+    defer _ = setSourceContext(prev_ctx);
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const forms = reader.readAll(allocator, parts.rest) catch |err| {
+        try writeError(out.writer(), err);
+        try std.testing.expectEqualStrings("Error: Unterminated string (main.zl:2:5)\n", out.items);
+        return;
+    };
+
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    try std.testing.expect(false);
 }

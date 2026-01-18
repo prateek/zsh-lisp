@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const MapEntry = @import("value.zig").MapEntry;
+const reader_diagnostics = @import("reader_diagnostics.zig");
 
 pub const ReadError = std.mem.Allocator.Error || error{
     EmptyInput,
@@ -48,9 +49,14 @@ pub const Reader = struct {
     }
 
     pub fn readNext(self: *Reader, allocator: std.mem.Allocator) ReadError!?Value {
+        reader_diagnostics.clearReaderErrorContext();
         self.skipTrivia();
         if (self.eof()) return null;
-        return try self.readForm(allocator);
+        return self.readForm(allocator) catch |err| {
+            const loc = self.location();
+            reader_diagnostics.captureReaderError(err, loc.index, loc.line, loc.column);
+            return err;
+        };
     }
 
     fn eof(self: Reader) bool {
@@ -313,11 +319,16 @@ pub const Location = struct {
 
 pub fn readOne(allocator: std.mem.Allocator, input: []const u8) ReadError!Value {
     var reader = Reader.init(input);
-    var value = (try reader.readNext(allocator)) orelse return error.EmptyInput;
+    var value = (try reader.readNext(allocator)) orelse {
+        reader_diagnostics.captureReaderError(error.EmptyInput, 0, 1, 1);
+        return error.EmptyInput;
+    };
     errdefer value.deinit(allocator);
     if (try reader.readNext(allocator)) |extra| {
         var tmp = extra;
         tmp.deinit(allocator);
+        const loc = reader.location();
+        reader_diagnostics.captureReaderError(error.TrailingInput, loc.index, loc.line, loc.column);
         return error.TrailingInput;
     }
     return value;
