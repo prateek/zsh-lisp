@@ -15,6 +15,7 @@ const help =
     \\  zsh-lisp run <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp repl
+    \\  zsh-lisp shell
     \\  zsh-lisp lsp
     \\  zsh-lisp cache [--dir <dir>]
     \\  zsh-lisp cache clear [--dir <dir>] [--parse] [--deps] [--all]
@@ -35,6 +36,7 @@ const help =
     \\  - `repl` shortcut: `:sh <cmdline>` runs a shell commandline via `(exec {:shell true :stdio :inherit :check false} ...)`.
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
+    \\  - `shell` starts a shell-first interactive mode: run shell commandlines by default, and evaluate Lisp with `, <form>`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `fmt` prints formatted source to stdout.
@@ -89,6 +91,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "repl")) {
         return runRepl(allocator);
+    }
+
+    if (std.mem.eql(u8, subcommand, "shell")) {
+        return runShell(allocator);
     }
 
     if (std.mem.eql(u8, subcommand, "lsp")) {
@@ -5767,7 +5773,17 @@ fn readLineInteractive(
     return .{ .line = try line.toOwnedSlice() };
 }
 
+const InteractiveMode = enum { repl, shell };
+
 fn runRepl(allocator: std.mem.Allocator) u8 {
+    return runInteractive(allocator, .repl);
+}
+
+fn runShell(allocator: std.mem.Allocator) u8 {
+    return runInteractive(allocator, .shell);
+}
+
+fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
 
@@ -5786,7 +5802,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
 
     var raw_mode: ?TerminalRawMode = null;
     if (is_tty) raw_mode = TerminalRawMode.enable(stdin.handle) catch null;
-    defer if (raw_mode) |mode| mode.disable();
+    defer if (raw_mode) |term_mode| term_mode.disable();
 
     if (builtin.os.tag != .windows) {
         var old_sigint: ?std.posix.Sigaction = null;
@@ -5815,11 +5831,17 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     var buffer = std.array_list.Managed(u8).init(allocator);
     defer buffer.deinit();
     var buffer_consumed: usize = 0;
+    var lisp_history_prefix: ?[]const u8 = null;
 
     while (true) {
         const awaiting_more = buffer_consumed < buffer.items.len;
-        const prompt = if (awaiting_more) "...> " else "zsh-lisp> ";
-        if (raw_mode) |*mode| mode.enterInputMode();
+        const prompt = if (awaiting_more)
+            "...> "
+        else switch (mode) {
+            .repl => "zsh-lisp> ",
+            .shell => "zsh-lisp$ ",
+        };
+        if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
         const read_result: ReplLine = if (is_tty and raw_mode != null)
             (readLineInteractive(allocator, stdin.handle, stdout, prompt, &history) catch return 1)
@@ -5837,6 +5859,7 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
             .eof => break,
             .interrupt => {
                 replResetBuffer(&buffer, &buffer_consumed);
+                lisp_history_prefix = null;
                 continue;
             },
             .line => |line| line,
@@ -5871,13 +5894,40 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
 
                 history.add(trimmed_line_to_eval) catch {};
 
-                if (raw_mode) |*mode| mode.enterExecMode();
-                defer if (raw_mode) |*mode| mode.enterInputMode();
+                if (raw_mode) |*term_mode| term_mode.enterExecMode();
+                defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
                 replRunShellCommand(allocator, env, cmdline) catch |err| {
                     replRememberError(allocator, env, stderr, err);
                 };
                 continue;
+            }
+
+            if (mode == .shell) {
+                if (replLispCommand(trimmed_line_to_eval)) |lisp_source| {
+                    if (lisp_source.len == 0) {
+                        stdout.writeAll("Usage: , <form>\n") catch return 1;
+                        stdout.flush() catch return 1;
+                        continue;
+                    }
+
+                    lisp_history_prefix = ",";
+                    line_to_eval = lisp_source;
+                } else {
+                    const shell_cmdline = trimmed_line_to_eval;
+                    if (shell_cmdline.len == 0) continue;
+                    if (shell_cmdline[0] == '#') continue;
+
+                    history.add(shell_cmdline) catch {};
+
+                    if (raw_mode) |*term_mode| term_mode.enterExecMode();
+                    defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
+
+                    replRunShellCommand(allocator, env, shell_cmdline) catch |err| {
+                        replRememberError(allocator, env, stderr, err);
+                    };
+                    continue;
+                }
             }
         }
 
@@ -5885,8 +5935,8 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
         buffer.append('\n') catch return 1;
 
         {
-            if (raw_mode) |*mode| mode.enterExecMode();
-            defer if (raw_mode) |*mode| mode.enterInputMode();
+            if (raw_mode) |*term_mode| term_mode.enterExecMode();
+            defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
             process: {
                 const input = buffer.items[buffer_consumed..];
@@ -5914,12 +5964,14 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
 
                         replRememberError(allocator, env, stderr, err);
                         replResetBuffer(&buffer, &buffer_consumed);
+                        lisp_history_prefix = null;
                         break :process;
                     };
 
                     if (maybe_form == null) {
-                        history.add(buffer.items) catch {};
+                        replHistoryAddWithPrefix(allocator, &history, lisp_history_prefix, buffer.items);
                         replResetBuffer(&buffer, &buffer_consumed);
+                        lisp_history_prefix = null;
                         break :process;
                     }
 
@@ -5944,6 +5996,29 @@ fn runRepl(allocator: std.mem.Allocator) u8 {
     }
 
     return 0;
+}
+
+fn replLispCommand(trimmed: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, trimmed, ",")) return null;
+    if (trimmed.len == 1) return "";
+    return std.mem.trimLeft(u8, trimmed[1..], " \t");
+}
+
+fn replHistoryAddWithPrefix(
+    allocator: std.mem.Allocator,
+    history: *History,
+    prefix: ?[]const u8,
+    entry: []const u8,
+) void {
+    if (!history.isEnabled()) return;
+    if (prefix) |p| {
+        const prefixed = std.mem.concat(allocator, u8, &[_][]const u8{ p, entry }) catch return;
+        defer allocator.free(prefixed);
+        history.add(prefixed) catch {};
+        return;
+    }
+
+    history.add(entry) catch {};
 }
 
 fn replShellCommand(trimmed: []const u8) ?[]const u8 {
@@ -6872,6 +6947,13 @@ test "repl remembers last values and last error" {
     };
 
     return error.TestExpectedEqual;
+}
+
+test "shell mode , prefix parses Lisp source" {
+    try std.testing.expectEqualStrings("(+ 1 2)", replLispCommand(", (+ 1 2)") orelse return error.TestExpectedEqual);
+    try std.testing.expectEqualStrings("(+ 1 2)", replLispCommand(",(+ 1 2)") orelse return error.TestExpectedEqual);
+    try std.testing.expectEqualStrings("", replLispCommand(",") orelse return error.TestExpectedEqual);
+    try std.testing.expectEqual(@as(?[]const u8, null), replLispCommand(":sh echo hi"));
 }
 
 test "repl :sh parses and runs shell exec" {
