@@ -124,3 +124,4 @@
 2026-01-18 21:47 Add `zsh-lisp fmt --check` and `--write` (gofmt-style workflows) + tests
 2026-01-18 22:12 Add MAL-inspired conformance suite (table-driven Zig tests) + fix let* env ref-count cycle leak
 2026-01-18 22:40 Add `zsh-lisp koans` to scaffold a `koans/` directory with guided exercises
+2026-01-18 22:55 Add `CONTRIBUTING.md` + GitHub issue/PR templates for contributor onboarding

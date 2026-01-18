@@ -70,3 +70,7 @@ Run a script (supports shebang `#!/usr/bin/env -S zsh-lisp run`):
 ## More
 
 Run `./zig-out/bin/zsh-lisp --help` for the full command list and notes.
+
+## Contributing
+
+See `CONTRIBUTING.md`.

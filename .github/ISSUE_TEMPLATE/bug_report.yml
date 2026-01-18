@@ -1,0 +1,53 @@
+name: Bug report
+description: Something isn't working
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug.
+
+        If you can share a minimal repro (`.zl` snippet or command line), it helps a lot.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Repro steps / code
+      description: Minimal steps to reproduce (include a `.zl` snippet if possible).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output / stack trace
+      description: Paste the full error output (including `path:line:col` when present).
+      render: text
+  - type: input
+    id: zig_version
+    attributes:
+      label: Zig version
+      description: Output of `zig version`
+      placeholder: "0.15.2"
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: e.g. macOS 14.2, Ubuntu 24.04, Windows 11
+  - type: textarea
+    id: extra
+    attributes:
+      label: Extra context
+      description: Anything else that might help (shell backend, whether you used `--shell`, etc.).

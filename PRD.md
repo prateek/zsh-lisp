@@ -264,6 +264,7 @@ Should:
 - Koans/katas as a first-class learning path.
 - Status (prototype, 2026-01-18): Add `zsh-lisp koans` to scaffold a `koans/` directory with guided exercises.
 - Contribution path that’s welcoming and fast (templates, good issues, extension points).
+- Status (prototype, 2026-01-18): Add `CONTRIBUTING.md` plus GitHub issue/PR templates for contributor onboarding.
 
 ### 8.8 Distribution & “uv-like” strategy
 
