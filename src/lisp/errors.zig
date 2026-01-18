@@ -31,6 +31,13 @@ const TraceFrame = struct {
     column: usize = 0,
 };
 
+pub const TraceSite = struct {
+    label: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    line: ?usize = null,
+    column: ?usize = null,
+};
+
 const Trace = struct {
     frames: [max_trace_frames]TraceFrame = [_]TraceFrame{.{}} ** max_trace_frames,
     len: usize = 0,
@@ -112,6 +119,22 @@ const ShortString = struct {
 threadlocal var last_context: ErrorContext = .{};
 threadlocal var active_source_context: SourceContext = .{};
 threadlocal var trace_stack: Trace = .{};
+
+pub fn currentTraceSite() ?TraceSite {
+    if (trace_stack.len == 0) return null;
+    const frame = &trace_stack.frames[trace_stack.len - 1];
+
+    var site: TraceSite = .{};
+    const label = frame.label.slice();
+    if (label.len != 0) site.label = label;
+    const path = frame.path.slice();
+    if (path.len != 0) site.path = path;
+    if (frame.line != 0) site.line = frame.line;
+    if (frame.column != 0) site.column = frame.column;
+
+    if (site.label == null and site.path == null and site.line == null and site.column == null) return null;
+    return site;
+}
 
 pub fn setSourceContext(ctx: SourceContext) SourceContext {
     const prev = active_source_context;

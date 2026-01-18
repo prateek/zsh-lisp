@@ -2663,6 +2663,7 @@ const ExecTraceEvent = struct {
     kind: []const u8 = "exec",
     shell: bool,
     cwd: ?[]const u8,
+    site: ?errors.TraceSite = null,
     argv: ?[]const []const u8 = null,
     cmdline: ?[]const u8 = null,
     args: ?[]const []const u8 = null,
@@ -2680,6 +2681,7 @@ const PipeTraceStage = struct {
 const PipeTraceEvent = struct {
     kind: []const u8 = "pipe",
     cwd: ?[]const u8,
+    site: ?errors.TraceSite = null,
     stages: []const PipeTraceStage,
     exit: ?u8,
     signal: ?u32,
@@ -2728,6 +2730,7 @@ fn emitExecTraceBestEffort(
 ) void {
     const exit = termExitCode(term);
     const signal = termSignal(term);
+    const site = errors.currentTraceSite();
 
     if (shell_mode) {
         if (cmd_args.len == 0) return;
@@ -2749,6 +2752,7 @@ fn emitExecTraceBestEffort(
         const payload: ExecTraceEvent = .{
             .shell = true,
             .cwd = cwd,
+            .site = site,
             .cmdline = cmdline,
             .args = owned_args,
             .exit = exit,
@@ -2770,6 +2774,7 @@ fn emitExecTraceBestEffort(
     const payload: ExecTraceEvent = .{
         .shell = false,
         .cwd = cwd,
+        .site = site,
         .argv = argv,
         .exit = exit,
         .signal = signal,
@@ -2849,6 +2854,7 @@ fn emitPipeTraceBestEffort(
     duration_ms: i64,
 ) void {
     if (argvs.len != terms.len) return;
+    const site = errors.currentTraceSite();
 
     const stages = allocator.alloc(PipeTraceStage, argvs.len) catch return;
     defer allocator.free(stages);
@@ -2863,6 +2869,7 @@ fn emitPipeTraceBestEffort(
 
     const payload: PipeTraceEvent = .{
         .cwd = cwd,
+        .site = site,
         .stages = stages,
         .exit = pipeExitCode(terms),
         .signal = pipeSignalCode(terms),
@@ -6160,6 +6167,53 @@ test "exec supports :trace to emit a JSON trace event" {
     try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"argv\":[\"/does/not/exist\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"exit\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_out.written(), "\"duration-ms\":123") != null);
+}
+
+test "exec :trace includes source location when available" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var trace_out = std.io.Writer.Allocating.init(allocator);
+    defer trace_out.deinit();
+
+    const prev_writer = setTraceWriter(&trace_out.writer);
+    defer _ = setTraceWriter(prev_writer);
+
+    const input =
+        "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :duration-ms 1}}\n" ++
+        "  (exec {:trace true} \"/does/not/exist\"))";
+
+    var parsed = try @import("reader.zig").readAllWithSourceMap(allocator, input);
+    defer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const prev_ctx = errors.setSourceContext(.{
+        .source_path = "test.zl",
+        .source = input,
+        .base_offset = 0,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = errors.setSourceContext(prev_ctx);
+
+    try std.testing.expectEqual(@as(usize, 1), parsed.forms.len);
+
+    var out = try eval(allocator, env, parsed.forms[0]);
+    defer out.deinit(allocator);
+
+    const trace = trace_out.written();
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"kind\":\"exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"site\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"label\":\"exec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"path\":\"test.zl\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"line\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"column\":4") != null);
 }
 
 test "exec :trace emits a trace event even when :check fails" {

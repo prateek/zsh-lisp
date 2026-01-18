@@ -3165,7 +3165,7 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "shell-bin")) return "`:shell-bin` — when `:shell true`, override the shell executable (default depends on `:shell-backend`).";
     if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading startup files (zsh: omit `-f`; bash: omit `--noprofile --norc`).";
     if (std.mem.eql(u8, name, "check")) return "`:check` — throw on non-zero exit (default true).";
-    if (std.mem.eql(u8, name, "trace")) return "`:trace` — write JSON trace events for `exec`/`pipe` to stderr.";
+    if (std.mem.eql(u8, name, "trace")) return "`:trace` — write JSON trace events for `exec`/`pipe` (including best-effort callsite info) to stderr.";
     if (std.mem.eql(u8, name, "stdin")) return "`:stdin` — provide stdin bytes to `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "stdin-b64")) return "`:stdin-b64` — provide base64 stdin bytes to `exec`/`pipe`.";
     if (std.mem.eql(u8, name, "stdin-file")) return "`:stdin-file` — stream stdin from a file for `exec`/`pipe`.";
