@@ -641,6 +641,8 @@ const Checker = struct {
                 else => {},
             }
 
+            if (isSafeShellTemplate(cmd_value)) return;
+
             const symbol = diagnosticSymbolForValue(cmd_value) orelse exec_symbol;
             try self.diags.append(.{ .kind = .unsafe_shell_exec, .symbol = symbol });
             return;
@@ -736,6 +738,25 @@ const Checker = struct {
         if (!std.mem.eql(u8, head, "quote")) return value;
 
         return list_items[1];
+    }
+
+    fn isSafeShellTemplate(value: Value) bool {
+        const list_items = switch (value) {
+            .list => |items| items,
+            else => return false,
+        };
+        if (list_items.len < 2) return false;
+
+        const head = switch (list_items[0]) {
+            .symbol => |sym| sym,
+            else => return false,
+        };
+        if (!std.mem.eql(u8, head, "shell/template")) return false;
+
+        return switch (list_items[1]) {
+            .string => true,
+            else => false,
+        };
     }
 
     fn stageItems(value: Value) ?[]const Value {
@@ -1175,6 +1196,8 @@ const Scope = struct {
             "time/now-ms",
             "time/sleep-ms",
             "env/get",
+            "shell/quote",
+            "shell/template",
             "zsh/glob",
             "exec",
             "pipe",
@@ -1735,6 +1758,58 @@ test "checkForms flags unsafe :shell exec when command is computed" {
     try std.testing.expectEqual(@as(usize, 1), diags.len);
     try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
     try std.testing.expectEqualStrings("mk", diags[0].symbol);
+}
+
+test "checkForms allows :shell exec when command is built with shell/template" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(exec {:shell true} (shell/template \"echo {}\" \"hi\"))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms flags :shell exec when shell/template call is quoted" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(exec {:shell true} '(shell/template \"echo {}\" \"hi\"))");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("shell/template", diags[0].symbol);
+}
+
+test "checkForms still flags :shell exec when shell/template template is computed" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator,
+        \\(def! tmpl (fn* [] "echo {}"))
+        \\(exec {:shell true} (shell/template (tmpl) "hi"))
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(DiagnosticKind.unsafe_shell_exec, diags[0].kind);
+    try std.testing.expectEqualStrings("shell/template", diags[0].symbol);
 }
 
 test "checkForms unsafe :shell exec diagnostic avoids synthetic quote symbol" {

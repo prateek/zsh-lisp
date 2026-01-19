@@ -228,6 +228,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "time/now-ms", .func = builtinTimeNowMs },
         .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
         .{ .name = "env/get", .func = builtinEnvGet },
+        .{ .name = "shell/quote", .func = builtinShellQuote },
+        .{ .name = "shell/template", .func = builtinShellTemplate },
         .{ .name = "zsh/glob", .func = builtinZshGlob },
         .{ .name = "exec", .func = builtinExec },
         .{ .name = "pipe", .func = builtinPipe },
@@ -3028,6 +3030,88 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
         if (i > 0) try writer.writeByte(' ');
         try printer.writeValue(writer, arg);
     }
+
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+fn shellQuoteWrite(writer: anytype, raw: []const u8) anyerror!void {
+    try writer.writeByte('\'');
+    for (raw) |ch| {
+        if (ch == '\'') {
+            try writer.writeAll("'\"'\"'");
+        } else {
+            try writer.writeByte(ch);
+        }
+    }
+    try writer.writeByte('\'');
+}
+
+fn builtinShellQuote(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("shell/quote", 1, 1, args.len);
+
+    const raw = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    try shellQuoteWrite(out.writer(), raw);
+
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+fn builtinShellTemplate(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 1) return errors.failExpectedArity("shell/template", 1, null, args.len);
+
+    const template = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    var arg_index: usize = 1;
+    var i: usize = 0;
+    const writer = out.writer();
+    while (i < template.len) {
+        const ch = template[i];
+        if (ch == '{') {
+            if (i + 1 >= template.len) return error.InvalidShellTemplate;
+            const next = template[i + 1];
+            if (next == '{') {
+                try writer.writeByte('{');
+                i += 2;
+                continue;
+            }
+            if (next != '}') return error.InvalidShellTemplate;
+
+            if (arg_index >= args.len) return error.ShellTemplateArityMismatch;
+            const raw = switch (args[arg_index]) {
+                .string => |s| s,
+                else => return error.ExpectedString,
+            };
+            try shellQuoteWrite(writer, raw);
+            arg_index += 1;
+            i += 2;
+            continue;
+        }
+
+        if (ch == '}') {
+            if (i + 1 >= template.len) return error.InvalidShellTemplate;
+            if (template[i + 1] != '}') return error.InvalidShellTemplate;
+            try writer.writeByte('}');
+            i += 2;
+            continue;
+        }
+
+        try writer.writeByte(ch);
+        i += 1;
+    }
+
+    if (arg_index != args.len) return error.ShellTemplateArityMismatch;
 
     return .{ .string = try out.toOwnedSlice() };
 }
@@ -7001,6 +7085,53 @@ test "pr-str renders values into a string" {
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
     }
+}
+
+test "shell/quote returns a single shell token" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(shell/quote \"\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("''", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/quote \"hello world\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("'hello world'", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/quote \"a'b\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("'a'\"'\"'b'", out.string);
+    }
+}
+
+test "shell/template builds a shell commandline from a template and args" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(shell/template \"echo {}\" \"hi\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("echo 'hi'", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/template \"{{}}\")");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{}", out.string);
+    }
+
+    try std.testing.expectError(error.ShellTemplateArityMismatch, evalOne(allocator, env, "(shell/template \"{}\" \"a\" \"b\")"));
+    try std.testing.expectError(error.ShellTemplateArityMismatch, evalOne(allocator, env, "(shell/template \"{}\")"));
+    try std.testing.expectError(error.InvalidShellTemplate, evalOne(allocator, env, "(shell/template \"{\")"));
+    try std.testing.expectError(error.InvalidShellTemplate, evalOne(allocator, env, "(shell/template \"}\")"));
 }
 
 test "print and println write to stdout and return nil" {

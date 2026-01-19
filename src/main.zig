@@ -4244,6 +4244,8 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "time/now-ms")) return "`time/now-ms` — current Unix time in milliseconds.\n\nExample: `(time/now-ms)`";
     if (std.mem.eql(u8, name, "time/sleep-ms")) return "`time/sleep-ms` — sleep for N milliseconds.\n\nExample: `(time/sleep-ms 100)`";
     if (std.mem.eql(u8, name, "env/get")) return "`env/get` — read an environment variable (respects `with-exec :env`).\n\nExamples: `(env/get \"HOME\")` `(env/get \"HOME\" \"/tmp\")`";
+    if (std.mem.eql(u8, name, "shell/quote")) return "`shell/quote` — quote a string as a single shell token.\n\nExample: `(shell/quote \"hello world\")`";
+    if (std.mem.eql(u8, name, "shell/template")) return "`shell/template` — build a shell commandline from a template string.\n\nUse `{}` placeholders; each placeholder is replaced by a `shell/quote`d argument. Escape literal braces with `{{` and `}}`.\n\nExample: `(shell/template \"echo {}\" \"hello world\")`";
     if (std.mem.eql(u8, name, "zsh/glob")) return "`zsh/glob` — expand a zsh glob pattern to a vector of matches (respects `with-exec :cwd`).\n\nExample: `(with-exec {:cwd \".\"} (zsh/glob \"*.zl\"))`";
 
     if (std.mem.eql(u8, name, "list")) return "`list` — construct a list from arguments.";
@@ -5552,6 +5554,8 @@ fn addStaticCompletionCandidates(
         "time/now-ms",
         "time/sleep-ms",
         "env/get",
+        "shell/quote",
+        "shell/template",
         "zsh/glob",
         "exec",
         "pipe",

@@ -167,6 +167,7 @@ Should:
   - Status (prototype, 2026-01-19): `exec` supports `{:detach true :stdio :inherit|:ignore}` to spawn a background process (returns `{:pid ... :duration-ms ...}`) and reaps it on exit to avoid zombies.
   - Status (prototype, 2026-01-19): Add `wait` to block until detached processes exit: `(wait <pid>)` returns `{:pid ... :exit ... :signal ...}`, and `(wait <pid>...)` / `(wait [<pid>...])` return a vector of those maps.
 - A “shell AST” abstraction so the same program can target zsh first, then bash where possible (fish later).
+  - Status (prototype, 2026-01-19): Add core builtins `shell/quote` and `shell/template` to safely build shell commandlines from template strings (POSIX single-quote style; compatible with zsh and bash).
 
 ### 8.3 Testing (world-class, from day 1)
 
@@ -220,6 +221,7 @@ Must:
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `exec` argv arguments that look like globs/tilde paths (since they won’t expand without `:shell true`).
 - Status (prototype, 2026-01-18): `zsh-lisp check <file>` flags suspicious `(pipe ...)` stages that look like shell commandlines, and `pipe` argv arguments that look like globs/tilde paths (since `pipe` doesn’t run a shell).
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `:shell` exec calls where the command is computed (non-literal), to discourage unsafe command string interpolation.
+- Status (prototype, 2026-01-19): `zsh-lisp check <file>` treats `(shell/template "<literal>" ...)` as safe for `:shell` exec commands (does not emit the computed-command warning).
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` flags `(exec {:check false} ...)` and `(pipe {:check false} ...)` since it disables non-zero exit checks.
 - Status (prototype, 2026-01-17): `zsh-lisp check <file>` reports `path:line:col` for diagnostics when spans are available.
 - Status (prototype, 2026-01-18): `zsh-lisp check <file>` reuses the on-disk reader parse cache (`.zsh-lisp/cache/parse/`) for faster repeated runs.
