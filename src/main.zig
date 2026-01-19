@@ -27,7 +27,7 @@ const help =
     \\  zsh-lisp init [<dir>]
     \\  zsh-lisp install [--bin-dir <dir>] [--name <file>]
     \\  zsh-lisp update [--repo <owner/name>] [--tag <tag>] [--bin-dir <dir>] [--name <file>]
-    \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-startup-run-p95-ms <n>] [--max-eval-ns-per-op <n>]
+    \\  zsh-lisp bench [--startup-iters <n>] [--eval-iters <n>] [--eval-backend <interpreted|compiled>] [--no-startup] [--no-eval] [--check] [--max-startup-p95-ms <n>] [--max-startup-run-p95-ms <n>] [--max-eval-ns-per-op <n>]
     \\
     \\Notes:
     \\  - `exec` prints a JSON object with stdout/stderr (UTF-8 when valid, plus base64).
@@ -61,7 +61,7 @@ const help =
     \\  - `koans` writes a `koans/` directory with small, guided exercises (default: `./koans`).
     \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`) and warns when it isn't on PATH.
     \\  - `update` downloads a prebuilt binary from GitHub Releases and replaces the current executable in place by default (Windows: downloads `*.new.exe` and prints manual replacement instructions).
-    \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` to enforce default budgets. Passing any `--max-*` budget flag disables defaults for unspecified budgets (budget flags require `--check`).
+    \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--eval-backend compiled` to benchmark compiled eval. Use `--check` to enforce default budgets. Passing any `--max-*` budget flag disables defaults for unspecified budgets (budget flags require `--check`).
     \\
 ;
 
@@ -902,6 +902,11 @@ fn runBench(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return runBenchWithIo(allocator, args_z, stdout, stderr);
 }
 
+const EvalBackend = enum {
+    interpreted,
+    compiled,
+};
+
 fn runBenchWithIo(
     allocator: std.mem.Allocator,
     args_z: []const [:0]u8,
@@ -910,6 +915,7 @@ fn runBenchWithIo(
 ) u8 {
     var startup_iters: usize = 20;
     var eval_iters: usize = 100_000;
+    var eval_backend: EvalBackend = .interpreted;
     var run_startup = true;
     var run_eval = true;
     var check_budgets = false;
@@ -943,6 +949,20 @@ fn runBenchWithIo(
             if (i >= args_z.len) return usageError();
             eval_iters = std.fmt.parseInt(usize, argSlice(args_z[i]), 10) catch return usageError();
             if (eval_iters == 0) return usageError();
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--eval-backend")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            const backend = argSlice(args_z[i]);
+            if (std.mem.eql(u8, backend, "interpreted")) {
+                eval_backend = .interpreted;
+            } else if (std.mem.eql(u8, backend, "compiled")) {
+                eval_backend = .compiled;
+            } else {
+                return usageError();
+            }
             i += 1;
             continue;
         }
@@ -991,6 +1011,7 @@ fn runBenchWithIo(
     const output = BenchOutput.collect(allocator, .{
         .startup_iters = startup_iters,
         .eval_iters = eval_iters,
+        .eval_backend = eval_backend,
         .run_startup = run_startup,
         .run_eval = run_eval,
     }) catch |err| {
@@ -1020,6 +1041,7 @@ fn runBenchWithIo(
 const BenchOptions = struct {
     startup_iters: usize,
     eval_iters: usize,
+    eval_backend: EvalBackend,
     run_startup: bool,
     run_eval: bool,
 };
@@ -1048,13 +1070,14 @@ const StartupBenchSummary = struct {
 };
 
 const EvalBench = struct {
+    backend: []const u8,
     iterations: usize,
     total_ms: u64,
     ns_per_op: u64,
 };
 
 const BenchOutput = struct {
-    version: u8 = 2,
+    version: u8 = 3,
     startup_help: ?StartupHelpBench = null,
     startup_run: ?StartupRunBench = null,
     eval: ?EvalBench = null,
@@ -1068,7 +1091,10 @@ const BenchOutput = struct {
         }
 
         if (options.run_eval) {
-            out.eval = try benchEval(allocator, options.eval_iters);
+            out.eval = switch (options.eval_backend) {
+                .interpreted => try benchEvalInterpreted(allocator, options.eval_iters),
+                .compiled => try benchEvalCompiled(allocator, options.eval_iters),
+            };
         }
 
         return out;
@@ -1241,7 +1267,7 @@ fn benchStartupRun(allocator: std.mem.Allocator, iterations: usize) anyerror!Sta
     };
 }
 
-fn benchEval(allocator: std.mem.Allocator, iterations: usize) anyerror!EvalBench {
+fn benchEvalInterpreted(allocator: std.mem.Allocator, iterations: usize) anyerror!EvalBench {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
@@ -1260,6 +1286,37 @@ fn benchEval(allocator: std.mem.Allocator, iterations: usize) anyerror!EvalBench
     const iterations_u64: u64 = @intCast(iterations);
 
     return .{
+        .backend = "interpreted",
+        .iterations = iterations,
+        .total_ms = total_ns / std.time.ns_per_ms,
+        .ns_per_op = if (iterations == 0) 0 else total_ns / iterations_u64,
+    };
+}
+
+fn benchEvalCompiled(allocator: std.mem.Allocator, iterations: usize) anyerror!EvalBench {
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    var form = try zsh_lisp.lisp.readOne(allocator, "(+ 1 2 3 4 5 6 7 8 9 10)");
+    defer form.deinit(allocator);
+
+    const forms = [_]zsh_lisp.lisp.Value{form};
+    var compiled = try zsh_lisp.lisp.compileForms(allocator, forms[0..]);
+    defer compiled.deinit();
+
+    var warm = try zsh_lisp.lisp.evalCompiledForms(allocator, env, compiled.body);
+    warm.deinit(allocator);
+
+    var timer = try std.time.Timer.start();
+    for (0..iterations) |_| {
+        var value = try zsh_lisp.lisp.evalCompiledForms(allocator, env, compiled.body);
+        value.deinit(allocator);
+    }
+    const total_ns = timer.read();
+    const iterations_u64: u64 = @intCast(iterations);
+
+    return .{
+        .backend = "compiled",
         .iterations = iterations,
         .total_ms = total_ns / std.time.ns_per_ms,
         .ns_per_op = if (iterations == 0) 0 else total_ns / iterations_u64,
@@ -8899,10 +8956,45 @@ test "bench prints JSON results" {
 
     const code = runBenchWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"version\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"version\":3") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_help\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_run\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"eval\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"backend\":\"interpreted\"") != null);
+}
+
+test "bench supports compiled eval backend" {
+    const allocator = std.testing.allocator;
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "bench");
+    defer allocator.free(arg1_z);
+    const no_startup_z = try allocator.dupeZ(u8, "--no-startup");
+    defer allocator.free(no_startup_z);
+    const eval_backend_z = try allocator.dupeZ(u8, "--eval-backend");
+    defer allocator.free(eval_backend_z);
+    const compiled_z = try allocator.dupeZ(u8, "compiled");
+    defer allocator.free(compiled_z);
+    const eval_iters_z = try allocator.dupeZ(u8, "--eval-iters");
+    defer allocator.free(eval_iters_z);
+    const ten_z = try allocator.dupeZ(u8, "10");
+    defer allocator.free(ten_z);
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, no_startup_z, eval_backend_z, compiled_z, eval_iters_z, ten_z };
+
+    const code = runBenchWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"version\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_help\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"startup_run\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"eval\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_alloc.written(), "\"backend\":\"compiled\"") != null);
 }
 
 test "bench budgets detect violations" {
@@ -8922,6 +9014,7 @@ test "bench budgets detect violations" {
             .max_ms = 4,
         },
         .eval = .{
+            .backend = "interpreted",
             .iterations = 10,
             .total_ms = 1,
             .ns_per_op = 100,

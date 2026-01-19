@@ -1333,6 +1333,20 @@ pub fn evalFormsCompiled(allocator: std.mem.Allocator, env: *Env, forms: []const
     return evalCompiledForms(allocator, env, compiled);
 }
 
+/// Compiles `forms` for reuse with `evalCompiledForms`.
+///
+/// The returned compiled expressions borrow slices (and sometimes pointers) from the input `forms`, so callers
+/// must keep `forms` alive and at stable addresses for as long as the compiled result is used.
+pub fn compileForms(allocator: std.mem.Allocator, forms: []const Value) std.mem.Allocator.Error!Lambda.Compiled {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const compiled_body = try compileExprSlice(arena.allocator(), forms);
+    return .{
+        .arena = arena,
+        .body = compiled_body,
+    };
+}
+
 fn compileLambdaBody(func: *Lambda) std.mem.Allocator.Error!void {
     if (func.compiled != null) return;
 

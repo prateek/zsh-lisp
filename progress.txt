@@ -168,3 +168,4 @@
 2026-01-19 18:03 Add `and`/`or` short-circuit special forms + compiled eval + check/LSP wiring + tests
 2026-01-19 18:26 Optimize compiled-eval value evaluation to preallocate output slices (avoid ArrayList growth)
 2026-01-19 18:45 Add configurable tiered execution for lambdas (interpret first N calls before compiling; $ZSH_LISP_TIERED_COMPILE_AFTER_CALLS) + tests
+2026-01-19 19:09 Bench: add `--eval-backend interpreted|compiled` and compiled-eval throughput benchmark (plus `compileForms`) + tests

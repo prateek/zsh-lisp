@@ -30,6 +30,7 @@ pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
 pub const evalCompiledForms = @import("lisp/eval.zig").evalCompiledForms;
 pub const evalFormsCompiled = @import("lisp/eval.zig").evalFormsCompiled;
+pub const compileForms = @import("lisp/eval.zig").compileForms;
 pub const callLambda = @import("lisp/eval.zig").callLambda;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
 pub const setLoadDirFromPath = @import("lisp/eval.zig").setLoadDirFromPath;

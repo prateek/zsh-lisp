@@ -33,7 +33,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run debug adapter (DAP over stdio): `zig build run -- dap`
 - Run playground (local web UI): `zig build run -- playground --port 0`
 - Note: stdio protocol servers (LSP/DAP) use stdout for messages; use `zsh_lisp.lisp.setExecPipeProtocolMode(true)` when evaluating code under the server so `exec`/`pipe` don’t inherit stdout/stderr (prevents corrupting the protocol stream).
-- Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce default budgets with `--check` (defaults apply only when no budget flags are provided), override via `--check --max-startup-p95-ms <n> --max-startup-run-p95-ms <n> --max-eval-ns-per-op <n>`)
+- Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--eval-backend interpreted|compiled`, `--no-startup`, `--no-eval`; enforce default budgets with `--check` (defaults apply only when no budget flags are provided), override via `--check --max-startup-p95-ms <n> --max-startup-run-p95-ms <n> --max-eval-ns-per-op <n>`)
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.
 - LSP `uri` values are `file://` URIs; if you need a filesystem path (e.g. resolving file-relative `load`/`require` in diagnostics), strip `file://` and percent-decode.
