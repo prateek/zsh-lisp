@@ -154,3 +154,4 @@
 2026-01-19 12:09 Add WebAssembly build + browser harness (zig build wasm)
 2026-01-19 12:33 Add core builtin `string/join` (optional separator) + check/LSP wiring + tests
 2026-01-19 12:50 Add core builtin `path/exists?` (filesystem existence predicate; respects `with-exec :cwd`) + check/LSP wiring + tests
+2026-01-19 13:13 Compile `set!` in the compiled evaluator (including parse-cache compiled forms) + tests

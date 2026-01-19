@@ -1274,7 +1274,7 @@ fn compileExprSlice(allocator: std.mem.Allocator, items: []const Value) std.mem.
 
 fn listKindSupportsCompiledEval(kind: Lambda.ListKind) bool {
     return switch (kind) {
-        .call, .quote, .if_, .do, .def, .let_ => true,
+        .call, .quote, .if_, .do, .def, .let_, .set_bang => true,
         else => false,
     };
 }
@@ -1425,6 +1425,7 @@ fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
         .if_ => try evalIfCompiled(allocator, env, list),
         .do => try evalDoCompiled(allocator, env, list),
         .def => try evalDefCompiled(allocator, env, list),
+        .set_bang => try evalSetBangCompiled(allocator, env, list),
         .let_ => try evalLetCompiled(allocator, env, list),
         .call => try evalCallCompiled(allocator, env, list),
         else => unreachable,
@@ -1461,6 +1462,23 @@ fn evalDefCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.
     var value = try evalCompiled(allocator, env, list.compiled_items[2]);
     errdefer value.deinit(allocator);
     try env.set(qualified_name, value);
+    return value;
+}
+
+fn evalSetBangCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len != 3) return errors.failExpectedArity("set!", 2, 2, list.items.len - 1);
+
+    const name = switch (list.items[1]) {
+        .symbol => |sym| sym,
+        else => return error.ExpectedSymbol,
+    };
+
+    var target = try resolveSetBangTarget(allocator, env, name) orelse return errors.failUnboundSymbol(name);
+    defer target.deinit(allocator);
+
+    var value = try evalCompiled(allocator, env, list.compiled_items[2]);
+    errdefer value.deinit(allocator);
+    try target.env.set(target.name, value);
     return value;
 }
 
@@ -9177,6 +9195,32 @@ test "compileExpr skips work for quote and non-compiled forms" {
         const compiled = try compileExpr(a, &form);
         try std.testing.expect(std.meta.activeTag(compiled) == .list);
     }
+}
+
+test "compileExpr compiles set!" {
+    const allocator = std.testing.allocator;
+    const reader_mod = @import("reader.zig");
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const a = arena.allocator();
+
+    var form = try reader_mod.readOne(allocator, "(set! x (+ 1 2))");
+    defer form.deinit(allocator);
+
+    const compiled = try compileExpr(a, &form);
+    const list = switch (compiled) {
+        .list => |v| v,
+        else => {
+            try std.testing.expect(false);
+            return;
+        },
+    };
+    try std.testing.expectEqual(Lambda.ListKind.set_bang, list.kind);
+    try std.testing.expectEqual(@as(usize, 3), list.compiled_items.len);
+    try std.testing.expect(list.head_token != null);
+    try std.testing.expect(std.mem.eql(u8, list.head_token.?, "set!"));
 }
 
 test "defmacro! defines a macro and expands during eval" {

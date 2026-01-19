@@ -724,6 +724,7 @@ fn compiledListKindOrNull(items: []const Value) ?Lambda.ListKind {
     if (std.mem.eql(u8, head, "if")) return .if_;
     if (std.mem.eql(u8, head, "do")) return .do;
     if (std.mem.eql(u8, head, "def!")) return .def;
+    if (std.mem.eql(u8, head, "set!")) return .set_bang;
     if (std.mem.eql(u8, head, "let*")) return .let_;
 
     if (isNonCompiledSpecialFormHead(head)) {
@@ -740,7 +741,6 @@ fn isNonCompiledSpecialFormHead(head: []const u8) bool {
         std.mem.eql(u8, head, "with-exec-stub") or
         std.mem.eql(u8, head, "with-pipe-stub") or
         std.mem.eql(u8, head, "with-exec") or
-        std.mem.eql(u8, head, "set!") or
         std.mem.eql(u8, head, "deftest") or
         std.mem.eql(u8, head, "use-fixtures") or
         std.mem.eql(u8, head, "snapshot") or
@@ -868,7 +868,10 @@ fn readCompiledExprAlloc(allocator: std.mem.Allocator, r: *BytesReader, id_to_pt
         .list => blk: {
             const kind_byte = try r.readByte();
             const kind: Lambda.ListKind = @enumFromInt(kind_byte);
-            if (kind != .call and kind != .quote and kind != .if_ and kind != .do and kind != .def and kind != .let_) return error.InvalidCache;
+            switch (kind) {
+                .call, .quote, .if_, .do, .def, .set_bang, .let_ => {},
+                else => return error.InvalidCache,
+            }
 
             const id_u32 = try r.readIntLittle(u32);
             const id: usize = @intCast(id_u32);

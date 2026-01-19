@@ -243,6 +243,7 @@ Should:
 Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
+- Status (prototype, 2026-01-19): Compiled evaluation supports `set!` (including parse-cache compiled forms), avoiding interpreter fallback for RHS evaluation inside compiled code.
 - Fast startup for scripts (compile cache + prelude snapshots).
 - Status (prototype, 2026-01-19): Load an embedded prelude (`src/assets/prelude.zl`) during `initCoreEnv` and cache its parsed/compiled forms in the on-disk parse cache; expose prelude helpers (`inc`/`dec`/`not`) via symbol-resolution fallback.
 - Status (prototype, 2026-01-19): Store compiled top-level forms in the on-disk parse cache and reuse them on cache hits for `run` and `load`/`require` to skip per-run compilation.

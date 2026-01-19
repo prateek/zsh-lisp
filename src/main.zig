@@ -8614,6 +8614,52 @@ test "parse cache stores compiled forms for faster runs" {
     try std.testing.expectEqual(@as(i64, 7), out.integer);
 }
 
+test "parse cache stores set! as a compiled form" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const input = "(do (def! x 1) (set! x 2) x)";
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    {
+        var hit = false;
+        const parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopyCompiled(arena_allocator, tmp.dir, "main.zl", input, null, &hit);
+        try std.testing.expect(!hit);
+        try std.testing.expect(parsed.compiled_forms == null);
+    }
+
+    var hit = false;
+    const parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopyCompiled(arena_allocator, tmp.dir, "main.zl", input, null, &hit);
+    try std.testing.expect(hit);
+    try std.testing.expect(parsed.compiled_forms != null);
+
+    try std.testing.expectEqual(@as(usize, 1), parsed.compiled_forms.?.len);
+    const do_form = switch (parsed.compiled_forms.?[0]) {
+        .list => |list| list,
+        else => return error.TestExpectedList,
+    };
+    try std.testing.expectEqual(zsh_lisp.lisp.Lambda.ListKind.do, do_form.kind);
+
+    const set_form = switch (do_form.compiled_items[2]) {
+        .list => |list| list,
+        else => return error.TestExpectedList,
+    };
+    try std.testing.expectEqual(zsh_lisp.lisp.Lambda.ListKind.set_bang, set_form.kind);
+
+    const env = try zsh_lisp.lisp.initCoreEnv(arena_allocator);
+    defer env.teardown();
+
+    var out = try zsh_lisp.lisp.evalCompiledForms(arena_allocator, env, parsed.compiled_forms.?);
+    defer out.deinit(arena_allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .integer);
+    try std.testing.expectEqual(@as(i64, 2), out.integer);
+}
+
 test "runProgram exposes script args via *args*" {
     const allocator = std.testing.allocator;
 
