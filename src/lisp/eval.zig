@@ -9620,6 +9620,56 @@ test "compileExpr compiles set!" {
     try std.testing.expect(std.mem.eql(u8, list.head_token.?, "set!"));
 }
 
+test "compiler fuzz (random bytes) does not crash" {
+    const allocator = std.testing.allocator;
+    const reader_diagnostics = @import("reader_diagnostics.zig");
+
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+
+    const interesting = "#[](){}\"'\\\\; \n\t\r0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:-+*/=_.";
+    const iterations: usize = 200;
+    const max_len: usize = 256;
+
+    for (0..iterations) |_| {
+        const len = random.uintLessThan(usize, max_len);
+        const input = try allocator.alloc(u8, len);
+        defer allocator.free(input);
+
+        for (input) |*b| {
+            const use_interesting = random.uintLessThan(u8, 10) < 8;
+            b.* = if (use_interesting)
+                interesting[random.uintLessThan(usize, interesting.len)]
+            else
+                random.int(u8);
+        }
+
+        var fuzz_reader = reader.Reader.init(input);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        const a = arena.allocator();
+
+        while (true) {
+            const before = fuzz_reader.index;
+            const next_opt = fuzz_reader.readNext(allocator) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break,
+            };
+            if (next_opt == null) break;
+
+            var next = next_opt.?;
+            defer next.deinit(allocator);
+
+            _ = try compileExpr(a, &next);
+
+            try std.testing.expect(fuzz_reader.index > before);
+        }
+    }
+
+    reader_diagnostics.clearReaderErrorContext();
+}
+
 test "defmacro! defines a macro and expands during eval" {
     const allocator = std.testing.allocator;
     const env = try initCoreEnv(allocator);

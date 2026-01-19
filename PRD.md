@@ -199,6 +199,7 @@ Should:
 - Status (prototype, 2026-01-18): Add a Zig property test for printer/reader roundtrips over randomly-generated core values (including nested collections).
 - Fuzzing for the reader/parser + compiler front-end.
 - Status (prototype, 2026-01-18): Add a Zig fuzz-style unit test that feeds random bytes into the reader to ensure it fails safely (no crashes/leaks).
+- Status (prototype, 2026-01-19): Add a Zig fuzz-style unit test that compiles parsed forms from random bytes to ensure the compiler front-end does not crash.
 - Conformance suite borrowing ideas from MAL’s stepwise tests (adapted to this language).
 - Status (prototype, 2026-01-18): Add a MAL-inspired conformance test suite (table-driven Zig tests) for core eval/print semantics.
 
