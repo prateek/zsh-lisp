@@ -4474,6 +4474,8 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 
     if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
     if (std.mem.eql(u8, name, "if")) return "`if` — conditional evaluation.";
+    if (std.mem.eql(u8, name, "and")) return "`and` — evaluate args left-to-right and stop on the first falsey value; returns the last value.\n\nExamples: `(and)` `(and 1 2 3)`";
+    if (std.mem.eql(u8, name, "or")) return "`or` — evaluate args left-to-right and stop on the first truthy value; returns the last value.\n\nExamples: `(or)` `(or nil false 3)`";
     if (std.mem.eql(u8, name, "do")) return "`do` — evaluate forms in order and return the last value.";
     if (std.mem.eql(u8, name, "ns")) return "`ns` — set the current namespace.\n\nExample: `(ns user (require foo.bar :as fb))`";
     if (std.mem.eql(u8, name, "load")) return "`load` — evaluate a file.";
@@ -4822,6 +4824,8 @@ const LspSemanticTokenType = enum(u32) {
 const lsp_semantic_special_forms = [_][]const u8{
     "quote",
     "if",
+    "and",
+    "or",
     "do",
     "ns",
     "load",
@@ -5805,6 +5809,8 @@ fn addStaticCompletionCandidates(
     const special = [_][]const u8{
         "quote",
         "if",
+        "and",
+        "or",
         "do",
         "ns",
         "load",

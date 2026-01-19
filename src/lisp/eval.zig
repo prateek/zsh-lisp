@@ -359,6 +359,8 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     if (isSymbol(items[0], "quote")) return evalQuote(allocator, items);
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
+    if (isSymbol(items[0], "and")) return evalAnd(allocator, env, items);
+    if (isSymbol(items[0], "or")) return evalOr(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "ns")) return evalNs(allocator, env, items);
     if (supports_host_io and isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
@@ -425,6 +427,42 @@ fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerro
     if (isTruthy(cond)) return eval(allocator, env, items[2]);
     if (items.len == 4) return eval(allocator, env, items[3]);
     return .nil;
+}
+
+fn evalAnd(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    var result: Value = .{ .boolean = true };
+    errdefer result.deinit(allocator);
+    if (items.len == 1) return result;
+
+    for (items[1..]) |form| {
+        const next = try eval(allocator, env, form);
+        if (!isTruthy(next)) {
+            result.deinit(allocator);
+            return next;
+        }
+        result.deinit(allocator);
+        result = next;
+    }
+
+    return result;
+}
+
+fn evalOr(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    var result: Value = .nil;
+    errdefer result.deinit(allocator);
+    if (items.len == 1) return result;
+
+    for (items[1..]) |form| {
+        const next = try eval(allocator, env, form);
+        if (isTruthy(next)) {
+            result.deinit(allocator);
+            return next;
+        }
+        result.deinit(allocator);
+        result = next;
+    }
+
+    return result;
 }
 
 fn evalDo(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -1308,7 +1346,7 @@ fn compileExprSlice(allocator: std.mem.Allocator, items: []const Value) std.mem.
 
 fn listKindSupportsCompiledEval(kind: Lambda.ListKind) bool {
     return switch (kind) {
-        .call, .quote, .if_, .do, .def, .let_, .set_bang, .with_exec => true,
+        .call, .quote, .if_, .and_, .or_, .do, .def, .let_, .set_bang, .with_exec => true,
         .with_exec_stub, .with_pipe_stub => supports_host_io,
         else => false,
     };
@@ -1375,6 +1413,8 @@ fn compileListKind(items: []const Value) Lambda.ListKind {
 
     if (std.mem.eql(u8, head, "quote")) return .quote;
     if (std.mem.eql(u8, head, "if")) return .if_;
+    if (std.mem.eql(u8, head, "and")) return .and_;
+    if (std.mem.eql(u8, head, "or")) return .or_;
     if (std.mem.eql(u8, head, "do")) return .do;
     if (std.mem.eql(u8, head, "ns")) return .ns;
     if (std.mem.eql(u8, head, "load")) return .load;
@@ -1458,6 +1498,8 @@ fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
     return switch (list.kind) {
         .quote => try evalQuote(allocator, list.items),
         .if_ => try evalIfCompiled(allocator, env, list),
+        .and_ => try evalAndCompiled(allocator, env, list),
+        .or_ => try evalOrCompiled(allocator, env, list),
         .do => try evalDoCompiled(allocator, env, list),
         .def => try evalDefCompiled(allocator, env, list),
         .set_bang => try evalSetBangCompiled(allocator, env, list),
@@ -1491,6 +1533,42 @@ fn evalIfCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.C
     if (isTruthy(cond)) return evalCompiled(allocator, env, list.compiled_items[2]);
     if (list.items.len == 4) return evalCompiled(allocator, env, list.compiled_items[3]);
     return .nil;
+}
+
+fn evalAndCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    var result: Value = .{ .boolean = true };
+    errdefer result.deinit(allocator);
+    if (list.items.len == 1) return result;
+
+    for (list.compiled_items[1..]) |form| {
+        const next = try evalCompiled(allocator, env, form);
+        if (!isTruthy(next)) {
+            result.deinit(allocator);
+            return next;
+        }
+        result.deinit(allocator);
+        result = next;
+    }
+
+    return result;
+}
+
+fn evalOrCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    var result: Value = .nil;
+    errdefer result.deinit(allocator);
+    if (list.items.len == 1) return result;
+
+    for (list.compiled_items[1..]) |form| {
+        const next = try evalCompiled(allocator, env, form);
+        if (isTruthy(next)) {
+            result.deinit(allocator);
+            return next;
+        }
+        result.deinit(allocator);
+        result = next;
+    }
+
+    return result;
 }
 
 fn evalDoCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
@@ -2514,6 +2592,8 @@ fn insertionSortMapEntriesCanonical(entries: []MapEntry) void {
 fn isSpecialFormHead(value: Value) bool {
     return isSymbol(value, "quote") or
         isSymbol(value, "if") or
+        isSymbol(value, "and") or
+        isSymbol(value, "or") or
         isSymbol(value, "do") or
         isSymbol(value, "ns") or
         isSymbol(value, "load") or
@@ -9652,6 +9732,54 @@ test "eval supports if, do, and def!" {
     }
 }
 
+test "eval supports and/or" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(and)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(or)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(and 1 2 3)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(or nil false 2 3)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [x 0] (and false (set! x 1)) x)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [x 0] (or true (set! x 1)) x)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [x 0] (or nil (set! x 1)) x)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+}
+
 test "if skips allocations for literal string/keyword conditions" {
     const allocator = std.testing.allocator;
     const env = try initCoreEnv(allocator);
@@ -9676,6 +9804,56 @@ test "if skips allocations for literal string/keyword conditions" {
 
         var out = try eval(fail_allocator, env, ast);
         defer out.deinit(fail_allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+}
+
+test "compiled eval supports and/or" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const reader_mod = @import("reader.zig");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(and)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(allocator, env, compiled);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(or)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(allocator, env, compiled);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(let* [x 0] (and false (set! x 1)) x)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(allocator, env, compiled);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 0), out.integer);
+    }
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(let* [x 0] (or nil (set! x 1)) x)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(allocator, env, compiled);
+        defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 1), out.integer);
     }
 }

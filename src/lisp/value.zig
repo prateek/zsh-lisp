@@ -36,6 +36,8 @@ pub const Lambda = struct {
         run_tests,
         set_bang,
         with_pipe_stub,
+        and_,
+        or_,
     };
 
     pub const CompiledList = struct {

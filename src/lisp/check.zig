@@ -555,6 +555,8 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "pipe")) try self.checkPipe(items);
             if (std.mem.eql(u8, sym, "quote")) return;
             if (std.mem.eql(u8, sym, "if")) return self.checkIf(scope, items, realized);
+            if (std.mem.eql(u8, sym, "and")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "or")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "do")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "ns")) return self.checkNs(scope, items, realized);
             if (std.mem.eql(u8, sym, "load")) return self.checkLoadOrRequire(scope, items, realized);
@@ -1241,6 +1243,21 @@ test "checkForms treats set! as a special form" {
     const allocator = std.testing.allocator;
 
     const forms = try readAll(allocator, "(let* [x 1] (set! x 2) x)");
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms treats and/or as special forms" {
+    const allocator = std.testing.allocator;
+
+    const forms = try readAll(allocator, "(do (and true false) (or nil 1))");
     defer {
         for (forms) |*form| form.deinit(allocator);
         allocator.free(forms);

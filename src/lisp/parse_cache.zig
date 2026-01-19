@@ -18,7 +18,7 @@ const DecodeError = std.mem.Allocator.Error || error{
 };
 
 const compiled_section_magic = "ZLCC";
-const compiled_section_version: u32 = 2;
+const compiled_section_version: u32 = 3;
 
 pub const CacheMeta = struct {
     source_len: u64,
@@ -722,6 +722,8 @@ fn compiledListKindOrNull(items: []const Value) ?Lambda.ListKind {
 
     if (std.mem.eql(u8, head, "quote")) return .quote;
     if (std.mem.eql(u8, head, "if")) return .if_;
+    if (std.mem.eql(u8, head, "and")) return .and_;
+    if (std.mem.eql(u8, head, "or")) return .or_;
     if (std.mem.eql(u8, head, "do")) return .do;
     if (std.mem.eql(u8, head, "def!")) return .def;
     if (std.mem.eql(u8, head, "set!")) return .set_bang;
@@ -869,7 +871,7 @@ fn readCompiledExprAlloc(allocator: std.mem.Allocator, r: *BytesReader, id_to_pt
             const kind_byte = try r.readByte();
             const kind: Lambda.ListKind = @enumFromInt(kind_byte);
             switch (kind) {
-                .call, .quote, .if_, .do, .def, .set_bang, .let_, .with_exec, .with_exec_stub, .with_pipe_stub => {},
+                .call, .quote, .if_, .and_, .or_, .do, .def, .set_bang, .let_, .with_exec, .with_exec_stub, .with_pipe_stub => {},
                 else => return error.InvalidCache,
             }
 
