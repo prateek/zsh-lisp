@@ -1107,6 +1107,13 @@ fn compileExprSlice(allocator: std.mem.Allocator, items: []const Value) std.mem.
     return out;
 }
 
+fn listKindSupportsCompiledEval(kind: Lambda.ListKind) bool {
+    return switch (kind) {
+        .call, .quote, .if_, .do, .def, .let_ => true,
+        else => false,
+    };
+}
+
 fn compileExpr(allocator: std.mem.Allocator, value: *const Value) std.mem.Allocator.Error!Lambda.CompiledExpr {
     return switch (value.*) {
         .nil => .nil,
@@ -1117,7 +1124,13 @@ fn compileExpr(allocator: std.mem.Allocator, value: *const Value) std.mem.Alloca
         .symbol => |buf| .{ .symbol = buf },
         .keyword => |buf| .{ .keyword = buf },
         .list => |items| blk: {
-            const compiled_items = try compileExprSlice(allocator, items);
+            const kind = compileListKind(items);
+            if (!listKindSupportsCompiledEval(kind)) break :blk .{ .raw = value };
+
+            const compiled_items: []Lambda.CompiledExpr = if (kind == .quote)
+                @constCast(&[_]Lambda.CompiledExpr{})
+            else
+                try compileExprSlice(allocator, items);
 
             const head_token: ?[]const u8 = if (items.len == 0) null else switch (items[0]) {
                 .symbol => |sym| sym,
@@ -1126,7 +1139,7 @@ fn compileExpr(allocator: std.mem.Allocator, value: *const Value) std.mem.Alloca
 
             break :blk .{
                 .list = .{
-                    .kind = compileListKind(items),
+                    .kind = kind,
                     .items = items,
                     .compiled_items = compiled_items,
                     .head_token = head_token,
@@ -1232,11 +1245,7 @@ fn evalCompiled(allocator: std.mem.Allocator, env: *Env, form: Lambda.CompiledEx
 fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
     if (list.items.len == 0) return .{ .list = try allocator.alloc(Value, 0) };
 
-    const compiled = switch (list.kind) {
-        .quote, .if_, .do, .def, .let_, .call => true,
-        else => false,
-    };
-
+    const compiled = listKindSupportsCompiledEval(list.kind);
     if (!compiled) return eval(allocator, env, .{ .list = @constCast(list.items) });
 
     const head_token = list.head_token;
@@ -7561,6 +7570,48 @@ test "fn* bodies compile lazily on first call" {
     try std.testing.expectEqual(@as(i64, 42), called.integer);
 
     try std.testing.expect(lambda.compiled != null);
+}
+
+test "compileExpr skips work for quote and non-compiled forms" {
+    const allocator = std.testing.allocator;
+    const reader_mod = @import("reader.zig");
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const a = arena.allocator();
+
+    {
+        var form = try reader_mod.readOne(allocator, "(quote (a (b c)))");
+        defer form.deinit(allocator);
+
+        const compiled = try compileExpr(a, &form);
+        const list = switch (compiled) {
+            .list => |v| v,
+            else => {
+                try std.testing.expect(false);
+                return;
+            },
+        };
+        try std.testing.expectEqual(Lambda.ListKind.quote, list.kind);
+        try std.testing.expectEqual(@as(usize, 0), list.compiled_items.len);
+    }
+
+    {
+        var form = try reader_mod.readOne(allocator, "(ns user)");
+        defer form.deinit(allocator);
+
+        const compiled = try compileExpr(a, &form);
+        try std.testing.expect(std.meta.activeTag(compiled) == .raw);
+    }
+
+    {
+        var form = try reader_mod.readOne(allocator, "(if true 1 2)");
+        defer form.deinit(allocator);
+
+        const compiled = try compileExpr(a, &form);
+        try std.testing.expect(std.meta.activeTag(compiled) == .list);
+    }
 }
 
 test "defmacro! defines a macro and expands during eval" {
