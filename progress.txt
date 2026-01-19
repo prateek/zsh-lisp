@@ -153,3 +153,4 @@
 2026-01-19 11:20 Optimize compiled evaluator calls by avoiding per-call heap allocations for small arities (stack args fast path) + test
 2026-01-19 12:09 Add WebAssembly build + browser harness (zig build wasm)
 2026-01-19 12:33 Add core builtin `string/join` (optional separator) + check/LSP wiring + tests
+2026-01-19 12:50 Add core builtin `path/exists?` (filesystem existence predicate; respects `with-exec :cwd`) + check/LSP wiring + tests

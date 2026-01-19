@@ -116,6 +116,7 @@ Should:
 - Status (prototype, 2026-01-18): Add core collection builtin `reduce`.
 - Status (prototype, 2026-01-19): Add core builtin `apply` to call a function with args, splicing the final list/vector argument.
 - Status (prototype, 2026-01-18): Add core path helpers: `path/join`, `path/dirname`, `path/basename`.
+- Status (prototype, 2026-01-19): Add core builtin `path/exists?` to check filesystem existence (respects `with-exec :cwd`).
 - Status (prototype, 2026-01-18): Add core time helpers: `time/now-ms` and `time/sleep-ms`.
 - Deterministic printing/serialization for stable tests and tooling.
 

@@ -4370,6 +4370,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "path/join")) return "`path/join` — join path segments.\n\nExample: `(path/join \"foo\" \"bar\" \"baz.txt\")`";
     if (std.mem.eql(u8, name, "path/dirname")) return "`path/dirname` — directory portion of a path (\".\" when no parent).\n\nExample: `(path/dirname (path/join \"foo\" \"bar\" \"baz.txt\"))`";
     if (std.mem.eql(u8, name, "path/basename")) return "`path/basename` — last path component.\n\nExample: `(path/basename (path/join \"foo\" \"bar\" \"baz.txt\"))`";
+    if (std.mem.eql(u8, name, "path/exists?")) return "`path/exists?` — whether a path exists (file or directory).\n\nRespects `with-exec :cwd`.\n\nExample: `(path/exists? \"./file.txt\")`";
     if (std.mem.eql(u8, name, "time/now-ms")) return "`time/now-ms` — current Unix time in milliseconds.\n\nExample: `(time/now-ms)`";
     if (std.mem.eql(u8, name, "time/sleep-ms")) return "`time/sleep-ms` — sleep for N milliseconds.\n\nExample: `(time/sleep-ms 100)`";
     if (std.mem.eql(u8, name, "env/get")) return "`env/get` — read an environment variable (respects `with-exec :env`).\n\nExamples: `(env/get \"HOME\")` `(env/get \"HOME\" \"/tmp\")`";
@@ -4790,6 +4791,7 @@ const lsp_semantic_function_builtins = [_][]const u8{
     "path/join",
     "path/dirname",
     "path/basename",
+    "path/exists?",
     "time/now-ms",
     "time/sleep-ms",
     "env/get",
@@ -5688,6 +5690,7 @@ fn addStaticCompletionCandidates(
         "path/join",
         "path/dirname",
         "path/basename",
+        "path/exists?",
         "time/now-ms",
         "time/sleep-ms",
         "env/get",

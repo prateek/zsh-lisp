@@ -265,28 +265,27 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "list", .func = builtinList },
     };
 
-    const host_builtin_count: usize = if (supports_host_io) 10 else 0;
-    try env.ensureTotalCapacity(core_builtins_portable.len + host_builtin_count + 1);
+    const core_builtins_host = if (supports_host_io) [_]CoreBuiltin{
+        .{ .name = "slurp", .func = builtinSlurp },
+        .{ .name = "spit", .func = builtinSpit },
+        .{ .name = "path/exists?", .func = builtinPathExists },
+        .{ .name = "time/now-ms", .func = builtinTimeNowMs },
+        .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
+        .{ .name = "env/get", .func = builtinEnvGet },
+        .{ .name = "zsh/glob", .func = builtinZshGlob },
+        .{ .name = "exec", .func = builtinExec },
+        .{ .name = "pipe", .func = builtinPipe },
+        .{ .name = "kill", .func = builtinKill },
+        .{ .name = "wait", .func = builtinWait },
+    } else [_]CoreBuiltin{};
+
+    try env.ensureTotalCapacity(core_builtins_portable.len + core_builtins_host.len + 1);
     inline for (core_builtins_portable) |builtin_item| {
         try env.setOwnedStatic(builtin_item.name, .{ .builtin = builtin_item.func });
     }
 
-    if (supports_host_io) {
-        const core_builtins_host = [_]CoreBuiltin{
-            .{ .name = "slurp", .func = builtinSlurp },
-            .{ .name = "spit", .func = builtinSpit },
-            .{ .name = "time/now-ms", .func = builtinTimeNowMs },
-            .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
-            .{ .name = "env/get", .func = builtinEnvGet },
-            .{ .name = "zsh/glob", .func = builtinZshGlob },
-            .{ .name = "exec", .func = builtinExec },
-            .{ .name = "pipe", .func = builtinPipe },
-            .{ .name = "kill", .func = builtinKill },
-            .{ .name = "wait", .func = builtinWait },
-        };
-        inline for (core_builtins_host) |builtin_item| {
-            try env.setOwnedStatic(builtin_item.name, .{ .builtin = builtin_item.func });
-        }
+    inline for (core_builtins_host) |builtin_item| {
+        try env.setOwnedStatic(builtin_item.name, .{ .builtin = builtin_item.func });
     }
 
     const args_items = try allocator.alloc(Value, 0);
@@ -3662,6 +3661,27 @@ fn builtinPathBasename(allocator: std.mem.Allocator, args: []const Value) anyerr
 
     const base = if (supports_host_io) std.fs.path.basename(path) else pathBasenamePortable(path);
     return .{ .string = try allocator.dupe(u8, base) };
+}
+
+fn builtinPathExists(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("path/exists?", 1, 1, args.len);
+
+    const path = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const cwd = activeExecCwd();
+    const resolved_path = try resolveRedirectPath(allocator, cwd, path);
+    defer allocator.free(resolved_path);
+
+    std.fs.accessAbsolute(resolved_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .{ .boolean = false },
+        error.AccessDenied, error.PermissionDenied => return .{ .boolean = false },
+        else => return err,
+    };
+
+    return .{ .boolean = true };
 }
 
 fn pathIsSep(ch: u8) bool {
@@ -8752,6 +8772,86 @@ test "path builtins: join/dirname/basename" {
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .string);
         try std.testing.expectEqualStrings(".", out.string);
+    }
+}
+
+test "path/exists? checks filesystem existence and respects with-exec :cwd" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "file.txt", .data = "hello\n" });
+    try tmp.dir.makeDir("dir");
+
+    const base_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(base_path);
+
+    const file_path = try std.fs.path.join(allocator, &.{ base_path, "file.txt" });
+    defer allocator.free(file_path);
+
+    const dir_path = try std.fs.path.join(allocator, &.{ base_path, "dir" });
+    defer allocator.free(dir_path);
+
+    const missing_path = try std.fs.path.join(allocator, &.{ base_path, "missing.txt" });
+    defer allocator.free(missing_path);
+
+    const file_path_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(file_path) });
+    defer allocator.free(file_path_literal);
+
+    const dir_path_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(dir_path) });
+    defer allocator.free(dir_path_literal);
+
+    const missing_path_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(missing_path) });
+    defer allocator.free(missing_path_literal);
+
+    const base_path_literal = try printer.valueToStringAlloc(allocator, .{ .string = @constCast(base_path) });
+    defer allocator.free(base_path_literal);
+
+    {
+        const source = try std.fmt.allocPrint(allocator, "(path/exists? {s})", .{file_path_literal});
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .boolean);
+        try std.testing.expect(out.boolean);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(allocator, "(path/exists? {s})", .{dir_path_literal});
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .boolean);
+        try std.testing.expect(out.boolean);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(allocator, "(path/exists? {s})", .{missing_path_literal});
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .boolean);
+        try std.testing.expect(!out.boolean);
+    }
+
+    {
+        const source = try std.fmt.allocPrint(
+            allocator,
+            "(with-exec {{:cwd {s}}} (path/exists? \"file.txt\"))",
+            .{base_path_literal},
+        );
+        defer allocator.free(source);
+
+        var out = try evalOne(allocator, env, source);
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .boolean);
+        try std.testing.expect(out.boolean);
     }
 }
 
