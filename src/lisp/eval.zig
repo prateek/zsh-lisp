@@ -142,6 +142,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "exec", .func = builtinExec },
         .{ .name = "pipe", .func = builtinPipe },
         .{ .name = "kill", .func = builtinKill },
+        .{ .name = "wait", .func = builtinWait },
         .{ .name = "is", .func = builtinIs },
         .{ .name = "list", .func = builtinList },
     };
@@ -3957,6 +3958,47 @@ fn builtinKill(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     return .nil;
 }
 
+fn builtinWait(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (builtin_mod.os.tag == .windows) return error.WaitUnsupported;
+    if (args.len != 1) return errors.failExpectedArity("wait", 1, 1, args.len);
+
+    const pid_i64 = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.ExpectedInteger,
+    };
+    const pid: std.process.Child.Id = std.math.cast(std.process.Child.Id, pid_i64) orelse return error.InvalidPid;
+
+    const term = detached_exec_wait_state.waitFor(pid) orelse return error.ProcessNotFound;
+
+    const entries = try allocator.alloc(MapEntry, 3);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "pid"),
+        .value = .{ .integer = @intCast(pid) },
+    };
+    count += 1;
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = execExitValue(term),
+    };
+    count += 1;
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = execSignalValue(term),
+    };
+    count += 1;
+
+    return .{ .map = entries };
+}
+
 fn posixKillChecked(pid: std.posix.pid_t, sig: u8) anyerror!void {
     switch (std.posix.errno(std.posix.system.kill(pid, sig))) {
         .SUCCESS => return,
@@ -4272,14 +4314,18 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     if (detach) {
         try child.waitForSpawn();
+        const pid = child.id;
+        detached_exec_wait_state.register(pid) catch {};
+        errdefer detached_exec_wait_state.discard(pid);
         try spawnDetachedWaiter(child);
+        child = undefined;
 
         const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
         if (trace) {
             emitExecTraceBestEffort(allocator, shell_mode, cmd_args, if (shell_mode) null else argv, cwd, .{ .Unknown = 0 }, duration_ms);
         }
 
-        const pid: i64 = @intCast(child.id);
+        const pid_i64: i64 = @intCast(pid);
         const entries = try allocator.alloc(MapEntry, 2);
         errdefer {
             for (entries) |*entry| {
@@ -4291,7 +4337,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
         entries[0] = .{
             .key = try keywordValue(allocator, "pid"),
-            .value = .{ .integer = pid },
+            .value = .{ .integer = pid_i64 },
         };
         entries[1] = .{
             .key = try keywordValue(allocator, "duration-ms"),
@@ -4628,11 +4674,69 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
 // Detached `exec` would otherwise leak zombie processes on POSIX; reaping in a detached thread
 // keeps the parent responsive while ensuring the exit status is collected.
+const DetachedExecWaitEntry = struct {
+    done: bool = false,
+    term: std.process.Child.Term = .{ .Unknown = 0 },
+};
+
+const DetachedExecWaitState = struct {
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    map: std.AutoHashMapUnmanaged(std.process.Child.Id, DetachedExecWaitEntry) = .{},
+
+    fn register(self: *DetachedExecWaitState, pid: std.process.Child.Id) std.mem.Allocator.Error!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.map.getPtr(pid)) |entry| {
+            entry.* = .{};
+            return;
+        }
+        try self.map.put(std.heap.page_allocator, pid, .{});
+    }
+
+    fn complete(self: *DetachedExecWaitState, pid: std.process.Child.Id, term: std.process.Child.Term) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.map.getPtr(pid)) |entry| {
+            entry.done = true;
+            entry.term = term;
+            self.cond.broadcast();
+        }
+    }
+
+    fn discard(self: *DetachedExecWaitState, pid: std.process.Child.Id) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        _ = self.map.remove(pid);
+    }
+
+    fn waitFor(self: *DetachedExecWaitState, pid: std.process.Child.Id) ?std.process.Child.Term {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        while (true) {
+            const entry = self.map.getPtr(pid) orelse return null;
+            if (entry.done) {
+                const term = entry.term;
+                _ = self.map.remove(pid);
+                return term;
+            }
+            self.cond.wait(&self.mutex);
+        }
+    }
+};
+
+var detached_exec_wait_state: DetachedExecWaitState = .{};
+
 const DetachedWaiter = struct {
     child: std.process.Child,
 
     fn threadMain(self: *DetachedWaiter) void {
-        _ = self.child.wait() catch {};
+        const pid = self.child.id;
+        const term = self.child.wait() catch std.process.Child.Term{ .Unknown = 0 };
+        detached_exec_wait_state.complete(pid, term);
         std.heap.page_allocator.destroy(self);
     }
 };
@@ -7882,6 +7986,15 @@ test "exec supports :detach true to spawn a background process" {
     var kill_out = try evalOne(allocator, env, source);
     defer kill_out.deinit(allocator);
     try std.testing.expect(std.meta.activeTag(kill_out) == .nil);
+
+    const wait_source = try std.fmt.allocPrint(allocator, "(wait {d})", .{pid});
+    defer allocator.free(wait_source);
+
+    var wait_out = try evalOne(allocator, env, wait_source);
+    defer wait_out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(wait_out) == .map);
+    try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(wait_out.map, "signal"));
+    try std.testing.expect(mapKeywordOptionalInt(wait_out.map, "exit") == null);
 }
 
 test "exec supports :stdin option" {

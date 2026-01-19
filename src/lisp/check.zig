@@ -1175,6 +1175,7 @@ const Scope = struct {
             "exec",
             "pipe",
             "kill",
+            "wait",
             "is",
             "list",
             "*args*",
