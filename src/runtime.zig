@@ -138,7 +138,7 @@ pub const Runtime = struct {
     pub fn formatErrorAlloc(self: *Runtime, err: anyerror) std.mem.Allocator.Error![]u8 {
         var out: std.io.Writer.Allocating = .init(self.allocator);
         defer out.deinit();
-        try lisp.writeError(&out.writer, err);
+        lisp.writeError(&out.writer, err) catch return error.OutOfMemory;
         return try out.toOwnedSlice();
     }
 };

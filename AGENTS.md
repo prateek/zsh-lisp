@@ -29,6 +29,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - `zsh-lisp shell` persists session state by capturing `$PWD` and `command env` to temp files and applying `:cwd` + `:env` deltas on the next command; filter `SHLVL`, `PWD`, and `_` to avoid per-command drift when spawning a new shell per line.
 - Run language server (LSP over stdio): `zig build run -- lsp`
 - Run debug adapter (DAP over stdio): `zig build run -- dap`
+- Run playground (local web UI): `zig build run -- playground --port 0`
 - Note: stdio protocol servers (LSP/DAP) use stdout for messages; use `zsh_lisp.lisp.setExecPipeProtocolMode(true)` when evaluating code under the server so `exec`/`pipe` don’t inherit stdout/stderr (prevents corrupting the protocol stream).
 - Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce default budgets with `--check` (defaults apply only when no budget flags are provided), override via `--check --max-startup-p95-ms <n> --max-startup-run-p95-ms <n> --max-eval-ns-per-op <n>`)
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
@@ -92,6 +93,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig multiline strings (`\\...`) are raw (no escape processing); if embedding shell scripts, write backslash escapes literally (e.g. `printf '%s\0'`, not `printf '%s\\0'`).
 - Windows env var names are case-insensitive: for env-name comparisons, use `std.process.EnvMap.EnvNameHashContext{}.eql(a, b)` and validate WTF-8 via `std.unicode.wtf8ValidateSlice(...)` on Windows targets.
 - Zig HTTP: with `std.http.Client.fetch`, put `Authorization` in `privileged_headers` so it’s stripped on cross-domain redirects (e.g. GitHub Releases assets redirect to `objects.githubusercontent.com`).
+- Zig HTTP server: `std.net.Stream.Reader` uses `reader.interface()` (not a field); for request bodies use `io_reader.allocRemaining(allocator, std.io.Limit.limited(<max>))`.
 - When providing stdin while capturing stdout/stderr, write stdin concurrently (e.g. `std.Thread.spawn` + `child.collectOutput`) to avoid pipe deadlocks; guard `std.Thread.spawn` with `if (builtin.single_threaded) ...` to avoid compile errors in single-threaded builds.
 - Zig: `std.process.Child.StdIo` has no “redirect to file” option; implement output redirection via `.Pipe` + `std.Io.poll(...)` to drain stdout/stderr to files (and/or capture).
 - Stream-to-stream redirection (`:stderr :stdout`, `:stdout :stderr`) is implemented via `.Pipe` + forwarding, so redirected streams may not see a TTY (and interleaving can differ from true fd-dup semantics like `2>&1`).

@@ -266,6 +266,7 @@ Must:
 
 Should:
 - Local playground (CLI + optional web UI).
+- Status (prototype, 2026-01-19): Add `zsh-lisp playground` to start a local web UI that evaluates forms in a persistent session (captures `print`/`println` stdout/stderr with a cap and returns the last value).
 - WASM story:
   - run the interpreter in the browser
   - embed in other systems as a sandboxable runtime

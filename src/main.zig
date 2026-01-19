@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const zsh_lisp = @import("zsh_lisp");
+const playground = @import("playground.zig");
 const shebang = zsh_lisp.shebang;
 const shell_backend = zsh_lisp.shell_backend;
 
@@ -15,6 +16,7 @@ const help =
     \\  zsh-lisp run [--trace] [--trace-file <path>] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp koans [<dir>]
+    \\  zsh-lisp playground [--host <ip>] [--port <n>]
     \\  zsh-lisp repl
     \\  zsh-lisp shell
     \\  zsh-lisp lsp
@@ -39,6 +41,7 @@ const help =
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
     \\  - `shell` starts a shell-first interactive mode: run shell commandlines by default, and evaluate Lisp with `, <form>`.
+    \\  - `playground` starts a local web UI (default: 127.0.0.1 with an ephemeral port).
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `dap` runs a minimal Debug Adapter Protocol server over stdio (stop-on-error + stack traces).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
@@ -101,6 +104,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "koans")) {
         return runKoans(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "playground")) {
+        return runPlayground(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "repl")) {
@@ -6372,6 +6379,45 @@ fn runKoans(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     stdout.print("Initialized zsh-lisp koans in {s}/koans\n", .{path}) catch return 1;
     stdout.flush() catch return 1;
+    return 0;
+}
+
+fn runPlayground(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    var options: playground.Options = .{};
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--host")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            options.host = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            options.port = std.fmt.parseInt(u16, argSlice(args_z[i]), 10) catch return usageError();
+            i += 1;
+            continue;
+        }
+        return usageError();
+    }
+    if (i != args_z.len) return usageError();
+
+    playground.serve(allocator, options) catch |err| {
+        writeReplError(stderr, err);
+        return 1;
+    };
     return 0;
 }
 
