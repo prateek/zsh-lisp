@@ -3,6 +3,7 @@ const std = @import("std");
 const shebang = @import("../shebang.zig");
 const shell_backend = @import("../shell_backend.zig");
 const parse_cache = @import("parse_cache.zig");
+const reader = @import("reader.zig");
 const errors = @import("errors.zig");
 const printer = @import("printer.zig");
 const Env = @import("env.zig").Env;
@@ -32,6 +33,7 @@ const ExecContext = struct {
 threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
 threadlocal var active_exec_pipe_protocol_mode: bool = false;
+threadlocal var active_parse_cache_token_borrowed: bool = false;
 threadlocal var active_trace_writer: ?*std.io.Writer = null;
 threadlocal var active_stdout_writer: ?*std.io.Writer = null;
 threadlocal var active_stderr_writer: ?*std.io.Writer = null;
@@ -58,6 +60,40 @@ pub fn setExecPipeProtocolMode(enabled: bool) bool {
     const prev = active_exec_pipe_protocol_mode;
     active_exec_pipe_protocol_mode = enabled;
     return prev;
+}
+
+pub fn setParseCacheBorrowTokens(enabled: bool) bool {
+    const prev = active_parse_cache_token_borrowed;
+    active_parse_cache_token_borrowed = enabled;
+    return prev;
+}
+
+fn readCacheForFileAllocMaybeNoCopy(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?parse_cache.ReadCachedFileResult {
+    if (active_parse_cache_token_borrowed) {
+        return parse_cache.readCacheForFileNoCopyAlloc(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out);
+    }
+    return parse_cache.readCacheForFileAlloc(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out);
+}
+
+fn readAllWithSourceMapCachedMaybeNoCopy(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?parse_cache.CacheMeta,
+    cache_hit_out: ?*bool,
+) reader.ReadError!reader.ReadAllWithSourceMapResult {
+    if (active_parse_cache_token_borrowed) {
+        return parse_cache.readAllWithSourceMapCachedNoCopy(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out);
+    }
+    return parse_cache.readAllWithSourceMapCached(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out);
 }
 
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
@@ -393,12 +429,16 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     const stat = try std.fs.cwd().statFile(resolved_path);
     const mtime: i64 = @intCast(stat.mtime);
-    if (try parse_cache.readCacheForFileAlloc(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null)) |cached_const| {
+    const cached_opt = try readCacheForFileAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
+    if (cached_opt) |cached_const| {
         var cached = cached_const;
+        const skip_cached_cleanup = active_parse_cache_token_borrowed;
         defer {
-            for (cached.forms) |*form| form.deinit(allocator);
-            allocator.free(cached.forms);
-            cached.source_map.deinit(allocator);
+            if (!skip_cached_cleanup) {
+                for (cached.forms) |*form| form.deinit(allocator);
+                allocator.free(cached.forms);
+                cached.source_map.deinit(allocator);
+            }
         }
 
         const prev_ctx = errors.setSourceContext(.{
@@ -432,12 +472,16 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     });
     defer _ = errors.setSourceContext(prev_parse_ctx);
 
-    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
+    var cache_hit = false;
+    var parsed = try readAllWithSourceMapCachedMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
         .source_len = @intCast(source.len),
         .source_mtime = mtime,
         .base_offset = @intCast(base_offset),
-    }, null);
-    defer parsed.source_map.deinit(allocator);
+    }, &cache_hit);
+    const skip_cleanup = active_parse_cache_token_borrowed and cache_hit;
+    defer {
+        if (!skip_cleanup) parsed.source_map.deinit(allocator);
+    }
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,
         .source = source,
@@ -448,8 +492,10 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     const forms = parsed.forms;
     defer {
-        for (forms) |*form| form.deinit(allocator);
-        allocator.free(forms);
+        if (!skip_cleanup) {
+            for (forms) |*form| form.deinit(allocator);
+            allocator.free(forms);
+        }
     }
 
     var out = try evalForms(allocator, root, forms);
@@ -530,12 +576,16 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 
     const stat = try std.fs.cwd().statFile(resolved_path);
     const mtime: i64 = @intCast(stat.mtime);
-    if (try parse_cache.readCacheForFileAlloc(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null)) |cached_const| {
+    const cached_opt = try readCacheForFileAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
+    if (cached_opt) |cached_const| {
         var cached = cached_const;
+        const skip_cached_cleanup = active_parse_cache_token_borrowed;
         defer {
-            for (cached.forms) |*form| form.deinit(allocator);
-            allocator.free(cached.forms);
-            cached.source_map.deinit(allocator);
+            if (!skip_cached_cleanup) {
+                for (cached.forms) |*form| form.deinit(allocator);
+                allocator.free(cached.forms);
+                cached.source_map.deinit(allocator);
+            }
         }
 
         const prev_ctx = errors.setSourceContext(.{
@@ -578,12 +628,16 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     });
     defer _ = errors.setSourceContext(prev_parse_ctx);
 
-    var parsed = try parse_cache.readAllWithSourceMapCached(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
+    var cache_hit = false;
+    var parsed = try readAllWithSourceMapCachedMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, parts.rest, .{
         .source_len = @intCast(source.len),
         .source_mtime = mtime,
         .base_offset = @intCast(base_offset),
-    }, null);
-    defer parsed.source_map.deinit(allocator);
+    }, &cache_hit);
+    const skip_cleanup = active_parse_cache_token_borrowed and cache_hit;
+    defer {
+        if (!skip_cleanup) parsed.source_map.deinit(allocator);
+    }
     const prev_ctx = errors.setSourceContext(.{
         .source_path = resolved_path,
         .source = source,
@@ -594,8 +648,10 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 
     const forms = parsed.forms;
     defer {
-        for (forms) |*form| form.deinit(allocator);
-        allocator.free(forms);
+        if (!skip_cleanup) {
+            for (forms) |*form| form.deinit(allocator);
+            allocator.free(forms);
+        }
     }
 
     var out = try evalForms(allocator, root, forms);

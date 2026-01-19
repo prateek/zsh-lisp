@@ -42,6 +42,15 @@ const WireTag = enum(u8) {
     set = 10,
 };
 
+const TokenDecoding = enum {
+    owned,
+    /// Borrow token bytes directly from the cache file contents (no per-token allocation/copy).
+    ///
+    /// The caller must ensure the returned values are deinitialized using an allocator with
+    /// no-op `free` semantics (e.g. an arena allocator), since tokens are not individually owned.
+    borrowed,
+};
+
 pub fn readAllWithSourceMapCached(
     allocator: std.mem.Allocator,
     cache_root: std.fs.Dir,
@@ -49,6 +58,29 @@ pub fn readAllWithSourceMapCached(
     input: []const u8,
     cache_meta: ?CacheMeta,
     cache_hit_out: ?*bool,
+) reader.ReadError!reader.ReadAllWithSourceMapResult {
+    return readAllWithSourceMapCachedWithMode(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out, .owned);
+}
+
+pub fn readAllWithSourceMapCachedNoCopy(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?CacheMeta,
+    cache_hit_out: ?*bool,
+) reader.ReadError!reader.ReadAllWithSourceMapResult {
+    return readAllWithSourceMapCachedWithMode(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out, .borrowed);
+}
+
+fn readAllWithSourceMapCachedWithMode(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?CacheMeta,
+    cache_hit_out: ?*bool,
+    token_decoding: TokenDecoding,
 ) reader.ReadError!reader.ReadAllWithSourceMapResult {
     if (cache_hit_out) |out| out.* = false;
     const key_path = cache_key_path orelse return reader.readAllWithSourceMap(allocator, input);
@@ -62,7 +94,7 @@ pub fn readAllWithSourceMapCached(
     const cache_name = try cacheFileNameAlloc(allocator, path_hash);
     defer allocator.free(cache_name);
 
-    if (readCacheAlloc(allocator, cache_dir, cache_name, source_hash) catch null) |cached| {
+    if (readCacheAllocWithMode(allocator, cache_dir, cache_name, source_hash, token_decoding) catch null) |cached| {
         if (cache_hit_out) |out| out.* = true;
         if (cache_meta) |meta| {
             if (cached.meta.source_len != meta.source_len or cached.meta.source_mtime != meta.source_mtime or cached.meta.base_offset != meta.base_offset) {
@@ -100,6 +132,34 @@ pub fn readCacheForFileAlloc(
     source_mtime: i64,
     cache_hit_out: ?*bool,
 ) std.mem.Allocator.Error!?ReadCachedFileResult {
+    return readCacheForFileAllocWithMode(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out, .owned);
+}
+
+/// Like `readCacheForFileAlloc`, but avoids allocating/copying token bytes by borrowing slices
+/// directly from the cache file contents.
+///
+/// This is only safe when the caller deinitializes the returned values using an allocator with
+/// no-op `free` semantics (e.g. an arena allocator).
+pub fn readCacheForFileNoCopyAlloc(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?ReadCachedFileResult {
+    return readCacheForFileAllocWithMode(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out, .borrowed);
+}
+
+fn readCacheForFileAllocWithMode(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+    token_decoding: TokenDecoding,
+) std.mem.Allocator.Error!?ReadCachedFileResult {
     if (cache_hit_out) |out| out.* = false;
 
     const path_hash = blake3Hash(cache_key_path);
@@ -110,7 +170,7 @@ pub fn readCacheForFileAlloc(
     const cache_name = try cacheFileNameAlloc(allocator, path_hash);
     defer allocator.free(cache_name);
 
-    const cached = try readCacheAllocByMetadata(allocator, cache_dir, cache_name, source_len, source_mtime) orelse return null;
+    const cached = try readCacheAllocByMetadataWithMode(allocator, cache_dir, cache_name, source_len, source_mtime, token_decoding) orelse return null;
 
     if (cache_hit_out) |out| out.* = true;
     return .{
@@ -142,7 +202,12 @@ const DecodedForms = struct {
     source_map: SourceMap,
 };
 
-fn decodeFormsAlloc(allocator: std.mem.Allocator, r: *BytesReader, forms_len: usize) std.mem.Allocator.Error!?DecodedForms {
+fn decodeFormsAlloc(
+    allocator: std.mem.Allocator,
+    r: *BytesReader,
+    forms_len: usize,
+    token_decoding: TokenDecoding,
+) std.mem.Allocator.Error!?DecodedForms {
     var source_map: SourceMap = .empty;
     errdefer source_map.deinit(allocator);
 
@@ -154,7 +219,7 @@ fn decodeFormsAlloc(allocator: std.mem.Allocator, r: *BytesReader, forms_len: us
     errdefer deinitValuesPrefix(allocator, forms, i);
 
     while (i < forms_len) : (i += 1) {
-        forms[i] = readValueAlloc(allocator, r, &source_map) catch |err| switch (err) {
+        forms[i] = readValueAlloc(allocator, r, &source_map, token_decoding) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 deinitValuesPrefix(allocator, forms, i);
@@ -167,11 +232,12 @@ fn decodeFormsAlloc(allocator: std.mem.Allocator, r: *BytesReader, forms_len: us
     return .{ .forms = forms, .source_map = source_map };
 }
 
-fn readCacheAlloc(
+fn readCacheAllocWithMode(
     allocator: std.mem.Allocator,
     cache_dir: std.fs.Dir,
     cache_name: []const u8,
     expected_hash: [32]u8,
+    token_decoding: TokenDecoding,
 ) std.mem.Allocator.Error!?CacheContents {
     const file = cache_dir.openFile(cache_name, .{}) catch return null;
     defer file.close();
@@ -180,7 +246,8 @@ fn readCacheAlloc(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer allocator.free(bytes);
+    var keep_bytes = false;
+    defer if (!keep_bytes) allocator.free(bytes);
 
     var r: BytesReader = .{ .bytes = bytes };
 
@@ -202,7 +269,8 @@ fn readCacheAlloc(
     const forms_len_u32 = r.readIntLittle(u32) catch return null;
     const forms_len: usize = @intCast(forms_len_u32);
 
-    const decoded = try decodeFormsAlloc(allocator, &r, forms_len) orelse return null;
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len, token_decoding) orelse return null;
+    keep_bytes = token_decoding == .borrowed;
 
     return .{
         .forms = decoded.forms,
@@ -215,12 +283,13 @@ fn readCacheAlloc(
     };
 }
 
-fn readCacheAllocByMetadata(
+fn readCacheAllocByMetadataWithMode(
     allocator: std.mem.Allocator,
     cache_dir: std.fs.Dir,
     cache_name: []const u8,
     expected_source_len: u64,
     expected_source_mtime: i64,
+    token_decoding: TokenDecoding,
 ) std.mem.Allocator.Error!?CacheContents {
     const file = cache_dir.openFile(cache_name, .{}) catch return null;
     defer file.close();
@@ -229,7 +298,8 @@ fn readCacheAllocByMetadata(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer allocator.free(bytes);
+    var keep_bytes = false;
+    defer if (!keep_bytes) allocator.free(bytes);
 
     var r: BytesReader = .{ .bytes = bytes };
 
@@ -250,7 +320,8 @@ fn readCacheAllocByMetadata(
     const forms_len_u32 = r.readIntLittle(u32) catch return null;
     const forms_len: usize = @intCast(forms_len_u32);
 
-    const decoded = try decodeFormsAlloc(allocator, &r, forms_len) orelse return null;
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len, token_decoding) orelse return null;
+    keep_bytes = token_decoding == .borrowed;
 
     return .{
         .forms = decoded.forms,
@@ -365,7 +436,12 @@ fn writeToken(w: *std.io.Writer, source_map: *const SourceMap, buf: []const u8) 
     try writeIntLittle(w, u32, @intCast(span.end));
 }
 
-fn readValueAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap) DecodeError!Value {
+fn readValueAlloc(
+    allocator: std.mem.Allocator,
+    r: *BytesReader,
+    source_map: *SourceMap,
+    token_decoding: TokenDecoding,
+) DecodeError!Value {
     const tag_byte = try r.readByte();
     if (tag_byte > @intFromEnum(WireTag.set)) return error.InvalidCache;
     const tag: WireTag = @enumFromInt(tag_byte);
@@ -379,17 +455,22 @@ fn readValueAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *So
             const f: f64 = @bitCast(bits);
             break :blk .{ .float = f };
         },
-        .string => .{ .string = try readTokenAlloc(allocator, r, source_map) },
-        .symbol => .{ .symbol = try readTokenAlloc(allocator, r, source_map) },
-        .keyword => .{ .keyword = try readTokenAlloc(allocator, r, source_map) },
-        .list => .{ .list = try readValuesAlloc(allocator, r, source_map) },
-        .vector => .{ .vector = try readValuesAlloc(allocator, r, source_map) },
-        .set => .{ .set = try readValuesAlloc(allocator, r, source_map) },
-        .map => .{ .map = try readEntriesAlloc(allocator, r, source_map) },
+        .string => .{ .string = try readToken(allocator, r, source_map, token_decoding) },
+        .symbol => .{ .symbol = try readToken(allocator, r, source_map, token_decoding) },
+        .keyword => .{ .keyword = try readToken(allocator, r, source_map, token_decoding) },
+        .list => .{ .list = try readValuesAlloc(allocator, r, source_map, token_decoding) },
+        .vector => .{ .vector = try readValuesAlloc(allocator, r, source_map, token_decoding) },
+        .set => .{ .set = try readValuesAlloc(allocator, r, source_map, token_decoding) },
+        .map => .{ .map = try readEntriesAlloc(allocator, r, source_map, token_decoding) },
     };
 }
 
-fn readValuesAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap) DecodeError![]Value {
+fn readValuesAlloc(
+    allocator: std.mem.Allocator,
+    r: *BytesReader,
+    source_map: *SourceMap,
+    token_decoding: TokenDecoding,
+) DecodeError![]Value {
     const len_u32 = try r.readIntLittle(u32);
     const len: usize = @intCast(len_u32);
 
@@ -401,13 +482,18 @@ fn readValuesAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *S
     }
 
     while (i < len) : (i += 1) {
-        out[i] = try readValueAlloc(allocator, r, source_map);
+        out[i] = try readValueAlloc(allocator, r, source_map, token_decoding);
     }
 
     return out;
 }
 
-fn readEntriesAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap) DecodeError![]MapEntry {
+fn readEntriesAlloc(
+    allocator: std.mem.Allocator,
+    r: *BytesReader,
+    source_map: *SourceMap,
+    token_decoding: TokenDecoding,
+) DecodeError![]MapEntry {
     const len_u32 = try r.readIntLittle(u32);
     const len: usize = @intCast(len_u32);
 
@@ -422,19 +508,37 @@ fn readEntriesAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *
     }
 
     while (i < len) : (i += 1) {
-        var key = try readValueAlloc(allocator, r, source_map);
+        var key = try readValueAlloc(allocator, r, source_map, token_decoding);
         errdefer key.deinit(allocator);
-        const value = try readValueAlloc(allocator, r, source_map);
+        const value = try readValueAlloc(allocator, r, source_map, token_decoding);
         out[i] = .{ .key = key, .value = value };
     }
 
     return out;
 }
 
+fn readToken(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap, token_decoding: TokenDecoding) DecodeError![]u8 {
+    return switch (token_decoding) {
+        .owned => readTokenAlloc(allocator, r, source_map),
+        .borrowed => readTokenBorrowed(allocator, r, source_map),
+    };
+}
+
 fn readTokenAlloc(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap) DecodeError![]u8 {
     const token_bytes = try readBytesAlloc(allocator, r);
     errdefer allocator.free(token_bytes);
 
+    const start = try r.readIntLittle(u32);
+    const end = try r.readIntLittle(u32);
+    try source_map.put(allocator, .{ .ptr = @intFromPtr(token_bytes.ptr), .len = token_bytes.len }, .{
+        .start = @intCast(start),
+        .end = @intCast(end),
+    });
+    return token_bytes;
+}
+
+fn readTokenBorrowed(allocator: std.mem.Allocator, r: *BytesReader, source_map: *SourceMap) DecodeError![]u8 {
+    const token_bytes = try readBytesBorrowed(r);
     const start = try r.readIntLittle(u32);
     const end = try r.readIntLittle(u32);
     try source_map.put(allocator, .{ .ptr = @intFromPtr(token_bytes.ptr), .len = token_bytes.len }, .{
@@ -454,6 +558,13 @@ fn readBytesAlloc(allocator: std.mem.Allocator, r: *BytesReader) DecodeError![]u
     const len: usize = @intCast(len_u32);
     const bytes = try r.readBytes(len);
     return try allocator.dupe(u8, bytes);
+}
+
+fn readBytesBorrowed(r: *BytesReader) DecodeError![]u8 {
+    const len_u32 = try r.readIntLittle(u32);
+    const len: usize = @intCast(len_u32);
+    const bytes = try r.readBytes(len);
+    return @constCast(bytes);
 }
 
 fn writeIntLittle(w: *std.io.Writer, comptime T: type, value: T) !void {
@@ -538,6 +649,38 @@ test "readAllWithSourceMapCached writes and reads cache with spans" {
     try std.testing.expect(bar_span != null);
     try std.testing.expectEqual(@as(usize, 9), bar_span.?.start);
     try std.testing.expectEqual(@as(usize, 12), bar_span.?.end);
+}
+
+test "readAllWithSourceMapCachedNoCopy reads cache under arena allocator" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const input = "(foo 1)\n(bar)";
+
+    {
+        var hit = false;
+        var parsed = try readAllWithSourceMapCached(allocator, tmp.dir, "main.zl", input, null, &hit);
+        try std.testing.expect(!hit);
+        defer {
+            for (parsed.forms) |*form| form.deinit(allocator);
+            allocator.free(parsed.forms);
+            parsed.source_map.deinit(allocator);
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var hit = false;
+    const parsed = try readAllWithSourceMapCachedNoCopy(arena_allocator, tmp.dir, "main.zl", input, null, &hit);
+    try std.testing.expect(hit);
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.forms.len);
+    try std.testing.expect(std.meta.activeTag(parsed.forms[0]) == .list);
+    try std.testing.expect(std.meta.activeTag(parsed.forms[1]) == .list);
 }
 
 test "readAllWithSourceMapCached updates cache metadata on hash hit" {

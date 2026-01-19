@@ -672,7 +672,7 @@ fn runScriptWithIoInner(
         defer arena.deinit();
         const arena_allocator = arena.allocator();
 
-        const cached_opt = zsh_lisp.lisp.readCacheForFileAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null) catch |err| {
+        const cached_opt = zsh_lisp.lisp.readCacheForFileNoCopyAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null) catch |err| {
             writeReplError(stderr, err);
             return 1;
         };
@@ -6584,6 +6584,9 @@ fn runProgram(
     defer arena.deinit();
     const arena_allocator = arena.allocator();
 
+    const prev_parse_cache_mode = zsh_lisp.lisp.setParseCacheBorrowTokens(true);
+    defer _ = zsh_lisp.lisp.setParseCacheBorrowTokens(prev_parse_cache_mode);
+
     const env = try zsh_lisp.lisp.initCoreEnv(arena_allocator);
     defer env.teardown();
 
@@ -6635,7 +6638,7 @@ fn runProgram(
         .base_offset = @intCast(base_offset),
     } else null;
 
-    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCached(arena_allocator, std.fs.cwd(), cache_key, parts.rest, cache_meta, null);
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopy(arena_allocator, std.fs.cwd(), cache_key, parts.rest, cache_meta, null);
 
     const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
         .source_path = source_path,
@@ -6664,6 +6667,9 @@ fn runCachedProgram(
     stderr: *std.io.Writer,
     options: RunProgramOptions,
 ) anyerror!void {
+    const prev_parse_cache_mode = zsh_lisp.lisp.setParseCacheBorrowTokens(true);
+    defer _ = zsh_lisp.lisp.setParseCacheBorrowTokens(prev_parse_cache_mode);
+
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
