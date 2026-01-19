@@ -686,7 +686,7 @@ fn evalWithExecStub(allocator: std.mem.Allocator, env: *Env, items: []const Valu
     };
     defer active_exec_stub = prev_stub;
 
-    return evalForms(allocator, env, items[2..]);
+    return evalFormsCompiled(allocator, env, items[2..]);
 }
 
 fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -739,7 +739,7 @@ fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
     active_exec_context = &ctx;
     defer active_exec_context = prev;
 
-    return evalForms(allocator, env, items[2..]);
+    return evalFormsCompiled(allocator, env, items[2..]);
 }
 
 fn evalDef(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
@@ -1073,6 +1073,16 @@ fn evalForms(allocator: std.mem.Allocator, env: *Env, forms: []const Value) anye
     }
 
     return last;
+}
+
+pub fn evalFormsCompiled(allocator: std.mem.Allocator, env: *Env, forms: []const Value) anyerror!Value {
+    if (forms.len == 0) return .nil;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const compiled = try compileExprSlice(arena.allocator(), forms);
+    return evalCompiledForms(allocator, env, compiled);
 }
 
 fn compileLambdaBody(func: *Lambda) std.mem.Allocator.Error!void {

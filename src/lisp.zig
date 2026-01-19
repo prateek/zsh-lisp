@@ -18,6 +18,7 @@ pub const readCacheForFileAlloc = @import("lisp/parse_cache.zig").readCacheForFi
 pub const readCacheForFileNoCopyAlloc = @import("lisp/parse_cache.zig").readCacheForFileNoCopyAlloc;
 pub const Env = @import("lisp/env.zig").Env;
 pub const eval = @import("lisp/eval.zig").eval;
+pub const evalFormsCompiled = @import("lisp/eval.zig").evalFormsCompiled;
 pub const callLambda = @import("lisp/eval.zig").callLambda;
 pub const initCoreEnv = @import("lisp/eval.zig").initCoreEnv;
 pub const setLoadDirFromPath = @import("lisp/eval.zig").setLoadDirFromPath;

@@ -724,16 +724,7 @@ fn evalTopLevelForms(
         return zsh_lisp.lisp.eval(allocator, env, .{ .list = list_items });
     }
 
-    var last: zsh_lisp.lisp.Value = .nil;
-    errdefer last.deinit(allocator);
-
-    for (forms) |form| {
-        const next = try zsh_lisp.lisp.eval(allocator, env, form);
-        last.deinit(allocator);
-        last = next;
-    }
-
-    return last;
+    return zsh_lisp.lisp.evalFormsCompiled(allocator, env, forms);
 }
 
 fn runBench(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
