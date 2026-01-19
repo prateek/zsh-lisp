@@ -245,6 +245,7 @@ Must:
 - Status (prototype, 2026-01-19): Load an embedded prelude (`src/assets/prelude.zl`) during `initCoreEnv` and cache its parsed/compiled forms in the on-disk parse cache; expose prelude helpers (`inc`/`dec`/`not`) via symbol-resolution fallback.
 - Status (prototype, 2026-01-19): Store compiled top-level forms in the on-disk parse cache and reuse them on cache hits for `run` and `load`/`require` to skip per-run compilation.
 - Status (prototype, 2026-01-19): Reduce compiled-eval overhead by skipping compilation of quoted subtrees and non-compiled special forms (they fall back to the interpreter).
+- Status (prototype, 2026-01-19): Reduce compiled-eval call overhead by evaluating small argument lists without per-call heap allocations (stack fast path).
 - Status (prototype, 2026-01-19): Evaluate `load`/`require` file forms via the compiled evaluator (`evalFormsCompiled`) for faster module loading (especially parse-cache hits).
 - Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec`, `with-exec-stub`, and `with-pipe-stub` also evaluate their bodies via the compiled evaluator.
 - Status (prototype, 2026-01-19): Speed up warm `run`/`load`/`require` parse-cache hits by decoding cached tokens without per-token allocations/copies (borrow slices from the cache file bytes under an arena allocator).

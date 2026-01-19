@@ -1474,7 +1474,37 @@ fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
         else => {},
     }
 
-    const args = try evalCompiledValues(allocator, env, list.compiled_items[1..]);
+    const compiled_args = list.compiled_items[1..];
+    const stack_args_max: usize = 8;
+
+    if (compiled_args.len <= stack_args_max) {
+        var stack_args: [stack_args_max]Value = undefined;
+        var stack_args_len: usize = 0;
+
+        {
+            errdefer {
+                for (stack_args[0..stack_args_len]) |*arg| arg.deinit(allocator);
+            }
+
+            for (compiled_args) |arg| {
+                stack_args[stack_args_len] = try evalCompiled(allocator, env, arg);
+                stack_args_len += 1;
+            }
+        }
+
+        const args = stack_args[0..stack_args_len];
+        defer {
+            for (args) |*arg| arg.deinit(allocator);
+        }
+
+        return switch (op) {
+            .builtin => |func| try func(allocator, args),
+            .lambda => |func| try callLambda(allocator, null, func, args),
+            else => error.NotCallable,
+        };
+    }
+
+    const args = try evalCompiledValues(allocator, env, compiled_args);
     defer deinitValues(allocator, args);
 
     return switch (op) {
@@ -8819,6 +8849,24 @@ test "fn* bodies compile lazily on first call" {
     try std.testing.expectEqual(@as(i64, 42), called.integer);
 
     try std.testing.expect(lambda.compiled != null);
+}
+
+test "compiled calls handle stack and heap args paths" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "((fn* [] (+ 1 2 3 4 5 6 7 8)))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 36), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "((fn* [] (+ 1 2 3 4 5 6 7 8 9)))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 45), out.integer);
+    }
 }
 
 test "compileExpr skips work for quote and non-compiled forms" {

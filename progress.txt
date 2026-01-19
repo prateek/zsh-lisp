@@ -150,3 +150,4 @@
 2026-01-19 10:12 Add `exec` option `:capture-shell-state` to capture `$PWD` + exported env deltas from shell commandlines + tests + LSP keyword docs
 2026-01-19 10:42 `fmt` preserves top-level `;` comments (still refuses in-form comments unless `--drop-comments`) + tests
 2026-01-19 11:02 Add regression tests for immutable collection ops (`assoc`/`dissoc`/`conj`)
+2026-01-19 11:20 Optimize compiled evaluator calls by avoiding per-call heap allocations for small arities (stack args fast path) + test
