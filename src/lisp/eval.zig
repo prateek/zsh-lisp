@@ -11,6 +11,9 @@ const MapEntry = @import("value.zig").MapEntry;
 const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
+const prelude_cache_key_path = "zsh-lisp:prelude";
+const prelude_source = @embedFile("../assets/prelude.zl");
+
 const test_registry_name = "__zsh_lisp_tests__";
 const fixtures_binding_name = "__zsh_lisp_fixtures__";
 const namespace_binding_name = "__zsh_lisp_ns__";
@@ -110,6 +113,78 @@ fn readAllWithSourceMapCachedMaybeNoCopy(
     return parse_cache.readAllWithSourceMapCached(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out);
 }
 
+fn readAllWithSourceMapCachedCompiledMaybeNoCopy(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?parse_cache.CacheMeta,
+    cache_hit_out: ?*bool,
+) reader.ReadError!parse_cache.ReadAllWithSourceMapCachedCompiledResult {
+    if (active_parse_cache_token_borrowed) {
+        return parse_cache.readAllWithSourceMapCachedNoCopyCompiled(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out);
+    }
+    return parse_cache.readAllWithSourceMapCachedCompiled(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out);
+}
+
+fn loadPrelude(allocator: std.mem.Allocator, env: *Env) anyerror!void {
+    if (prelude_source.len == 0) return;
+
+    const root = rootEnv(env);
+    var prev_ns: Value = .nil;
+    var had_prev_ns = false;
+    if (root.get(namespace_binding_name)) |ns_value| {
+        prev_ns = try ns_value.clone(allocator);
+        had_prev_ns = true;
+    }
+    defer prev_ns.deinit(allocator);
+    errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
+
+    const prev_parse_ctx = errors.setSourceContext(.{
+        .source_path = prelude_cache_key_path,
+        .source = prelude_source,
+        .base_offset = 0,
+        .source_map = null,
+    });
+    defer _ = errors.setSourceContext(prev_parse_ctx);
+
+    var parsed = try readAllWithSourceMapCachedCompiledMaybeNoCopy(
+        allocator,
+        std.fs.cwd(),
+        prelude_cache_key_path,
+        prelude_source,
+        .{
+            .source_len = @intCast(prelude_source.len),
+            .source_mtime = 0,
+            .base_offset = 0,
+        },
+        null,
+    );
+    defer {
+        if (parsed.compiled_forms) |compiled| parse_cache.deinitCompiledExprs(allocator, compiled);
+
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const prev_eval_ctx = errors.setSourceContext(.{
+        .source_path = prelude_cache_key_path,
+        .source = prelude_source,
+        .base_offset = 0,
+        .source_map = &parsed.source_map,
+    });
+    defer _ = errors.setSourceContext(prev_eval_ctx);
+
+    var out = if (parsed.compiled_forms) |compiled|
+        try evalCompiledForms(allocator, env, compiled)
+    else
+        try evalFormsCompiled(allocator, env, parsed.forms);
+    out.deinit(allocator);
+
+    try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+}
+
 pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
     const env = try Env.create(allocator, null);
     errdefer env.deinit();
@@ -168,6 +243,8 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
 
     const args_items = try allocator.alloc(Value, 0);
     try env.setOwnedStatic("*args*", .{ .vector = args_items });
+
+    try loadPrelude(allocator, env);
 
     return env;
 }
@@ -1720,8 +1797,28 @@ fn resolveSymbol(allocator: std.mem.Allocator, env: *Env, name: []const u8) anye
         if (env.get(aliased)) |bound| return bound;
     }
 
-    const qualified = try qualifiedNameAlloc(allocator, env, name) orelse return null;
-    defer allocator.free(qualified);
+    if (try qualifiedNameAlloc(allocator, env, name)) |qualified| {
+        defer allocator.free(qualified);
+        if (env.get(qualified)) |bound| return bound;
+    }
+
+    if (std.mem.indexOfScalar(u8, name, '/') == null) {
+        if (resolvePreludeSymbol(env, name)) |bound| return bound;
+    }
+
+    return null;
+}
+
+fn resolvePreludeSymbol(env: *Env, name: []const u8) ?Value {
+    const qualified = if (std.mem.eql(u8, name, "inc"))
+        "zsh_lisp.core/inc"
+    else if (std.mem.eql(u8, name, "dec"))
+        "zsh_lisp.core/dec"
+    else if (std.mem.eql(u8, name, "not"))
+        "zsh_lisp.core/not"
+    else
+        return null;
+
     return env.get(qualified);
 }
 
@@ -6826,6 +6923,30 @@ test "initCoreEnv defines *args* as empty vector" {
     defer out.deinit(allocator);
     try std.testing.expect(std.meta.activeTag(out) == .vector);
     try std.testing.expectEqual(@as(usize, 0), out.vector.len);
+}
+
+test "initCoreEnv loads prelude helpers" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(inc 1)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(dec 2)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(not nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(out.boolean);
+    }
 }
 
 test "str concatenates values into a string" {

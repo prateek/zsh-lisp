@@ -141,3 +141,4 @@
 2026-01-19 05:24 Add `zsh-lisp shell` flags: `--shell-backend`/`--shell-bin`/`--shell-rc` (plumb into shell exec) + tests
 2026-01-19 05:49 Extend `wait` to accept multiple pids (args or vector) and return a vector of results + tests
 2026-01-19 06:44 Cache compiled top-level forms in `.zlpc` and reuse them on parse-cache hits to skip compilation (run/load/require) + tests
+2026-01-19 07:19 Add embedded prelude snapshot (cached in parse cache) + expose `inc`/`dec`/`not` via prelude symbol resolution + tests

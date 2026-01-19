@@ -47,6 +47,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - When adding a new special form: also update the compiled-eval path (`compileListKind` / `evalCompiledList`) in `src/lisp/eval.zig` (lambda bodies run through cached compiled IR).
 - When adding a new special form: also update LSP completion/hover lists in `src/main.zig` (`addStaticCompletionCandidates`, `staticHoverMarkdownForSymbol`) so editors can discover it.
 - When adding a new core builtin: update `initCoreEnv` (`src/lisp/eval.zig`), checker core symbols (`src/lisp/check.zig` `Scope.defineCore`), and LSP completion/hover lists in `src/main.zig`.
+- Core prelude lives in `src/assets/prelude.zl` (embedded + loaded in `initCoreEnv`); exported helpers are surfaced via `resolvePreludeSymbol` (avoid unqualified bindings that would shadow ns-qualified macros).
 - Zsh: `status` is a read-only special parameter; avoid `status=...` in `--shell` snippets/tests (use `st`/`code` instead).
 - Lisp can run zsh commandlines: `(exec {:shell true} "echo hello | sed 's/hello/world/'")`
 - `exec` capture is capped by default; override with `zig build run -- exec --max-output-bytes 2000000 -- <cmd> ...` or `(exec {:max-output-bytes 2000000} <cmd> ...)`.

@@ -1,0 +1,4 @@
+(ns zsh_lisp.core)
+(def! inc (fn* [x] (+ x 1)))
+(def! dec (fn* [x] (- x 1)))
+(def! not (fn* [x] (if x false true)))

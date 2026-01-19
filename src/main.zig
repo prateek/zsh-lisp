@@ -4213,6 +4213,9 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "*")) return "`*` — multiply numbers.";
     if (std.mem.eql(u8, name, "/")) return "`/` — divide numbers.";
     if (std.mem.eql(u8, name, "=")) return "`=` — structural equality.";
+    if (std.mem.eql(u8, name, "inc")) return "`inc` — add 1.\n\nExample: `(inc 41)`";
+    if (std.mem.eql(u8, name, "dec")) return "`dec` — subtract 1.\n\nExample: `(dec 2)`";
+    if (std.mem.eql(u8, name, "not")) return "`not` — logical negation (based on truthiness).\n\nExample: `(not nil)`";
     if (std.mem.eql(u8, name, "count")) return "`count` — number of items in a collection.\n\nExample: `(count [1 2 3])`";
     if (std.mem.eql(u8, name, "first")) return "`first` — first element of a list/vector, or nil.\n\nExample: `(first [1 2 3])`";
     if (std.mem.eql(u8, name, "rest")) return "`rest` — list of all but the first element.\n\nExample: `(rest [1 2 3])`";
@@ -5517,6 +5520,9 @@ fn addStaticCompletionCandidates(
         "*",
         "/",
         "=",
+        "inc",
+        "dec",
+        "not",
         "count",
         "first",
         "rest",
