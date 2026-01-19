@@ -139,6 +139,7 @@ Must:
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
   - Status (prototype, 2026-01-18): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error`, `:message`, and `:trace` frames).
   - Status (prototype, 2026-01-18): Add `zsh-lisp shell` for a shell-first interactive mode (runs shell commandlines by default; evaluate Lisp with `, <form>`).
+  - Status (prototype, 2026-01-19): `zsh-lisp shell` persists the working directory across shell commandlines by capturing the child shell’s `$PWD` and passing it as `:cwd` for subsequent runs.
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
   - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.

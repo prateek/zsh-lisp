@@ -130,3 +130,4 @@
 2026-01-18 23:58 Add `zsh-lisp dap` (minimal Debug Adapter Protocol server; stop-on-error + `stackTrace`) + add protocol-mode `exec`/`pipe` stdio capture to avoid corrupting DAP output + tests
 2026-01-19 00:30 Add LSP semantic tokens (`textDocument/semanticTokens/full`) for syntax highlighting + tests
 2026-01-19 01:01 Speed up warm run/load/require parse-cache hits by borrowing token slices from cache bytes (no per-token allocations)
+2026-01-19 01:39 Shell mode: persist working directory across shell commandlines (capture `$PWD` and pass `:cwd`) + tests

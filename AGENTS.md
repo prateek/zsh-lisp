@@ -68,6 +68,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15: if you hit `comptime-only type 'comptime_int' depends on runtime control flow`, cast `if` branches to a runtime int type (e.g. `const n: usize = if (cond) 2 else 0`).
 - Zig 0.15 `std.ArrayList` has no `.init`; use `std.array_list.Managed(T).init(allocator)` (or the new unmanaged API with `std.ArrayList(T).empty` + allocator args).
 - Zig: `if (maybe_dir) |dir| { ... }` captures `dir` as `const`; to call methods requiring `*std.fs.Dir` (like `close()`), use `var tmp = dir; defer tmp.close();`.
+- Zig fs: for temp/sidecar files, prefer `std.fs.File.CreateFlags{ .exclusive = true, .mode = if (builtin.os.tag == .windows) 0 else 0o600 }` to avoid collisions and keep them private.
 - Zig std I/O: `std.fs.File.writer()` is positional; for append-style writes use `file.writerStreaming(&buf)` (or keep a single Writer) so you don’t keep writing at offset 0.
 - Zig std I/O: `std.fs.File.Writer` has no `.flush()`; use `writer.interface.flush()` (or flush via a `*std.io.Writer`).
 - Trace events (`:trace`) write to the trace writer (`zsh_lisp.lisp.setTraceWriter`); `setStderrWriter` doesn’t affect it (default: process stderr).

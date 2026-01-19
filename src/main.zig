@@ -7559,6 +7559,103 @@ fn runShell(allocator: std.mem.Allocator) u8 {
     return runInteractive(allocator, .shell);
 }
 
+const ShellModeState = struct {
+    cwd: ?[]u8,
+    tmp_dir: []u8,
+    pwd_file_name: []u8,
+    pwd_file_path: []u8,
+
+    fn init(allocator: std.mem.Allocator) !ShellModeState {
+        const cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch null;
+        errdefer if (cwd) |p| allocator.free(p);
+
+        var tmp_dir = try getTempDirPathAlloc(allocator);
+        errdefer allocator.free(tmp_dir);
+
+        if (!std.fs.path.isAbsolute(tmp_dir)) {
+            const tmp_dir_abs = std.fs.cwd().realpathAlloc(allocator, tmp_dir) catch null;
+            if (tmp_dir_abs) |abs| {
+                allocator.free(tmp_dir);
+                tmp_dir = abs;
+            }
+        }
+
+        var nonce: [8]u8 = undefined;
+        std.crypto.random.bytes(&nonce);
+        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+
+        const pwd_file_name = try std.fmt.allocPrint(allocator, "zsh-lisp-shell-pwd-{s}.txt", .{nonce_hex[0..]});
+        errdefer allocator.free(pwd_file_name);
+
+        const pwd_file_path = try std.fs.path.join(allocator, &.{ tmp_dir, pwd_file_name });
+        errdefer allocator.free(pwd_file_path);
+
+        {
+            const flags: std.fs.File.CreateFlags = .{
+                .truncate = true,
+                .exclusive = true,
+                .mode = if (builtin.os.tag == .windows) 0 else 0o600,
+            };
+            var file = try std.fs.createFileAbsolute(pwd_file_path, flags);
+            file.close();
+        }
+
+        return .{
+            .cwd = cwd,
+            .tmp_dir = tmp_dir,
+            .pwd_file_name = pwd_file_name,
+            .pwd_file_path = pwd_file_path,
+        };
+    }
+
+    fn deinit(self: *ShellModeState, allocator: std.mem.Allocator) void {
+        if (std.fs.openDirAbsolute(self.tmp_dir, .{}) catch null) |dir| {
+            var tmp = dir;
+            defer tmp.close();
+            tmp.deleteFile(self.pwd_file_name) catch {};
+        }
+
+        if (self.cwd) |cwd| allocator.free(cwd);
+        allocator.free(self.tmp_dir);
+        allocator.free(self.pwd_file_name);
+        allocator.free(self.pwd_file_path);
+    }
+
+    fn clearPwdFile(self: *ShellModeState) void {
+        const flags: std.fs.File.CreateFlags = .{ .truncate = true, .mode = if (builtin.os.tag == .windows) 0 else 0o600 };
+        var file = std.fs.createFileAbsolute(self.pwd_file_path, flags) catch return;
+        file.close();
+    }
+
+    fn updateCwdFromPwdFile(self: *ShellModeState, allocator: std.mem.Allocator) void {
+        var file = std.fs.openFileAbsolute(self.pwd_file_path, .{}) catch return;
+        defer file.close();
+
+        const bytes = file.readToEndAlloc(allocator, 64 * 1024) catch return;
+        defer allocator.free(bytes);
+
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (self.cwd) |old| {
+            if (std.mem.eql(u8, old, trimmed)) return;
+        }
+
+        const new_cwd = allocator.dupe(u8, trimmed) catch return;
+        if (self.cwd) |old| allocator.free(old);
+        self.cwd = new_cwd;
+    }
+};
+
+fn getTempDirPathAlloc(allocator: std.mem.Allocator) ![]u8 {
+    if (std.process.getEnvVarOwned(allocator, "TMPDIR") catch null) |tmpdir| return tmpdir;
+    if (builtin.os.tag == .windows) {
+        if (std.process.getEnvVarOwned(allocator, "TEMP") catch null) |tmpdir| return tmpdir;
+        if (std.process.getEnvVarOwned(allocator, "TMP") catch null) |tmpdir| return tmpdir;
+        return try allocator.dupe(u8, ".");
+    }
+    return try allocator.dupe(u8, "/tmp");
+}
+
 fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
@@ -7613,6 +7710,10 @@ fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
     defer buffer.deinit();
     var buffer_consumed: usize = 0;
     var lisp_history_prefix: ?[]const u8 = null;
+
+    var shell_state: ?ShellModeState = null;
+    if (mode == .shell) shell_state = ShellModeState.init(allocator) catch null;
+    defer if (shell_state) |*state| state.deinit(allocator);
 
     while (true) {
         const awaiting_more = buffer_consumed < buffer.items.len;
@@ -7704,7 +7805,10 @@ fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
                     if (raw_mode) |*term_mode| term_mode.enterExecMode();
                     defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
-                    replRunShellCommand(allocator, env, shell_cmdline) catch |err| {
+                    (if (shell_state) |*state|
+                        replRunShellCommandWithCwdTracking(allocator, env, state, shell_cmdline)
+                    else
+                        replRunShellCommand(allocator, env, shell_cmdline)) catch |err| {
                         replRememberError(allocator, env, stderr, err);
                     };
                     continue;
@@ -7812,12 +7916,64 @@ fn replShellCommand(trimmed: []const u8) ?[]const u8 {
     return std.mem.trimLeft(u8, trimmed[3..], " \t");
 }
 
+fn replRunShellCommandWithCwdTracking(
+    allocator: std.mem.Allocator,
+    env: *zsh_lisp.lisp.Env,
+    shell_state: *ShellModeState,
+    cmdline: []const u8,
+) anyerror!void {
+    shell_state.clearPwdFile();
+
+    const wrapped_cmdline = shellWrapCmdlineCapturePwdAlloc(allocator, cmdline, shell_state.pwd_file_path) catch null;
+    defer if (wrapped_cmdline) |s| allocator.free(s);
+
+    var form = try replShellExecFormOwned(allocator, wrapped_cmdline orelse cmdline, shell_state.cwd);
+    defer form.deinit(allocator);
+
+    var out = try zsh_lisp.lisp.eval(allocator, env, form);
+    replRememberValue(allocator, env, out);
+    out = .nil;
+
+    shell_state.updateCwdFromPwdFile(allocator);
+}
+
+fn shellWrapCmdlineCapturePwdAlloc(
+    allocator: std.mem.Allocator,
+    cmdline: []const u8,
+    pwd_file_path: []const u8,
+) ![]u8 {
+    const quoted_path = try shellSingleQuoteAlloc(allocator, pwd_file_path);
+    defer allocator.free(quoted_path);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\nst=$?\nprintf '%s\\n' \"$PWD\" >| {s}\nexit $st\n",
+        .{ cmdline, quoted_path },
+    );
+}
+
+fn shellSingleQuoteAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    try out.append('\'');
+    for (input) |b| {
+        if (b == '\'') {
+            try out.appendSlice("'\"'\"'");
+        } else {
+            try out.append(b);
+        }
+    }
+    try out.append('\'');
+    return out.toOwnedSlice();
+}
+
 fn replRunShellCommand(
     allocator: std.mem.Allocator,
     env: *zsh_lisp.lisp.Env,
     cmdline: []const u8,
 ) anyerror!void {
-    var form = try replShellExecFormOwned(allocator, cmdline);
+    var form = try replShellExecFormOwned(allocator, cmdline, null);
     defer form.deinit(allocator);
 
     var out = try zsh_lisp.lisp.eval(allocator, env, form);
@@ -7825,7 +7981,7 @@ fn replRunShellCommand(
     out = .nil;
 }
 
-fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8) !zsh_lisp.lisp.Value {
+fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8, cwd: ?[]const u8) !zsh_lisp.lisp.Value {
     const Value = zsh_lisp.lisp.Value;
 
     const list_items = try allocator.alloc(Value, 3);
@@ -7836,13 +7992,14 @@ fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8) !zs
     for (list_items) |*item| item.* = .nil;
 
     list_items[0] = .{ .symbol = try allocator.dupe(u8, "exec") };
-    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator) };
+    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator, cwd) };
     list_items[2] = .{ .string = try allocator.dupe(u8, cmdline) };
     return .{ .list = list_items };
 }
 
-fn replShellExecOptionsOwned(allocator: std.mem.Allocator) ![]zsh_lisp.lisp.MapEntry {
-    const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, 3);
+fn replShellExecOptionsOwned(allocator: std.mem.Allocator, cwd: ?[]const u8) ![]zsh_lisp.lisp.MapEntry {
+    const entries_len: usize = if (cwd != null) 4 else 3;
+    const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, entries_len);
     errdefer {
         for (entries) |*entry| {
             entry.key.deinit(allocator);
@@ -7864,6 +8021,13 @@ fn replShellExecOptionsOwned(allocator: std.mem.Allocator) ![]zsh_lisp.lisp.MapE
         .key = .{ .keyword = try allocator.dupe(u8, "check") },
         .value = .{ .boolean = false },
     };
+
+    if (cwd) |path| {
+        entries[3] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "cwd") },
+            .value = .{ .string = try allocator.dupe(u8, path) },
+        };
+    }
 
     return entries;
 }
@@ -9335,7 +9499,7 @@ test "repl :sh parses and runs shell exec" {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
-    var form = try replShellExecFormOwned(allocator, "HELLO");
+    var form = try replShellExecFormOwned(allocator, "HELLO", null);
     defer form.deinit(allocator);
 
     const list_items = switch (form) {
@@ -9415,6 +9579,52 @@ test "repl :sh parses and runs shell exec" {
 
     try std.testing.expectEqual(@as(i64, 0), exit_code orelse return error.TestExpectedEqual);
     try std.testing.expectEqualStrings("-f -o pipefail -c HELLO zsh-lisp\n", stdout_text orelse return error.TestExpectedEqual);
+}
+
+test "shellWrapCmdlineCapturePwdAlloc appends PWD capture and preserves status" {
+    const allocator = std.testing.allocator;
+
+    const cmdline = "echo hi # trailing comment";
+    const wrapped = try shellWrapCmdlineCapturePwdAlloc(allocator, cmdline, "/tmp/zsh-lisp-pwd");
+    defer allocator.free(wrapped);
+
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "st=$?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "exit $st") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "# trailing comment\nst=$?") != null);
+}
+
+test "replShellExecFormOwned includes :cwd option when provided" {
+    const allocator = std.testing.allocator;
+
+    var form = try replShellExecFormOwned(allocator, "echo hi", "/tmp");
+    defer form.deinit(allocator);
+
+    const list_items = switch (form) {
+        .list => |items| items,
+        else => return error.TestExpectedEqual,
+    };
+
+    const options_entries = switch (list_items[1]) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+
+    var found = false;
+    for (options_entries) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, key, "cwd")) continue;
+
+        const value = switch (entry.value) {
+            .string => |s| s,
+            else => return error.TestExpectedEqual,
+        };
+        try std.testing.expectEqualStrings("/tmp", value);
+        found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "replReadNeedsMoreInput treats incomplete forms as continuations" {
