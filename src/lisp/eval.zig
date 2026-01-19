@@ -1390,15 +1390,15 @@ fn compileExpr(allocator: std.mem.Allocator, value: *const Value) std.mem.Alloca
             const kind = compileListKind(items);
             if (!listKindSupportsCompiledEval(kind)) break :blk .{ .raw = value };
 
-            const compiled_items: []Lambda.CompiledExpr = if (kind == .quote)
-                @constCast(&[_]Lambda.CompiledExpr{})
-            else
-                try compileExprSlice(allocator, items);
-
             const head_token: ?[]const u8 = if (items.len == 0) null else switch (items[0]) {
                 .symbol => |sym| sym,
                 else => null,
             };
+
+            const compiled_items: []Lambda.CompiledExpr = if (kind == .quote)
+                @constCast(&[_]Lambda.CompiledExpr{})
+            else
+                try compileExprSlice(allocator, items);
 
             break :blk .{
                 .list = .{
@@ -1730,6 +1730,48 @@ fn evalWithPipeStubCompiled(allocator: std.mem.Allocator, env: *Env, list: *cons
     return evalCompiledForms(allocator, env, list.compiled_items[2..]);
 }
 
+fn isCompiledNumberLiteral(expr: Lambda.CompiledExpr) bool {
+    return switch (expr) {
+        .integer, .float => true,
+        else => false,
+    };
+}
+
+fn compiledNumberLiteralToValue(expr: Lambda.CompiledExpr) Value {
+    return switch (expr) {
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        else => unreachable,
+    };
+}
+
+fn compiledArgsAreAllNumberLiterals(args: []const Lambda.CompiledExpr) bool {
+    for (args) |arg| if (!isCompiledNumberLiteral(arg)) return false;
+    return true;
+}
+
+fn isCompiledNonOwningLiteral(expr: Lambda.CompiledExpr) bool {
+    return switch (expr) {
+        .nil, .boolean, .integer, .float => true,
+        else => false,
+    };
+}
+
+fn compiledNonOwningLiteralToValue(expr: Lambda.CompiledExpr) Value {
+    return switch (expr) {
+        .nil => .nil,
+        .boolean => |b| .{ .boolean = b },
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        else => unreachable,
+    };
+}
+
+fn compiledArgsAreAllNonOwningLiterals(args: []const Lambda.CompiledExpr) bool {
+    for (args) |arg| if (!isCompiledNonOwningLiteral(arg)) return false;
+    return true;
+}
+
 fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
     var op = try evalCompiled(allocator, env, list.compiled_items[0]);
     defer op.deinit(allocator);
@@ -1747,6 +1789,25 @@ fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
     const stack_args_max: usize = 8;
 
     if (compiled_args.len <= stack_args_max) {
+        switch (op) {
+            .builtin => |func| {
+                if ((func == builtinAdd or func == builtinSub or func == builtinMul or func == builtinDiv) and
+                    compiledArgsAreAllNumberLiterals(compiled_args))
+                {
+                    var stack_args: [stack_args_max]Value = undefined;
+                    for (compiled_args, 0..) |arg, i| stack_args[i] = compiledNumberLiteralToValue(arg);
+                    return try func(allocator, stack_args[0..compiled_args.len]);
+                }
+
+                if (func == builtinEql and compiledArgsAreAllNonOwningLiterals(compiled_args)) {
+                    var stack_args: [stack_args_max]Value = undefined;
+                    for (compiled_args, 0..) |arg, i| stack_args[i] = compiledNonOwningLiteralToValue(arg);
+                    return try func(allocator, stack_args[0..compiled_args.len]);
+                }
+            },
+            else => {},
+        }
+
         var stack_args: [stack_args_max]Value = undefined;
         var stack_args_len: usize = 0;
 
@@ -1771,6 +1832,27 @@ fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
             .lambda => |func| try callLambda(allocator, null, func, args),
             else => error.NotCallable,
         };
+    }
+
+    switch (op) {
+        .builtin => |func| {
+            if ((func == builtinAdd or func == builtinSub or func == builtinMul or func == builtinDiv) and
+                compiledArgsAreAllNumberLiterals(compiled_args))
+            {
+                const args = try allocator.alloc(Value, compiled_args.len);
+                defer allocator.free(args);
+                for (compiled_args, 0..) |arg, i| args[i] = compiledNumberLiteralToValue(arg);
+                return try func(allocator, args);
+            }
+
+            if (func == builtinEql and compiledArgsAreAllNonOwningLiterals(compiled_args)) {
+                const args = try allocator.alloc(Value, compiled_args.len);
+                defer allocator.free(args);
+                for (compiled_args, 0..) |arg, i| args[i] = compiledNonOwningLiteralToValue(arg);
+                return try func(allocator, args);
+            }
+        },
+        else => {},
     }
 
     const args = try evalCompiledValues(allocator, env, compiled_args);
@@ -10026,13 +10108,13 @@ test "compiled calls handle stack and heap args paths" {
     defer env.teardown();
 
     {
-        var out = try evalOne(allocator, env, "((fn* [] (+ 1 2 3 4 5 6 7 8)))");
+        var out = try evalOne(allocator, env, "((fn* [] (let* [x 8] (+ 1 2 3 4 5 6 7 x))))");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 36), out.integer);
     }
 
     {
-        var out = try evalOne(allocator, env, "((fn* [] (+ 1 2 3 4 5 6 7 8 9)))");
+        var out = try evalOne(allocator, env, "((fn* [] (let* [x 9] (+ 1 2 3 4 5 6 7 8 x))))");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 45), out.integer);
     }
@@ -10078,6 +10160,25 @@ test "compileExpr skips work for quote and non-compiled forms" {
         const compiled = try compileExpr(a, &form);
         try std.testing.expect(std.meta.activeTag(compiled) == .list);
     }
+}
+
+test "compiled eval respects let*-shadowed call operators" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+    const reader_mod = @import("reader.zig");
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ast = try reader_mod.readOne(allocator, "(let* [+ (fn* [a b] 0)] (+ 1 2))");
+    defer ast.deinit(allocator);
+
+    const compiled = try compileExpr(arena.allocator(), &ast);
+    var out = try evalCompiled(allocator, env, compiled);
+    defer out.deinit(allocator);
+
+    try std.testing.expectEqual(@as(i64, 0), out.integer);
 }
 
 test "compileExpr compiles set!" {

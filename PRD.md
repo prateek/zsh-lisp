@@ -276,6 +276,7 @@ Must:
 Should:
 - Tiered execution: interpreter → baseline compiler → optimizing JIT for hot paths.
 - Status (prototype, 2026-01-19): Add configurable tiered execution for lambdas: interpret the first N calls and compile on subsequent calls (set N via `$ZSH_LISP_TIERED_COMPILE_AFTER_CALLS`; default 0 compiles on the first call).
+- Status (prototype, 2026-01-19): Compiled evaluation fast-paths builtin `+`/`-`/`*`/`/`/`=` calls when all args are non-allocating literals (avoids per-arg compiled-eval overhead).
 - Multiple backends (e.g., Cranelift/LLVM) evaluated with a performance budget.
 - Status (prototype, 2026-01-19): `zsh-lisp bench` supports `--eval-backend interpreted|compiled` so eval throughput budgets can be checked across the interpreter and compiled evaluator.
 
