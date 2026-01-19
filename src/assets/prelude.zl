@@ -2,3 +2,9 @@
 (def! inc (fn* [x] (+ x 1)))
 (def! dec (fn* [x] (- x 1)))
 (def! not (fn* [x] (if x false true)))
+(def!
+  exec-parallel
+  (fn* [cmds]
+    (let* [opts {:detach true :stdio :ignore}
+           pids (map (fn* [cmd] (get (apply exec opts cmd) :pid)) cmds)]
+      (wait pids))))

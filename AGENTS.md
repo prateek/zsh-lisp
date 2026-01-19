@@ -57,6 +57,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - When adding a host-IO-only builtin (behind `supports_host_io`): prefer sizing `initCoreEnv` capacity via `core_builtins_host.len` (avoid manual count drift).
 - LSP semantic tokens highlighting is driven by `lsp_semantic_*_builtins` in `src/main.zig` (add new builtins there if you want them colored correctly).
 - Core prelude lives in `src/assets/prelude.zl` (embedded + loaded in `initCoreEnv`); exported helpers are surfaced via `resolvePreludeSymbol` (avoid unqualified bindings that would shadow ns-qualified macros).
+- If you add a new prelude helper meant to be usable unqualified (like `inc`), also update `resolvePreludeSymbol` (`src/lisp/eval.zig`), checker core symbols (`src/lisp/check.zig` `Scope.defineCore`), and LSP discovery (`src/main.zig` `addStaticCompletionCandidates` + `staticHoverMarkdownForSymbol`).
 - Zsh: `status` is a read-only special parameter; avoid `status=...` in `--shell` snippets/tests (use `st`/`code` instead).
 - Lisp can run zsh commandlines: `(exec {:shell true} "echo hello | sed 's/hello/world/'")`
 - `exec` capture is capped by default; override with `zig build run -- exec --max-output-bytes 2000000 -- <cmd> ...` or `(exec {:max-output-bytes 2000000} <cmd> ...)`.

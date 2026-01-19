@@ -171,3 +171,4 @@
 2026-01-19 19:09 Bench: add `--eval-backend interpreted|compiled` and compiled-eval throughput benchmark (plus `compileForms`) + tests
 2026-01-19 19:29 Fast-path builtin `+`/`-`/`*`/`/`/`=` calls with literal args in the compiled evaluator + tests
 2026-01-19 20:03 Add a minimal tree-sitter grammar for `.zl` under `editors/tree-sitter-zsh-lisp`
+2026-01-19 20:29 Add prelude helper `exec-parallel` (detached `exec` + `wait`) for running commands concurrently + tests

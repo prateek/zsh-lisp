@@ -2234,6 +2234,8 @@ fn resolvePreludeSymbol(env: *Env, name: []const u8) ?Value {
         "zsh_lisp.core/dec"
     else if (std.mem.eql(u8, name, "not"))
         "zsh_lisp.core/not"
+    else if (std.mem.eql(u8, name, "exec-parallel"))
+        "zsh_lisp.core/exec-parallel"
     else
         return null;
 
@@ -8593,6 +8595,8 @@ test "initCoreEnv loads prelude helpers" {
     const env = try initCoreEnv(allocator);
     defer env.teardown();
 
+    const builtin = @import("builtin");
+
     {
         var out = try evalOne(allocator, env, "(inc 1)");
         defer out.deinit(allocator);
@@ -8609,6 +8613,20 @@ test "initCoreEnv loads prelude helpers" {
         var out = try evalOne(allocator, env, "(not nil)");
         defer out.deinit(allocator);
         try std.testing.expect(out.boolean);
+    }
+
+    if (builtin.os.tag != .windows and !builtin.single_threaded) {
+        var out = try evalOne(allocator, env, "(exec-parallel [[\"true\"] [\"true\"]])");
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 2), out.vector.len);
+
+        for (out.vector) |item| {
+            try std.testing.expect(std.meta.activeTag(item) == .map);
+            try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(item.map, "exit"));
+            try std.testing.expect(mapKeywordOptionalInt(item.map, "signal") == null);
+        }
     }
 }
 

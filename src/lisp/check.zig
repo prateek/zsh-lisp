@@ -1175,6 +1175,7 @@ const Scope = struct {
             "inc",
             "dec",
             "not",
+            "exec-parallel",
             "count",
             "first",
             "rest",
