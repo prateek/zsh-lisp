@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const reader = @import("reader.zig");
+const Lambda = @import("value.zig").Lambda;
 const MapEntry = @import("value.zig").MapEntry;
 const Value = @import("value.zig").Value;
 
@@ -8,13 +9,16 @@ const Span = reader.Span;
 const SourceMap = reader.SourceMap;
 
 const cache_magic = "ZLPC";
-const cache_version: u32 = 2;
+const cache_version: u32 = 3;
 const max_cache_bytes = 64 * 1024 * 1024;
 
 const DecodeError = std.mem.Allocator.Error || error{
     InvalidCache,
     UnexpectedEof,
 };
+
+const compiled_section_magic = "ZLCC";
+const compiled_section_version: u32 = 1;
 
 pub const CacheMeta = struct {
     source_len: u64,
@@ -26,6 +30,19 @@ pub const ReadCachedFileResult = struct {
     forms: []Value,
     source_map: SourceMap,
     base_offset: usize,
+};
+
+pub const ReadCachedFileCompiledResult = struct {
+    forms: []Value,
+    compiled_forms: ?[]Lambda.CompiledExpr,
+    source_map: SourceMap,
+    base_offset: usize,
+};
+
+pub const ReadAllWithSourceMapCachedCompiledResult = struct {
+    forms: []Value,
+    source_map: SourceMap,
+    compiled_forms: ?[]Lambda.CompiledExpr,
 };
 
 const WireTag = enum(u8) {
@@ -73,6 +90,28 @@ pub fn readAllWithSourceMapCachedNoCopy(
     return readAllWithSourceMapCachedWithMode(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out, .borrowed);
 }
 
+pub fn readAllWithSourceMapCachedCompiled(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?CacheMeta,
+    cache_hit_out: ?*bool,
+) reader.ReadError!ReadAllWithSourceMapCachedCompiledResult {
+    return readAllWithSourceMapCachedWithModeCompiled(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out, .owned);
+}
+
+pub fn readAllWithSourceMapCachedNoCopyCompiled(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?CacheMeta,
+    cache_hit_out: ?*bool,
+) reader.ReadError!ReadAllWithSourceMapCachedCompiledResult {
+    return readAllWithSourceMapCachedWithModeCompiled(allocator, cache_root, cache_key_path, input, cache_meta, cache_hit_out, .borrowed);
+}
+
 fn readAllWithSourceMapCachedWithMode(
     allocator: std.mem.Allocator,
     cache_root: std.fs.Dir,
@@ -102,7 +141,7 @@ fn readAllWithSourceMapCachedWithMode(
                     .forms = cached.forms,
                     .source_map = cached.source_map,
                 };
-                writeCache(cache_dir, cache_name, source_hash, meta, &parsed) catch {};
+                writeCache(allocator, cache_dir, cache_name, source_hash, meta, &parsed) catch {};
             }
         }
         return .{ .forms = cached.forms, .source_map = cached.source_map };
@@ -120,8 +159,65 @@ fn readAllWithSourceMapCachedWithMode(
         .source_mtime = 0,
         .base_offset = 0,
     };
-    writeCache(cache_dir, cache_name, source_hash, meta, &parsed) catch {};
+    writeCache(allocator, cache_dir, cache_name, source_hash, meta, &parsed) catch {};
     return parsed;
+}
+
+fn readAllWithSourceMapCachedWithModeCompiled(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: ?[]const u8,
+    input: []const u8,
+    cache_meta: ?CacheMeta,
+    cache_hit_out: ?*bool,
+    token_decoding: TokenDecoding,
+) reader.ReadError!ReadAllWithSourceMapCachedCompiledResult {
+    if (cache_hit_out) |out| out.* = false;
+    const key_path = cache_key_path orelse {
+        const parsed = try reader.readAllWithSourceMap(allocator, input);
+        return .{ .forms = parsed.forms, .source_map = parsed.source_map, .compiled_forms = null };
+    };
+
+    const source_hash = blake3Hash(input);
+    const path_hash = blake3Hash(key_path);
+
+    var cache_dir = openCacheDir(cache_root) catch {
+        const parsed = try reader.readAllWithSourceMap(allocator, input);
+        return .{ .forms = parsed.forms, .source_map = parsed.source_map, .compiled_forms = null };
+    };
+    defer cache_dir.close();
+
+    const cache_name = try cacheFileNameAlloc(allocator, path_hash);
+    defer allocator.free(cache_name);
+
+    if (readCacheAllocWithModeCompiled(allocator, cache_dir, cache_name, source_hash, token_decoding) catch null) |cached| {
+        if (cache_hit_out) |out| out.* = true;
+        if (cache_meta) |meta| {
+            if (cached.meta.source_len != meta.source_len or cached.meta.source_mtime != meta.source_mtime or cached.meta.base_offset != meta.base_offset) {
+                const parsed: reader.ReadAllWithSourceMapResult = .{
+                    .forms = cached.forms,
+                    .source_map = cached.source_map,
+                };
+                writeCache(allocator, cache_dir, cache_name, source_hash, meta, &parsed) catch {};
+            }
+        }
+        return .{ .forms = cached.forms, .source_map = cached.source_map, .compiled_forms = cached.compiled_forms };
+    }
+
+    var parsed = try reader.readAllWithSourceMap(allocator, input);
+    errdefer {
+        for (parsed.forms) |*form| form.deinit(allocator);
+        allocator.free(parsed.forms);
+        parsed.source_map.deinit(allocator);
+    }
+
+    const meta: CacheMeta = cache_meta orelse .{
+        .source_len = input.len,
+        .source_mtime = 0,
+        .base_offset = 0,
+    };
+    writeCache(allocator, cache_dir, cache_name, source_hash, meta, &parsed) catch {};
+    return .{ .forms = parsed.forms, .source_map = parsed.source_map, .compiled_forms = null };
 }
 
 pub fn readCacheForFileAlloc(
@@ -149,6 +245,28 @@ pub fn readCacheForFileNoCopyAlloc(
     cache_hit_out: ?*bool,
 ) std.mem.Allocator.Error!?ReadCachedFileResult {
     return readCacheForFileAllocWithMode(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out, .borrowed);
+}
+
+pub fn readCacheForFileCompiledAlloc(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?ReadCachedFileCompiledResult {
+    return readCacheForFileCompiledAllocWithMode(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out, .owned);
+}
+
+pub fn readCacheForFileNoCopyCompiledAlloc(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?ReadCachedFileCompiledResult {
+    return readCacheForFileCompiledAllocWithMode(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out, .borrowed);
 }
 
 fn readCacheForFileAllocWithMode(
@@ -180,6 +298,36 @@ fn readCacheForFileAllocWithMode(
     };
 }
 
+fn readCacheForFileCompiledAllocWithMode(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+    token_decoding: TokenDecoding,
+) std.mem.Allocator.Error!?ReadCachedFileCompiledResult {
+    if (cache_hit_out) |out| out.* = false;
+
+    const path_hash = blake3Hash(cache_key_path);
+
+    var cache_dir = openCacheDir(cache_root) catch return null;
+    defer cache_dir.close();
+
+    const cache_name = try cacheFileNameAlloc(allocator, path_hash);
+    defer allocator.free(cache_name);
+
+    const cached = try readCacheAllocByMetadataWithModeCompiled(allocator, cache_dir, cache_name, source_len, source_mtime, token_decoding) orelse return null;
+
+    if (cache_hit_out) |out| out.* = true;
+    return .{
+        .forms = cached.forms,
+        .compiled_forms = cached.compiled_forms,
+        .source_map = cached.source_map,
+        .base_offset = @intCast(cached.meta.base_offset),
+    };
+}
+
 fn openCacheDir(cache_root: std.fs.Dir) !std.fs.Dir {
     const rel_path = ".zsh-lisp/cache/parse";
     try cache_root.makePath(rel_path);
@@ -194,6 +342,13 @@ fn cacheFileNameAlloc(allocator: std.mem.Allocator, digest: [32]u8) std.mem.Allo
 const CacheContents = struct {
     forms: []Value,
     source_map: SourceMap,
+    meta: CacheMeta,
+};
+
+const CacheContentsCompiled = struct {
+    forms: []Value,
+    source_map: SourceMap,
+    compiled_forms: ?[]Lambda.CompiledExpr,
     meta: CacheMeta,
 };
 
@@ -283,6 +438,69 @@ fn readCacheAllocWithMode(
     };
 }
 
+fn readCacheAllocWithModeCompiled(
+    allocator: std.mem.Allocator,
+    cache_dir: std.fs.Dir,
+    cache_name: []const u8,
+    expected_hash: [32]u8,
+    token_decoding: TokenDecoding,
+) std.mem.Allocator.Error!?CacheContentsCompiled {
+    const file = cache_dir.openFile(cache_name, .{}) catch return null;
+    defer file.close();
+
+    const bytes = file.readToEndAlloc(allocator, max_cache_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var keep_bytes = false;
+    defer if (!keep_bytes) allocator.free(bytes);
+
+    var r: BytesReader = .{ .bytes = bytes };
+
+    const magic = r.readBytes(cache_magic.len) catch return null;
+    if (!std.mem.eql(u8, magic, cache_magic)) return null;
+
+    const version = r.readIntLittle(u32) catch return null;
+    if (version != cache_version) return null;
+
+    const digest_bytes = r.readBytes(expected_hash.len) catch return null;
+    var digest: [32]u8 = undefined;
+    std.mem.copyForwards(u8, digest[0..], digest_bytes);
+    if (!std.mem.eql(u8, digest[0..], expected_hash[0..])) return null;
+
+    const source_len = r.readIntLittle(u64) catch return null;
+    const source_mtime = r.readIntLittle(i64) catch return null;
+    const base_offset = r.readIntLittle(u32) catch return null;
+
+    const forms_len_u32 = r.readIntLittle(u32) catch return null;
+    const forms_len: usize = @intCast(forms_len_u32);
+
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len, token_decoding) orelse return null;
+
+    const compiled_forms = decodeCompiledSectionAlloc(allocator, &r, decoded.forms) catch |err| {
+        for (decoded.forms) |*form| form.deinit(allocator);
+        allocator.free(decoded.forms);
+        var source_map = decoded.source_map;
+        source_map.deinit(allocator);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    };
+    keep_bytes = token_decoding == .borrowed;
+
+    return .{
+        .forms = decoded.forms,
+        .source_map = decoded.source_map,
+        .compiled_forms = compiled_forms,
+        .meta = .{
+            .source_len = source_len,
+            .source_mtime = source_mtime,
+            .base_offset = base_offset,
+        },
+    };
+}
+
 fn readCacheAllocByMetadataWithMode(
     allocator: std.mem.Allocator,
     cache_dir: std.fs.Dir,
@@ -334,7 +552,71 @@ fn readCacheAllocByMetadataWithMode(
     };
 }
 
+fn readCacheAllocByMetadataWithModeCompiled(
+    allocator: std.mem.Allocator,
+    cache_dir: std.fs.Dir,
+    cache_name: []const u8,
+    expected_source_len: u64,
+    expected_source_mtime: i64,
+    token_decoding: TokenDecoding,
+) std.mem.Allocator.Error!?CacheContentsCompiled {
+    const file = cache_dir.openFile(cache_name, .{}) catch return null;
+    defer file.close();
+
+    const bytes = file.readToEndAlloc(allocator, max_cache_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var keep_bytes = false;
+    defer if (!keep_bytes) allocator.free(bytes);
+
+    var r: BytesReader = .{ .bytes = bytes };
+
+    const magic = r.readBytes(cache_magic.len) catch return null;
+    if (!std.mem.eql(u8, magic, cache_magic)) return null;
+
+    const version = r.readIntLittle(u32) catch return null;
+    if (version != cache_version) return null;
+
+    _ = r.readBytes(32) catch return null;
+
+    const source_len = r.readIntLittle(u64) catch return null;
+    const source_mtime = r.readIntLittle(i64) catch return null;
+    const base_offset = r.readIntLittle(u32) catch return null;
+
+    if (source_len != expected_source_len or source_mtime != expected_source_mtime) return null;
+
+    const forms_len_u32 = r.readIntLittle(u32) catch return null;
+    const forms_len: usize = @intCast(forms_len_u32);
+
+    const decoded = try decodeFormsAlloc(allocator, &r, forms_len, token_decoding) orelse return null;
+
+    const compiled_forms = decodeCompiledSectionAlloc(allocator, &r, decoded.forms) catch |err| {
+        for (decoded.forms) |*form| form.deinit(allocator);
+        allocator.free(decoded.forms);
+        var source_map = decoded.source_map;
+        source_map.deinit(allocator);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    };
+    keep_bytes = token_decoding == .borrowed;
+
+    return .{
+        .forms = decoded.forms,
+        .source_map = decoded.source_map,
+        .compiled_forms = compiled_forms,
+        .meta = .{
+            .source_len = source_len,
+            .source_mtime = source_mtime,
+            .base_offset = base_offset,
+        },
+    };
+}
+
 fn writeCache(
+    allocator: std.mem.Allocator,
     cache_dir: std.fs.Dir,
     cache_name: []const u8,
     digest: [32]u8,
@@ -348,29 +630,371 @@ fn writeCache(
     var tmp_name_buf: [512]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_name_buf, "{s}.{s}.tmp", .{ cache_name, nonce_hex[0..] });
 
-    var file = try cache_dir.createFile(tmp_name, .{ .truncate = true });
-    defer file.close();
+    {
+        var file = try cache_dir.createFile(tmp_name, .{ .truncate = true });
+        defer file.close();
 
-    var buf: [4096]u8 = undefined;
-    var file_writer = file.writer(&buf);
-    const w = &file_writer.interface;
+        var buf: [4096]u8 = undefined;
+        var file_writer = file.writer(&buf);
+        const w = &file_writer.interface;
 
-    try w.writeAll(cache_magic);
-    try writeIntLittle(w, u32, cache_version);
-    try w.writeAll(digest[0..]);
-    try writeIntLittle(w, u64, meta.source_len);
-    try writeIntLittle(w, i64, meta.source_mtime);
-    try writeIntLittle(w, u32, meta.base_offset);
-    try writeIntLittle(w, u32, @intCast(parsed.forms.len));
+        try w.writeAll(cache_magic);
+        try writeIntLittle(w, u32, cache_version);
+        try w.writeAll(digest[0..]);
+        try writeIntLittle(w, u64, meta.source_len);
+        try writeIntLittle(w, i64, meta.source_mtime);
+        try writeIntLittle(w, u32, meta.base_offset);
+        try writeIntLittle(w, u32, @intCast(parsed.forms.len));
 
-    for (parsed.forms) |form| {
-        try writeValue(w, &parsed.source_map, form);
+        for (parsed.forms) |form| {
+            try writeValue(w, &parsed.source_map, form);
+        }
+
+        writeCompiledSection(allocator, w, parsed.forms) catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
+        try w.flush();
     }
-
-    try w.flush();
 
     cache_dir.deleteFile(cache_name) catch {};
     try cache_dir.rename(tmp_name, cache_name);
+}
+
+const CompiledWireTag = enum(u8) {
+    value = 0,
+    raw = 1,
+    list = 2,
+    vector = 3,
+    map = 4,
+    set = 5,
+};
+
+const ValueIdMap = std.AutoHashMapUnmanaged(usize, u32);
+
+fn writeCompiledSection(allocator: std.mem.Allocator, w: *std.io.Writer, forms: []const Value) anyerror!void {
+    var ids: ValueIdMap = .{};
+    defer ids.deinit(allocator);
+
+    var next_id: u32 = 0;
+    for (forms) |*form| try assignValueIds(allocator, &ids, &next_id, form);
+
+    try w.writeAll(compiled_section_magic);
+    try writeIntLittle(w, u32, compiled_section_version);
+    try writeIntLittle(w, u32, @intCast(forms.len));
+
+    for (forms) |*form| {
+        try writeCompiledExpr(w, &ids, form);
+    }
+}
+
+fn assignValueIds(allocator: std.mem.Allocator, ids: *ValueIdMap, next_id: *u32, value: *const Value) std.mem.Allocator.Error!void {
+    const key: usize = @intFromPtr(value);
+    try ids.put(allocator, key, next_id.*);
+    next_id.* += 1;
+
+    switch (value.*) {
+        .list => |items| {
+            for (items) |*item| try assignValueIds(allocator, ids, next_id, item);
+        },
+        .vector => |items| {
+            for (items) |*item| try assignValueIds(allocator, ids, next_id, item);
+        },
+        .set => |items| {
+            for (items) |*item| try assignValueIds(allocator, ids, next_id, item);
+        },
+        .map => |entries| {
+            for (entries) |*entry| {
+                try assignValueIds(allocator, ids, next_id, &entry.key);
+                try assignValueIds(allocator, ids, next_id, &entry.value);
+            }
+        },
+        else => {},
+    }
+}
+
+fn compiledListKindOrNull(items: []const Value) ?Lambda.ListKind {
+    if (items.len == 0) return .call;
+    const head = switch (items[0]) {
+        .symbol => |sym| sym,
+        else => return .call,
+    };
+
+    if (std.mem.eql(u8, head, "quote")) return .quote;
+    if (std.mem.eql(u8, head, "if")) return .if_;
+    if (std.mem.eql(u8, head, "do")) return .do;
+    if (std.mem.eql(u8, head, "def!")) return .def;
+    if (std.mem.eql(u8, head, "let*")) return .let_;
+
+    if (isNonCompiledSpecialFormHead(head)) {
+        return null;
+    }
+
+    return .call;
+}
+
+fn isNonCompiledSpecialFormHead(head: []const u8) bool {
+    return std.mem.eql(u8, head, "ns") or
+        std.mem.eql(u8, head, "load") or
+        std.mem.eql(u8, head, "require") or
+        std.mem.eql(u8, head, "with-exec-stub") or
+        std.mem.eql(u8, head, "with-exec") or
+        std.mem.eql(u8, head, "set!") or
+        std.mem.eql(u8, head, "deftest") or
+        std.mem.eql(u8, head, "use-fixtures") or
+        std.mem.eql(u8, head, "snapshot") or
+        std.mem.eql(u8, head, "defmacro!") or
+        std.mem.eql(u8, head, "fn*") or
+        std.mem.eql(u8, head, "macroexpand") or
+        std.mem.eql(u8, head, "run-tests");
+}
+
+fn writeCompiledExpr(w: *std.io.Writer, ids: *const ValueIdMap, value: *const Value) anyerror!void {
+    const id = ids.get(@intFromPtr(value)) orelse return error.InvalidCache;
+
+    switch (value.*) {
+        .nil, .boolean, .integer, .float, .string, .symbol, .keyword => {
+            try w.writeByte(@intFromEnum(CompiledWireTag.value));
+            try writeIntLittle(w, u32, id);
+        },
+        .list => |items| {
+            if (compiledListKindOrNull(items)) |kind| {
+                try w.writeByte(@intFromEnum(CompiledWireTag.list));
+                try w.writeByte(@intFromEnum(kind));
+                try writeIntLittle(w, u32, id);
+
+                if (kind != .quote) {
+                    for (items) |*item| try writeCompiledExpr(w, ids, item);
+                }
+            } else {
+                try w.writeByte(@intFromEnum(CompiledWireTag.raw));
+                try writeIntLittle(w, u32, id);
+            }
+        },
+        .vector => |items| try writeCompiledExprSeq(w, ids, .vector, items),
+        .set => |items| try writeCompiledExprSeq(w, ids, .set, items),
+        .map => |entries| {
+            try w.writeByte(@intFromEnum(CompiledWireTag.map));
+            try writeIntLittle(w, u32, @intCast(entries.len));
+            for (entries) |*entry| {
+                try writeCompiledExpr(w, ids, &entry.key);
+                try writeCompiledExpr(w, ids, &entry.value);
+            }
+        },
+        else => return error.UnsupportedValueInCache,
+    }
+}
+
+fn writeCompiledExprSeq(w: *std.io.Writer, ids: *const ValueIdMap, tag: CompiledWireTag, items: []Value) anyerror!void {
+    try w.writeByte(@intFromEnum(tag));
+    try writeIntLittle(w, u32, @intCast(items.len));
+    for (items) |*item| try writeCompiledExpr(w, ids, item);
+}
+
+fn decodeCompiledSectionAlloc(allocator: std.mem.Allocator, r: *BytesReader, forms: []Value) DecodeError!?[]Lambda.CompiledExpr {
+    if (r.index == r.bytes.len) return null;
+
+    const magic = try r.readBytes(compiled_section_magic.len);
+    if (!std.mem.eql(u8, magic, compiled_section_magic)) return error.InvalidCache;
+
+    const version = try r.readIntLittle(u32);
+    if (version != compiled_section_version) return error.InvalidCache;
+
+    const forms_len_u32 = try r.readIntLittle(u32);
+    const forms_len: usize = @intCast(forms_len_u32);
+    if (forms_len != forms.len) return error.InvalidCache;
+
+    var id_to_ptr_list = std.array_list.Managed(*const Value).init(allocator);
+    defer id_to_ptr_list.deinit();
+
+    for (forms) |*form| try collectValuePtrs(&id_to_ptr_list, form);
+
+    const id_to_ptr = id_to_ptr_list.items;
+
+    const out = try allocator.alloc(Lambda.CompiledExpr, forms.len);
+    var i: usize = 0;
+    errdefer deinitCompiledExprPrefix(allocator, out, i);
+
+    while (i < out.len) : (i += 1) {
+        out[i] = try readCompiledExprAlloc(allocator, r, id_to_ptr);
+    }
+
+    return out;
+}
+
+fn collectValuePtrs(list: *std.array_list.Managed(*const Value), value: *const Value) std.mem.Allocator.Error!void {
+    try list.append(value);
+
+    switch (value.*) {
+        .list => |items| {
+            for (items) |*item| try collectValuePtrs(list, item);
+        },
+        .vector => |items| {
+            for (items) |*item| try collectValuePtrs(list, item);
+        },
+        .set => |items| {
+            for (items) |*item| try collectValuePtrs(list, item);
+        },
+        .map => |entries| {
+            for (entries) |*entry| {
+                try collectValuePtrs(list, &entry.key);
+                try collectValuePtrs(list, &entry.value);
+            }
+        },
+        else => {},
+    }
+}
+
+fn readCompiledExprAlloc(allocator: std.mem.Allocator, r: *BytesReader, id_to_ptr: []const *const Value) DecodeError!Lambda.CompiledExpr {
+    const tag_byte = try r.readByte();
+    if (tag_byte > @intFromEnum(CompiledWireTag.set)) return error.InvalidCache;
+    const tag: CompiledWireTag = @enumFromInt(tag_byte);
+
+    return switch (tag) {
+        .value => blk: {
+            const id_u32 = try r.readIntLittle(u32);
+            const id: usize = @intCast(id_u32);
+            if (id >= id_to_ptr.len) return error.InvalidCache;
+            const value = id_to_ptr[id].*;
+            break :blk compiledLeafFromValue(value) catch return error.InvalidCache;
+        },
+        .raw => blk: {
+            const id_u32 = try r.readIntLittle(u32);
+            const id: usize = @intCast(id_u32);
+            if (id >= id_to_ptr.len) return error.InvalidCache;
+            break :blk .{ .raw = id_to_ptr[id] };
+        },
+        .list => blk: {
+            const kind_byte = try r.readByte();
+            const kind: Lambda.ListKind = @enumFromInt(kind_byte);
+            if (kind != .call and kind != .quote and kind != .if_ and kind != .do and kind != .def and kind != .let_) return error.InvalidCache;
+
+            const id_u32 = try r.readIntLittle(u32);
+            const id: usize = @intCast(id_u32);
+            if (id >= id_to_ptr.len) return error.InvalidCache;
+
+            const items = switch (id_to_ptr[id].*) {
+                .list => |list_items| list_items,
+                else => return error.InvalidCache,
+            };
+
+            const head_token: ?[]const u8 = if (items.len == 0) null else switch (items[0]) {
+                .symbol => |sym| sym,
+                else => null,
+            };
+
+            const compiled_items: []Lambda.CompiledExpr = if (kind == .quote)
+                @constCast(&[_]Lambda.CompiledExpr{})
+            else blk_items: {
+                break :blk_items try readCompiledExprSliceAlloc(allocator, r, id_to_ptr, items.len);
+            };
+
+            break :blk .{
+                .list = .{
+                    .kind = kind,
+                    .items = items,
+                    .compiled_items = compiled_items,
+                    .head_token = head_token,
+                },
+            };
+        },
+        .vector => blk: {
+            const len_u32 = try r.readIntLittle(u32);
+            const len: usize = @intCast(len_u32);
+            break :blk .{ .vector = try readCompiledExprSliceAlloc(allocator, r, id_to_ptr, len) };
+        },
+        .set => blk: {
+            const len_u32 = try r.readIntLittle(u32);
+            const len: usize = @intCast(len_u32);
+            break :blk .{ .set = try readCompiledExprSliceAlloc(allocator, r, id_to_ptr, len) };
+        },
+        .map => blk: {
+            const len_u32 = try r.readIntLittle(u32);
+            const len: usize = @intCast(len_u32);
+            const entries = try allocator.alloc(Lambda.CompiledMapEntry, len);
+            var i: usize = 0;
+            errdefer deinitCompiledEntriesPrefix(allocator, entries, i);
+            while (i < len) : (i += 1) {
+                var key = try readCompiledExprAlloc(allocator, r, id_to_ptr);
+                errdefer deinitCompiledExpr(allocator, &key);
+                const value = try readCompiledExprAlloc(allocator, r, id_to_ptr);
+                entries[i] = .{ .key = key, .value = value };
+            }
+            break :blk .{ .map = entries };
+        },
+    };
+}
+
+fn readCompiledExprSliceAlloc(
+    allocator: std.mem.Allocator,
+    r: *BytesReader,
+    id_to_ptr: []const *const Value,
+    len: usize,
+) DecodeError![]Lambda.CompiledExpr {
+    const items = try allocator.alloc(Lambda.CompiledExpr, len);
+    var i: usize = 0;
+    errdefer deinitCompiledExprPrefix(allocator, items, i);
+    while (i < len) : (i += 1) {
+        items[i] = try readCompiledExprAlloc(allocator, r, id_to_ptr);
+    }
+    return items;
+}
+
+fn compiledLeafFromValue(value: Value) DecodeError!Lambda.CompiledExpr {
+    return switch (value) {
+        .nil => .nil,
+        .boolean => |b| .{ .boolean = b },
+        .integer => |v| .{ .integer = v },
+        .float => |v| .{ .float = v },
+        .string => |buf| .{ .string = buf },
+        .symbol => |buf| .{ .symbol = buf },
+        .keyword => |buf| .{ .keyword = buf },
+        else => error.InvalidCache,
+    };
+}
+
+fn deinitCompiledExprPrefix(allocator: std.mem.Allocator, values: []Lambda.CompiledExpr, len: usize) void {
+    for (values[0..len]) |*item| deinitCompiledExpr(allocator, item);
+    allocator.free(values);
+}
+
+fn deinitCompiledEntriesPrefix(allocator: std.mem.Allocator, entries: []Lambda.CompiledMapEntry, len: usize) void {
+    for (entries[0..len]) |*entry| {
+        deinitCompiledExpr(allocator, &entry.key);
+        deinitCompiledExpr(allocator, &entry.value);
+    }
+    allocator.free(entries);
+}
+
+fn deinitCompiledExpr(allocator: std.mem.Allocator, expr: *Lambda.CompiledExpr) void {
+    switch (expr.*) {
+        .list => |*list| {
+            for (list.compiled_items) |*item| deinitCompiledExpr(allocator, item);
+            allocator.free(list.compiled_items);
+        },
+        .vector => |items| {
+            for (items) |*item| deinitCompiledExpr(allocator, item);
+            allocator.free(items);
+        },
+        .set => |items| {
+            for (items) |*item| deinitCompiledExpr(allocator, item);
+            allocator.free(items);
+        },
+        .map => |entries| {
+            for (entries) |*entry| {
+                deinitCompiledExpr(allocator, &entry.key);
+                deinitCompiledExpr(allocator, &entry.value);
+            }
+            allocator.free(entries);
+        },
+        else => {},
+    }
+    expr.* = .nil;
+}
+
+pub fn deinitCompiledExprs(allocator: std.mem.Allocator, exprs: []Lambda.CompiledExpr) void {
+    for (exprs) |*expr| deinitCompiledExpr(allocator, expr);
+    allocator.free(exprs);
 }
 
 fn writeValue(w: *std.io.Writer, source_map: *const SourceMap, value: Value) !void {

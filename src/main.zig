@@ -689,7 +689,7 @@ fn runScriptWithIoInner(
         defer arena.deinit();
         const arena_allocator = arena.allocator();
 
-        const cached_opt = zsh_lisp.lisp.readCacheForFileNoCopyAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null) catch |err| {
+        const cached_opt = zsh_lisp.lisp.readCacheForFileNoCopyCompiledAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null) catch |err| {
             writeReplError(stderr, err);
             return 1;
         };
@@ -722,6 +722,7 @@ fn evalTopLevelForms(
     allocator: std.mem.Allocator,
     env: *zsh_lisp.lisp.Env,
     forms: []const zsh_lisp.lisp.Value,
+    compiled_forms: ?[]const zsh_lisp.lisp.Lambda.CompiledExpr,
     options: RunProgramOptions,
 ) anyerror!zsh_lisp.lisp.Value {
     if (forms.len == 0) return .nil;
@@ -741,6 +742,9 @@ fn evalTopLevelForms(
         return zsh_lisp.lisp.eval(allocator, env, .{ .list = list_items });
     }
 
+    if (compiled_forms) |compiled| {
+        return zsh_lisp.lisp.evalCompiledForms(allocator, env, compiled);
+    }
     return zsh_lisp.lisp.evalFormsCompiled(allocator, env, forms);
 }
 
@@ -3113,7 +3117,7 @@ fn runScriptForDap(
         defer arena.deinit();
         const arena_allocator = arena.allocator();
 
-        const cached_opt = try zsh_lisp.lisp.readCacheForFileAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null);
+        const cached_opt = try zsh_lisp.lisp.readCacheForFileNoCopyCompiledAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null);
         if (cached_opt) |cached_const| {
             var cached = cached_const;
             return runCachedProgram(arena_allocator, &cached, path, script_args, stdout, stderr, options);
@@ -6687,7 +6691,7 @@ fn runProgram(
         .base_offset = @intCast(base_offset),
     } else null;
 
-    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopy(arena_allocator, std.fs.cwd(), cache_key, parts.rest, cache_meta, null);
+    var parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopyCompiled(arena_allocator, std.fs.cwd(), cache_key, parts.rest, cache_meta, null);
 
     const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
         .source_path = source_path,
@@ -6697,7 +6701,7 @@ fn runProgram(
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
 
-    var last = try evalTopLevelForms(arena_allocator, env, parsed.forms, options);
+    var last = try evalTopLevelForms(arena_allocator, env, parsed.forms, parsed.compiled_forms, options);
     defer last.deinit(arena_allocator);
 
     if (std.meta.activeTag(last) == .nil) return;
@@ -6709,7 +6713,7 @@ fn runProgram(
 
 fn runCachedProgram(
     allocator: std.mem.Allocator,
-    cached: *zsh_lisp.lisp.ReadCachedFileResult,
+    cached: *zsh_lisp.lisp.ReadCachedFileCompiledResult,
     source_path: ?[]const u8,
     script_args: []const []const u8,
     stdout: *std.io.Writer,
@@ -6754,7 +6758,7 @@ fn runCachedProgram(
     });
     defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
 
-    var last = try evalTopLevelForms(allocator, env, cached.forms, options);
+    var last = try evalTopLevelForms(allocator, env, cached.forms, cached.compiled_forms, options);
     defer last.deinit(allocator);
 
     if (std.meta.activeTag(last) == .nil) return;
@@ -8407,6 +8411,39 @@ test "runProgram evaluates forms and prints the last non-nil result" {
 
     try runProgram(allocator, "(+ 1 2)\n(+ 3 4)", null, &[_][]const u8{}, &stdout_alloc.writer, &stderr_alloc.writer, .{});
     try std.testing.expectEqualStrings("7\n", stdout_alloc.written());
+}
+
+test "parse cache stores compiled forms for faster runs" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const input = "(+ 1 2)\n(+ 3 4)";
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    {
+        var hit = false;
+        const parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopyCompiled(arena_allocator, tmp.dir, "main.zl", input, null, &hit);
+        try std.testing.expect(!hit);
+        try std.testing.expect(parsed.compiled_forms == null);
+    }
+
+    var hit = false;
+    const parsed = try zsh_lisp.lisp.readAllWithSourceMapCachedNoCopyCompiled(arena_allocator, tmp.dir, "main.zl", input, null, &hit);
+    try std.testing.expect(hit);
+    try std.testing.expect(parsed.compiled_forms != null);
+
+    const env = try zsh_lisp.lisp.initCoreEnv(arena_allocator);
+    defer env.teardown();
+
+    var out = try zsh_lisp.lisp.evalCompiledForms(arena_allocator, env, parsed.compiled_forms.?);
+    defer out.deinit(arena_allocator);
+    try std.testing.expect(std.meta.activeTag(out) == .integer);
+    try std.testing.expectEqual(@as(i64, 7), out.integer);
 }
 
 test "runProgram exposes script args via *args*" {

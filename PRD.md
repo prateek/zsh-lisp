@@ -233,6 +233,7 @@ Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
 - Fast startup for scripts (compile cache + prelude snapshots).
+- Status (prototype, 2026-01-19): Store compiled top-level forms in the on-disk parse cache and reuse them on cache hits for `run` and `load`/`require` to skip per-run compilation.
 - Status (prototype, 2026-01-19): Reduce compiled-eval overhead by skipping compilation of quoted subtrees and non-compiled special forms (they fall back to the interpreter).
 - Status (prototype, 2026-01-19): Evaluate `load`/`require` file forms via the compiled evaluator (`evalFormsCompiled`) for faster module loading (especially parse-cache hits).
 - Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec` and `with-exec-stub` also evaluate their bodies via the compiled evaluator.

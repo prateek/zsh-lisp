@@ -82,6 +82,20 @@ fn readCacheForFileAllocMaybeNoCopy(
     return parse_cache.readCacheForFileAlloc(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out);
 }
 
+fn readCacheForFileCompiledAllocMaybeNoCopy(
+    allocator: std.mem.Allocator,
+    cache_root: std.fs.Dir,
+    cache_key_path: []const u8,
+    source_len: u64,
+    source_mtime: i64,
+    cache_hit_out: ?*bool,
+) std.mem.Allocator.Error!?parse_cache.ReadCachedFileCompiledResult {
+    if (active_parse_cache_token_borrowed) {
+        return parse_cache.readCacheForFileNoCopyCompiledAlloc(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out);
+    }
+    return parse_cache.readCacheForFileCompiledAlloc(allocator, cache_root, cache_key_path, source_len, source_mtime, cache_hit_out);
+}
+
 fn readAllWithSourceMapCachedMaybeNoCopy(
     allocator: std.mem.Allocator,
     cache_root: std.fs.Dir,
@@ -430,12 +444,13 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
 
     const stat = try std.fs.cwd().statFile(resolved_path);
     const mtime: i64 = @intCast(stat.mtime);
-    const cached_opt = try readCacheForFileAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
+    const cached_opt = try readCacheForFileCompiledAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
     if (cached_opt) |cached_const| {
         var cached = cached_const;
         const skip_cached_cleanup = active_parse_cache_token_borrowed;
         defer {
             if (!skip_cached_cleanup) {
+                if (cached.compiled_forms) |compiled| parse_cache.deinitCompiledExprs(allocator, compiled);
                 for (cached.forms) |*form| form.deinit(allocator);
                 allocator.free(cached.forms);
                 cached.source_map.deinit(allocator);
@@ -450,7 +465,10 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
         });
         defer _ = errors.setSourceContext(prev_ctx);
 
-        var out = try evalFormsCompiled(allocator, root, cached.forms);
+        var out = if (cached.compiled_forms) |compiled|
+            try evalCompiledForms(allocator, root, compiled)
+        else
+            try evalFormsCompiled(allocator, root, cached.forms);
         errdefer out.deinit(allocator);
 
         try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
@@ -577,12 +595,13 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
 
     const stat = try std.fs.cwd().statFile(resolved_path);
     const mtime: i64 = @intCast(stat.mtime);
-    const cached_opt = try readCacheForFileAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
+    const cached_opt = try readCacheForFileCompiledAllocMaybeNoCopy(allocator, std.fs.cwd(), resolved_path, stat.size, mtime, null);
     if (cached_opt) |cached_const| {
         var cached = cached_const;
         const skip_cached_cleanup = active_parse_cache_token_borrowed;
         defer {
             if (!skip_cached_cleanup) {
+                if (cached.compiled_forms) |compiled| parse_cache.deinitCompiledExprs(allocator, compiled);
                 for (cached.forms) |*form| form.deinit(allocator);
                 allocator.free(cached.forms);
                 cached.source_map.deinit(allocator);
@@ -597,7 +616,10 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         });
         defer _ = errors.setSourceContext(prev_ctx);
 
-        var out = try evalFormsCompiled(allocator, root, cached.forms);
+        var out = if (cached.compiled_forms) |compiled|
+            try evalCompiledForms(allocator, root, compiled)
+        else
+            try evalFormsCompiled(allocator, root, cached.forms);
         defer out.deinit(allocator);
 
         did_update_require_set = false;
@@ -1196,7 +1218,7 @@ fn compileListKind(items: []const Value) Lambda.ListKind {
     return .call;
 }
 
-fn evalCompiledForms(allocator: std.mem.Allocator, env: *Env, forms: []const Lambda.CompiledExpr) anyerror!Value {
+pub fn evalCompiledForms(allocator: std.mem.Allocator, env: *Env, forms: []const Lambda.CompiledExpr) anyerror!Value {
     var last: Value = .nil;
     errdefer last.deinit(allocator);
 
