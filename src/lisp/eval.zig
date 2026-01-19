@@ -1,8 +1,10 @@
 const builtin_mod = @import("builtin");
+const supports_host_io = !builtin_mod.target.cpu.arch.isWasm();
+
 const std = @import("std");
 const shebang = @import("../shebang.zig");
-const shell_backend = @import("../shell_backend.zig");
-const parse_cache = @import("parse_cache.zig");
+const shell_backend = if (supports_host_io) @import("../shell_backend.zig") else struct {};
+const parse_cache = if (supports_host_io) @import("parse_cache.zig") else struct {};
 const reader = @import("reader.zig");
 const errors = @import("errors.zig");
 const printer = @import("printer.zig");
@@ -141,6 +143,37 @@ fn loadPrelude(allocator: std.mem.Allocator, env: *Env) anyerror!void {
     defer prev_ns.deinit(allocator);
     errdefer restoreNamespaceAfterLoadBestEffort(allocator, root, had_prev_ns, prev_ns);
 
+    if (builtin_mod.target.cpu.arch.isWasm()) {
+        const prev_parse_ctx = errors.setSourceContext(.{
+            .source_path = prelude_cache_key_path,
+            .source = prelude_source,
+            .base_offset = 0,
+            .source_map = null,
+        });
+        defer _ = errors.setSourceContext(prev_parse_ctx);
+
+        var parsed = try reader.readAllWithSourceMap(allocator, prelude_source);
+        defer {
+            for (parsed.forms) |*form| form.deinit(allocator);
+            allocator.free(parsed.forms);
+            parsed.source_map.deinit(allocator);
+        }
+
+        const prev_eval_ctx = errors.setSourceContext(.{
+            .source_path = prelude_cache_key_path,
+            .source = prelude_source,
+            .base_offset = 0,
+            .source_map = &parsed.source_map,
+        });
+        defer _ = errors.setSourceContext(prev_eval_ctx);
+
+        var out = try evalFormsCompiled(allocator, env, parsed.forms);
+        out.deinit(allocator);
+
+        try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
+        return;
+    }
+
     const prev_parse_ctx = errors.setSourceContext(.{
         .source_path = prelude_cache_key_path,
         .source = prelude_source,
@@ -195,7 +228,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         name: []const u8,
         func: BuiltinFn,
     };
-    const core_builtins = [_]CoreBuiltin{
+    const core_builtins_portable = [_]CoreBuiltin{
         .{ .name = "+", .func = builtinAdd },
         .{ .name = "-", .func = builtinSub },
         .{ .name = "*", .func = builtinMul },
@@ -222,28 +255,37 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "eprintln", .func = builtinEprintln },
         .{ .name = "json/parse", .func = builtinJsonParse },
         .{ .name = "json/stringify", .func = builtinJsonStringify },
-        .{ .name = "slurp", .func = builtinSlurp },
-        .{ .name = "spit", .func = builtinSpit },
         .{ .name = "path/join", .func = builtinPathJoin },
         .{ .name = "path/dirname", .func = builtinPathDirname },
         .{ .name = "path/basename", .func = builtinPathBasename },
-        .{ .name = "time/now-ms", .func = builtinTimeNowMs },
-        .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
-        .{ .name = "env/get", .func = builtinEnvGet },
         .{ .name = "shell/quote", .func = builtinShellQuote },
         .{ .name = "shell/template", .func = builtinShellTemplate },
-        .{ .name = "zsh/glob", .func = builtinZshGlob },
-        .{ .name = "exec", .func = builtinExec },
-        .{ .name = "pipe", .func = builtinPipe },
-        .{ .name = "kill", .func = builtinKill },
-        .{ .name = "wait", .func = builtinWait },
         .{ .name = "is", .func = builtinIs },
         .{ .name = "list", .func = builtinList },
     };
 
-    try env.ensureTotalCapacity(core_builtins.len + 1);
-    inline for (core_builtins) |builtin| {
-        try env.setOwnedStatic(builtin.name, .{ .builtin = builtin.func });
+    const host_builtin_count: usize = if (supports_host_io) 10 else 0;
+    try env.ensureTotalCapacity(core_builtins_portable.len + host_builtin_count + 1);
+    inline for (core_builtins_portable) |builtin_item| {
+        try env.setOwnedStatic(builtin_item.name, .{ .builtin = builtin_item.func });
+    }
+
+    if (supports_host_io) {
+        const core_builtins_host = [_]CoreBuiltin{
+            .{ .name = "slurp", .func = builtinSlurp },
+            .{ .name = "spit", .func = builtinSpit },
+            .{ .name = "time/now-ms", .func = builtinTimeNowMs },
+            .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
+            .{ .name = "env/get", .func = builtinEnvGet },
+            .{ .name = "zsh/glob", .func = builtinZshGlob },
+            .{ .name = "exec", .func = builtinExec },
+            .{ .name = "pipe", .func = builtinPipe },
+            .{ .name = "kill", .func = builtinKill },
+            .{ .name = "wait", .func = builtinWait },
+        };
+        inline for (core_builtins_host) |builtin_item| {
+            try env.setOwnedStatic(builtin_item.name, .{ .builtin = builtin_item.func });
+        }
     }
 
     const args_items = try allocator.alloc(Value, 0);
@@ -308,21 +350,21 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "if")) return evalIf(allocator, env, items);
     if (isSymbol(items[0], "do")) return evalDo(allocator, env, items);
     if (isSymbol(items[0], "ns")) return evalNs(allocator, env, items);
-    if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
-    if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
-    if (isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
-    if (isSymbol(items[0], "with-pipe-stub")) return evalWithPipeStub(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "with-pipe-stub")) return evalWithPipeStub(allocator, env, items);
     if (isSymbol(items[0], "with-exec")) return evalWithExec(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "set!")) return evalSetBang(allocator, env, items);
-    if (isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
-    if (isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
-    if (isSymbol(items[0], "snapshot")) return evalSnapshot(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "deftest")) return evalDeftest(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "use-fixtures")) return evalUseFixtures(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "snapshot")) return evalSnapshot(allocator, env, items);
     if (isSymbol(items[0], "defmacro!")) return evalDefmacro(allocator, env, items);
     if (isSymbol(items[0], "let*")) return evalLet(allocator, env, items);
     if (isSymbol(items[0], "fn*")) return evalFn(allocator, env, items);
     if (isSymbol(items[0], "macroexpand")) return evalMacroExpand(allocator, env, items);
-    if (isSymbol(items[0], "run-tests")) return evalRunTests(allocator, env, items);
+    if (supports_host_io and isSymbol(items[0], "run-tests")) return evalRunTests(allocator, env, items);
 
     var op = try eval(allocator, env, items[0]);
     defer op.deinit(allocator);
@@ -3232,14 +3274,19 @@ fn printBuiltin(stream: PrintStream, args: []const Value, newline: bool) anyerro
         return;
     }
 
-    var buf: [4096]u8 = undefined;
-    var file_writer = switch (stream) {
-        .stdout => std.fs.File.stdout().writerStreaming(&buf),
-        .stderr => std.fs.File.stderr().writerStreaming(&buf),
-    };
-    const writer = &file_writer.interface;
+    if (supports_host_io) {
+        var buf: [4096]u8 = undefined;
+        var file_writer = switch (stream) {
+            .stdout => std.fs.File.stdout().writerStreaming(&buf),
+            .stderr => std.fs.File.stderr().writerStreaming(&buf),
+        };
+        const writer = &file_writer.interface;
 
-    try printBuiltinToWriter(writer, args, newline);
+        try printBuiltinToWriter(writer, args, newline);
+        return;
+    }
+
+    return error.PrintWriterUnavailable;
 }
 
 fn writeBytesToPrintStream(stream: PrintStream, bytes: []const u8) anyerror!void {
@@ -3254,15 +3301,20 @@ fn writeBytesToPrintStream(stream: PrintStream, bytes: []const u8) anyerror!void
         return;
     }
 
-    var buf: [4096]u8 = undefined;
-    var file_writer = switch (stream) {
-        .stdout => std.fs.File.stdout().writerStreaming(&buf),
-        .stderr => std.fs.File.stderr().writerStreaming(&buf),
-    };
-    const writer = &file_writer.interface;
+    if (supports_host_io) {
+        var buf: [4096]u8 = undefined;
+        var file_writer = switch (stream) {
+            .stdout => std.fs.File.stdout().writerStreaming(&buf),
+            .stderr => std.fs.File.stderr().writerStreaming(&buf),
+        };
+        const writer = &file_writer.interface;
 
-    try writer.writeAll(bytes);
-    try writer.flush();
+        try writer.writeAll(bytes);
+        try writer.flush();
+        return;
+    }
+
+    return error.PrintWriterUnavailable;
 }
 
 fn builtinPrint(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -3553,7 +3605,8 @@ fn builtinPathJoin(allocator: std.mem.Allocator, args: []const Value) anyerror!V
         };
     }
 
-    return .{ .string = try std.fs.path.join(allocator, parts) };
+    if (supports_host_io) return .{ .string = try std.fs.path.join(allocator, parts) };
+    return .{ .string = try pathJoinPortableAlloc(allocator, parts) };
 }
 
 fn builtinPathDirname(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -3564,7 +3617,7 @@ fn builtinPathDirname(allocator: std.mem.Allocator, args: []const Value) anyerro
         else => return error.ExpectedString,
     };
 
-    const dir = std.fs.path.dirname(path) orelse ".";
+    const dir = if (supports_host_io) std.fs.path.dirname(path) orelse "." else pathDirnamePortable(path);
     return .{ .string = try allocator.dupe(u8, dir) };
 }
 
@@ -3576,8 +3629,68 @@ fn builtinPathBasename(allocator: std.mem.Allocator, args: []const Value) anyerr
         else => return error.ExpectedString,
     };
 
-    const base = std.fs.path.basename(path);
+    const base = if (supports_host_io) std.fs.path.basename(path) else pathBasenamePortable(path);
     return .{ .string = try allocator.dupe(u8, base) };
+}
+
+fn pathIsSep(ch: u8) bool {
+    return ch == '/' or ch == '\\';
+}
+
+fn pathTrimTrailingSeps(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 0 and pathIsSep(path[end - 1])) : (end -= 1) {}
+    return path[0..end];
+}
+
+fn pathDirnamePortable(path_raw: []const u8) []const u8 {
+    var path = pathTrimTrailingSeps(path_raw);
+    if (path.len == 0) return ".";
+
+    var i = path.len;
+    while (i > 0) : (i -= 1) {
+        if (pathIsSep(path[i - 1])) {
+            if (i == 1) return path[0..1];
+            return path[0 .. i - 1];
+        }
+    }
+    return ".";
+}
+
+fn pathBasenamePortable(path_raw: []const u8) []const u8 {
+    var path = pathTrimTrailingSeps(path_raw);
+    if (path.len == 0) return "";
+
+    var i = path.len;
+    while (i > 0) : (i -= 1) {
+        if (pathIsSep(path[i - 1])) return path[i..];
+    }
+    return path;
+}
+
+fn pathJoinPortableAlloc(allocator: std.mem.Allocator, parts: []const []const u8) std.mem.Allocator.Error![]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    for (parts) |raw_part| {
+        if (raw_part.len == 0) continue;
+
+        const part_is_abs = pathIsSep(raw_part[0]);
+        if (part_is_abs) out.clearRetainingCapacity();
+
+        const trimmed = if (out.items.len > 0 and pathIsSep(out.items[out.items.len - 1]))
+            std.mem.trimLeft(u8, raw_part, "/\\")
+        else
+            raw_part;
+
+        if (out.items.len > 0 and !pathIsSep(out.items[out.items.len - 1]) and trimmed.len > 0 and !pathIsSep(trimmed[0])) {
+            try out.append('/');
+        }
+
+        try out.appendSlice(trimmed);
+    }
+
+    return try out.toOwnedSlice();
 }
 
 fn builtinTimeNowMs(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {

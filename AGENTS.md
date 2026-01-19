@@ -18,6 +18,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Test: `zig build test`
 - Tip: run both `zig build` and `zig build test` (tests may pass even if `src/main.zig` doesn’t compile; CI runs both).
 - Dist (release artifacts): `zig build dist` (writes `zig-out/dist/<target>/zsh-lisp[.exe]`)
+- WASM (browser demo): `zig build wasm` (writes `zig-out/dist/wasm/index.html` + `zig-out/dist/wasm/zsh-lisp.wasm`; serve with `cd zig-out/dist/wasm && python3 -m http.server 8000`; add new JS-callable exports in `build.zig` `export_symbol_names`)
 - CI (GitHub Actions): `.github/workflows/ci.yml` runs `zig fmt --check build.zig build.zig.zon src`, `zig build`, `zig build test` (installs `zsh` on ubuntu-latest).
 - Run (via build): `zig build run -- exec -- /bin/echo hi`
 - Run zsh commandlines (pipelines/globs): `zig build run -- exec --shell -- 'echo hello | sed s/hello/world/'`

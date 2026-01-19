@@ -1,9 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const reader = @import("reader.zig");
 const reader_diagnostics = @import("reader_diagnostics.zig");
 const shebang = @import("../shebang.zig");
 
 const SourceMap = reader.SourceMap;
+const supports_host_io = !builtin.target.cpu.arch.isWasm();
 
 pub const ErrorContext = struct {
     err: ?anyerror = null,
@@ -559,33 +561,38 @@ fn lineColumnFromByteIndex(text: []const u8, byte_index: usize) LineColumn {
 }
 
 fn lineColumnFromFileByteIndexBestEffort(path: []const u8, byte_index: usize) ?LineColumn {
-    var file = std.fs.cwd().openFile(path, .{}) catch return null;
-    defer file.close();
+    if (supports_host_io) {
+        var file = std.fs.cwd().openFile(path, .{}) catch return null;
+        defer file.close();
 
-    var buf: [4096]u8 = undefined;
-    var remaining: usize = byte_index;
+        var buf: [4096]u8 = undefined;
+        var remaining: usize = byte_index;
 
-    var line: usize = 1;
-    var column: usize = 1;
+        var line: usize = 1;
+        var column: usize = 1;
 
-    while (remaining > 0) {
-        const to_read = @min(remaining, buf.len);
-        const n = file.read(buf[0..to_read]) catch return null;
-        if (n == 0) break;
+        while (remaining > 0) {
+            const to_read = @min(remaining, buf.len);
+            const n = file.read(buf[0..to_read]) catch return null;
+            if (n == 0) break;
 
-        for (buf[0..n]) |ch| {
-            if (ch == '\n') {
-                line += 1;
-                column = 1;
-                continue;
+            for (buf[0..n]) |ch| {
+                if (ch == '\n') {
+                    line += 1;
+                    column = 1;
+                    continue;
+                }
+                column += 1;
             }
-            column += 1;
+
+            remaining -= n;
         }
 
-        remaining -= n;
+        return .{ .line = line, .column = column };
+    } else {
+        if (path.len == 0 and byte_index == 0) {}
+        return null;
     }
-
-    return .{ .line = line, .column = column };
 }
 
 fn baseLineOffsetForContext(ctx: SourceContext) usize {

@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>zsh-lisp (WASM)</title>
+    <style>
+      :root {
+        --bg: #0b0f14;
+        --panel: #111827;
+        --panel2: #0f172a;
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+        --border: #1f2937;
+        --accent: #60a5fa;
+        --danger: #f87171;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji",
+          "Segoe UI Emoji";
+      }
+
+      body {
+        margin: 0;
+        font-family: var(--sans);
+        background: radial-gradient(1200px 800px at 20% -20%, #1d4ed8 0%, transparent 40%),
+          radial-gradient(1000px 700px at 120% 10%, #9333ea 0%, transparent 35%), var(--bg);
+        color: var(--text);
+      }
+
+      header {
+        padding: 18px 20px 14px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        backdrop-filter: blur(8px);
+      }
+
+      header h1 {
+        font-size: 16px;
+        letter-spacing: 0.2px;
+        margin: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+      }
+
+      header h1 span {
+        font-family: var(--mono);
+        color: var(--accent);
+      }
+
+      header p {
+        margin: 6px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.4;
+      }
+
+      main {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+        padding: 14px;
+        max-width: 1200px;
+        margin: 0 auto;
+      }
+
+      .card {
+        background: color-mix(in srgb, var(--panel) 90%, transparent);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 14px;
+        overflow: hidden;
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+      }
+
+      .card .bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 12px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        background: color-mix(in srgb, var(--panel2) 85%, transparent);
+      }
+
+      .title {
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      button {
+        appearance: none;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+        padding: 8px 10px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+
+      button.primary {
+        border-color: rgba(96, 165, 250, 0.5);
+        background: rgba(96, 165, 250, 0.16);
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      textarea {
+        box-sizing: border-box;
+        width: 100%;
+        height: 520px;
+        resize: vertical;
+        border: 0;
+        outline: none;
+        padding: 14px 14px 16px;
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.5;
+        background: transparent;
+        color: var(--text);
+      }
+
+      .out {
+        padding: 14px;
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+      }
+
+      .muted {
+        color: var(--muted);
+      }
+
+      .err {
+        color: var(--danger);
+      }
+
+      @media (max-width: 980px) {
+        main {
+          grid-template-columns: 1fr;
+        }
+        textarea {
+          height: 360px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1><span>zsh-lisp</span> WASM</h1>
+      <p>
+        Evaluate forms in-browser with WebAssembly. Run with <code>Cmd/Ctrl+Enter</code>.
+        <span class="muted">Note: <code>(exec ...)</code> and other OS features are unavailable.</span>
+      </p>
+    </header>
+    <main>
+      <section class="card">
+        <div class="bar">
+          <div class="title">Input</div>
+          <div class="actions">
+            <button id="btnRun" class="primary">Run</button>
+            <button id="btnReset">Reset session</button>
+          </div>
+        </div>
+        <textarea id="code" spellcheck="false"></textarea>
+      </section>
+      <section class="card">
+        <div class="bar">
+          <div class="title">Output</div>
+          <div class="actions">
+            <button id="btnClear">Clear</button>
+          </div>
+        </div>
+        <div id="out" class="out"></div>
+      </section>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const code = $("code");
+      const out = $("out");
+      const btnRun = $("btnRun");
+      const btnReset = $("btnReset");
+      const btnClear = $("btnClear");
+
+      const DEFAULT = `(do
+  (def! x 41)
+  (println "hello from zsh-lisp (WASM)")
+  (+ x 1))`;
+      code.value = DEFAULT;
+
+      const append = (s, cls) => {
+        const span = document.createElement("span");
+        if (cls) span.className = cls;
+        span.textContent = s;
+        out.appendChild(span);
+      };
+
+      const appendSection = (title, text, cls) => {
+        if (!text) return;
+        append(title + "\\n", "muted");
+        append(text.endsWith("\\n") ? text : text + "\\n", cls);
+      };
+
+      const streamLabel = (name, truncated, isBase64) => {
+        const tags = [];
+        if (isBase64) tags.push("base64");
+        if (truncated) tags.push("truncated");
+        return tags.length ? `${name} (${tags.join(", ")}):` : `${name}:`;
+      };
+
+      let wasm = null;
+      const textDecoder = new TextDecoder();
+      const textEncoder = new TextEncoder();
+
+      const decode = (ptr, len) => textDecoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+
+      const callEval = (codeStr) => {
+        const bytes = textEncoder.encode(codeStr);
+        const inPtr = wasm.zl_alloc(bytes.length);
+        if (!inPtr) throw new Error("zl_alloc failed");
+        new Uint8Array(wasm.memory.buffer, inPtr, bytes.length).set(bytes);
+        const outPtr = wasm.zl_eval(inPtr, bytes.length);
+        wasm.zl_free(inPtr, bytes.length);
+        if (!outPtr) throw new Error("zl_eval failed");
+        const outLen = wasm.zl_last_len();
+        const json = decode(outPtr, outLen);
+        wasm.zl_free(outPtr, outLen);
+        return JSON.parse(json);
+      };
+
+      const init = async () => {
+        btnRun.disabled = true;
+        btnReset.disabled = true;
+        try {
+          const res = await fetch("zsh-lisp.wasm");
+          if (!res.ok) throw new Error(`failed to fetch wasm: ${res.status}`);
+          const { instance } = await WebAssembly.instantiateStreaming(res, {});
+          wasm = instance.exports;
+          if (!wasm.zl_init()) throw new Error("zl_init failed");
+        } finally {
+          btnRun.disabled = false;
+          btnReset.disabled = false;
+        }
+      };
+
+      const run = async () => {
+        btnRun.disabled = true;
+        try {
+          const data = callEval(code.value);
+          if (!data.ok) {
+            appendSection("error:", data.error || "(unknown error)", "err");
+          } else {
+            appendSection("value:", data.value || "nil");
+          }
+          appendSection(streamLabel("stdout", data.stdout_truncated, data.stdout_is_base64), data.stdout || "");
+          appendSection(streamLabel("stderr", data.stderr_truncated, data.stderr_is_base64), data.stderr || "", "err");
+          append("\\n");
+        } catch (e) {
+          appendSection("error:", String(e), "err");
+          append("\\n");
+        } finally {
+          btnRun.disabled = false;
+        }
+      };
+
+      btnRun.addEventListener("click", run);
+      btnClear.addEventListener("click", () => (out.textContent = ""));
+      btnReset.addEventListener("click", () => {
+        try {
+          if (!wasm) throw new Error("WASM not initialized");
+          if (!wasm.zl_reset()) throw new Error("zl_reset failed");
+          appendSection("session:", "reset");
+          append("\\n");
+        } catch (e) {
+          appendSection("error:", String(e), "err");
+          append("\\n");
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        const isMac = navigator.platform.toLowerCase().includes("mac");
+        const accel = isMac ? e.metaKey : e.ctrlKey;
+        if (accel && e.key === "Enter") {
+          e.preventDefault();
+          run();
+        }
+      });
+
+      init().catch((e) => {
+        appendSection("error:", String(e), "err");
+        append("\\n");
+      });
+    </script>
+  </body>
+</html>
+

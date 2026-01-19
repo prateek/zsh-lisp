@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const root_zig = b.path("src/root.zig");
     const main_zig = b.path("src/main.zig");
+    const wasm_zig = b.path("src/wasm.zig");
 
     const core = b.addModule("zsh_lisp", .{
         .root_source_file = root_zig,
@@ -80,4 +81,37 @@ pub fn build(b: *std.Build) void {
         });
         dist_step.dependOn(&install_dist_exe.step);
     }
+
+    const wasm_step = b.step("wasm", "Build WebAssembly artifacts (zig-out/dist/wasm)");
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+
+    const wasm_root_module = b.createModule(.{
+        .root_source_file = wasm_zig,
+        .target = wasm_target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    wasm_root_module.export_symbol_names = &.{
+        "zl_init",
+        "zl_reset",
+        "zl_last_len",
+        "zl_alloc",
+        "zl_free",
+        "zl_eval",
+    };
+
+    const wasm_exe = b.addExecutable(.{
+        .name = "zsh-lisp-wasm",
+        .root_module = wasm_root_module,
+    });
+    wasm_exe.entry = .disabled;
+
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{
+        .dest_dir = .{ .override = .prefix },
+        .dest_sub_path = "dist/wasm/zsh-lisp.wasm",
+    });
+    wasm_step.dependOn(&install_wasm.step);
+
+    const install_wasm_html = b.addInstallFile(b.path("src/assets/wasm/index.html"), "dist/wasm/index.html");
+    wasm_step.dependOn(&install_wasm_html.step);
 }

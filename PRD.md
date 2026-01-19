@@ -287,6 +287,7 @@ Should:
 - WASM story:
   - run the interpreter in the browser
   - embed in other systems as a sandboxable runtime
+  - Status (prototype, 2026-01-19): Add `zig build wasm` to build a browser-friendly WASM module + a minimal `index.html` harness (runs core eval in-browser; host features like `exec` are unavailable).
 - Koans/katas as a first-class learning path.
 - Status (prototype, 2026-01-18): Add `zsh-lisp koans` to scaffold a `koans/` directory with guided exercises.
 - Contribution path that’s welcoming and fast (templates, good issues, extension points).
