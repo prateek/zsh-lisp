@@ -1618,6 +1618,7 @@ fn evalCompiledSetValues(allocator: std.mem.Allocator, env: *Env, items: []const
         try out.append(evaluated);
     }
 
+    insertionSortValuesCanonical(out.items);
     return out.toOwnedSlice();
 }
 
@@ -1648,6 +1649,7 @@ fn evalCompiledEntries(allocator: std.mem.Allocator, env: *Env, entries: []const
         }
     }
 
+    insertionSortMapEntriesCanonical(out.items);
     return out.toOwnedSlice();
 }
 
@@ -1737,6 +1739,7 @@ fn evalSetValues(allocator: std.mem.Allocator, env: *Env, items: []const Value) 
         try out.append(evaluated);
     }
 
+    insertionSortValuesCanonical(out.items);
     return out.toOwnedSlice();
 }
 
@@ -1767,6 +1770,7 @@ fn evalEntries(allocator: std.mem.Allocator, env: *Env, entries: []const MapEntr
         }
     }
 
+    insertionSortMapEntriesCanonical(out.items);
     return out.toOwnedSlice();
 }
 
@@ -2276,6 +2280,119 @@ fn findEntryIndex(entries: []const MapEntry, needle: Value) ?usize {
         if (Value.eql(entry.key, needle)) return idx;
     }
     return null;
+}
+
+fn orderBool(a: bool, b: bool) std.math.Order {
+    if (a == b) return .eq;
+    return if (!a) .lt else .gt;
+}
+
+fn orderI64(a: i64, b: i64) std.math.Order {
+    if (a < b) return .lt;
+    if (a > b) return .gt;
+    return .eq;
+}
+
+fn orderU64(a: u64, b: u64) std.math.Order {
+    if (a < b) return .lt;
+    if (a > b) return .gt;
+    return .eq;
+}
+
+fn orderUsize(a: usize, b: usize) std.math.Order {
+    if (a < b) return .lt;
+    if (a > b) return .gt;
+    return .eq;
+}
+
+fn canonicalFloatOrder(a: f64, b: f64) std.math.Order {
+    const a_is_nan = std.math.isNan(a);
+    const b_is_nan = std.math.isNan(b);
+    if (a_is_nan and b_is_nan) return orderU64(@bitCast(a), @bitCast(b));
+    if (a_is_nan) return .gt;
+    if (b_is_nan) return .lt;
+
+    if (a < b) return .lt;
+    if (a > b) return .gt;
+
+    return orderU64(@bitCast(a), @bitCast(b));
+}
+
+fn canonicalValueOrder(a: Value, b: Value) std.math.Order {
+    const tag_a = std.meta.activeTag(a);
+    const tag_b = std.meta.activeTag(b);
+    if (tag_a != tag_b) return orderU64(@as(u64, @intFromEnum(tag_a)), @as(u64, @intFromEnum(tag_b)));
+
+    return switch (a) {
+        .nil => .eq,
+        .boolean => |av| orderBool(av, b.boolean),
+        .integer => |av| orderI64(av, b.integer),
+        .float => |av| canonicalFloatOrder(av, b.float),
+        .string => |av| std.mem.order(u8, av, b.string),
+        .symbol => |av| std.mem.order(u8, av, b.symbol),
+        .keyword => |av| std.mem.order(u8, av, b.keyword),
+        .list => |av| canonicalValueSliceOrder(av, b.list),
+        .vector => |av| canonicalValueSliceOrder(av, b.vector),
+        .map => |av| canonicalMapEntriesOrder(av, b.map),
+        .set => |av| canonicalValueSliceOrder(av, b.set),
+        .builtin, .lambda, .macro, .atom => .eq,
+    };
+}
+
+fn canonicalValueLessThan(a: Value, b: Value) bool {
+    return canonicalValueOrder(a, b) == .lt;
+}
+
+fn canonicalValueSliceOrder(a: []const Value, b: []const Value) std.math.Order {
+    const min_len = @min(a.len, b.len);
+    for (0..min_len) |idx| {
+        const ord = canonicalValueOrder(a[idx], b[idx]);
+        if (ord != .eq) return ord;
+    }
+    return orderUsize(a.len, b.len);
+}
+
+fn canonicalMapEntriesOrder(a: []const MapEntry, b: []const MapEntry) std.math.Order {
+    const len_ord = orderUsize(a.len, b.len);
+    if (len_ord != .eq) return len_ord;
+
+    for (a, b) |av, bv| {
+        const key_ord = canonicalValueOrder(av.key, bv.key);
+        if (key_ord != .eq) return key_ord;
+
+        const value_ord = canonicalValueOrder(av.value, bv.value);
+        if (value_ord != .eq) return value_ord;
+    }
+
+    return .eq;
+}
+
+fn canonicalMapEntryLessThan(a: MapEntry, b: MapEntry) bool {
+    return canonicalValueLessThan(a.key, b.key);
+}
+
+fn insertionSortValuesCanonical(items: []Value) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and canonicalValueLessThan(items[j], items[j - 1])) : (j -= 1) {
+            const tmp = items[j - 1];
+            items[j - 1] = items[j];
+            items[j] = tmp;
+        }
+    }
+}
+
+fn insertionSortMapEntriesCanonical(entries: []MapEntry) void {
+    var i: usize = 1;
+    while (i < entries.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and canonicalMapEntryLessThan(entries[j], entries[j - 1])) : (j -= 1) {
+            const tmp = entries[j - 1];
+            entries[j - 1] = entries[j];
+            entries[j] = tmp;
+        }
+    }
 }
 
 fn isSpecialFormHead(value: Value) bool {
@@ -2969,6 +3086,7 @@ fn builtinAssoc(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
         try entries.append(.{ .key = key, .value = new_value });
     }
 
+    insertionSortMapEntriesCanonical(entries.items);
     return .{ .map = try entries.toOwnedSlice() };
 }
 
@@ -3001,6 +3119,7 @@ fn builtinDissoc(allocator: std.mem.Allocator, args: []const Value) anyerror!Val
         try out.append(.{ .key = key, .value = value });
     }
 
+    insertionSortMapEntriesCanonical(out.items);
     return .{ .map = try out.toOwnedSlice() };
 }
 
@@ -3090,6 +3209,7 @@ fn builtinConj(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             try appendUniqueClones(allocator, &out, base_items);
             try appendUniqueClones(allocator, &out, additions);
 
+            insertionSortValuesCanonical(out.items);
             return .{ .set = try out.toOwnedSlice() };
         },
         else => return error.ExpectedCollection,
@@ -8086,6 +8206,36 @@ test "pr-str renders values into a string" {
         var out = try evalOne(allocator, env, "(pr-str \"a\" 1 'b)");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
+    }
+}
+
+test "pr-str prints maps and sets in canonical order" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str {:b 2 :a 1})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{:a 1 :b 2}", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str (assoc nil :b 2 :a 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("{:a 1 :b 2}", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str #{2 1})");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("#{1 2}", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(pr-str (conj #{} 2 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("#{1 2}", out.string);
     }
 }
 

@@ -121,6 +121,7 @@ Should:
 - Status (prototype, 2026-01-19): Add core builtin `path/exists?` to check filesystem existence (respects `with-exec :cwd`).
 - Status (prototype, 2026-01-18): Add core time helpers: `time/now-ms` and `time/sleep-ms`.
 - Deterministic printing/serialization for stable tests and tooling.
+- Status (prototype, 2026-01-19): Evaluated maps/sets are sorted into a canonical order so printed output is stable (e.g., `pr-str` and test snapshots).
 
 ### 8.2 Shell integration (zsh-first)
 

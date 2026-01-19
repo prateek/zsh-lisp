@@ -47,6 +47,8 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - `SourceMap` is mutated during `Value.clone` span propagation (`propagateSpanForClone` calls `source_map.put(allocator, ...)`), so parsing/caching and eval should use a consistent allocator when spans matter (avoid growing the map with a different allocator).
 - When adding a new special form: update `evalList` + `isSpecialFormHead` (`src/lisp/eval.zig`) and teach the checker (`src/lisp/check.zig`) so `check`/LSP don’t flag it as unbound.
 - When adding a new special form: also update the compiled-eval path (`compileListKind` / `evalCompiledList`) in `src/lisp/eval.zig` (lambda bodies run through cached compiled IR).
+- Map/set literals have both interpreter + compiled eval paths: keep `evalEntries`/`evalSetValues` and `evalCompiledEntries`/`evalCompiledSetValues` in sync.
+- Avoid reordering map/set literal *forms* pre-eval (reader/fmt) since key/value/item expressions can have side effects; canonicalize order only after evaluation if needed.
 - When adding a new special form: also update LSP completion/hover lists in `src/main.zig` (`addStaticCompletionCandidates`, `staticHoverMarkdownForSymbol`) so editors can discover it.
 - When adding a new core builtin: update `initCoreEnv` (`src/lisp/eval.zig`), checker core symbols (`src/lisp/check.zig` `Scope.defineCore`), and LSP completion/hover lists in `src/main.zig`.
 - When adding a new `Value` union tag: update `Value.clone`/`deinit`/`eql` (`src/lisp/value.zig`) and fix all exhaustive `switch`es that pattern-match on `Value` (Zig 0.15 errors) across `src/lisp/*` and LSP helpers in `src/main.zig`.
