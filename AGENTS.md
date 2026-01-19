@@ -26,6 +26,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Shell-mode exec enables `pipefail` by default (zsh: `zsh -f -o pipefail -c ...`; bash: `bash --noprofile --norc -o pipefail -c ...`), so pipeline exit reflects failures.
 - Shell-mode exec defaults to no startup files; use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
 - Shell-mode exec can override the shell executable: `--shell-bin <path>` (CLI) or `:shell-bin "<path>"` with `:shell true` (Lisp). For tests without zsh: `(exec {:shell true :shell-bin "/bin/echo"} "HELLO")`.
+- Background processes: `(exec {:detach true :stdio :inherit|:ignore} ...)` returns `{:pid ... :duration-ms ...}` and reaps in a detached waiter thread (avoids zombies); unsupported on Windows / single-threaded builds.
 - `zsh-lisp shell` persists session state by capturing `$PWD` and `command env` to temp files and applying `:cwd` + `:env` deltas on the next command; filter `SHLVL`, `PWD`, and `_` to avoid per-command drift when spawning a new shell per line.
 - Run language server (LSP over stdio): `zig build run -- lsp`
 - Run debug adapter (DAP over stdio): `zig build run -- dap`

@@ -4021,6 +4021,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var shell_bin: []const u8 = "zsh";
     var shell_bin_overridden = false;
     var check_exit = true;
+    var detach = false;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
     var forward_stdout = false;
@@ -4052,6 +4053,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 &shell_bin_overridden,
                 &shell_rc,
                 &check_exit,
+                &detach,
                 &trace,
                 &stdout_stream,
                 &stderr_stream,
@@ -4063,6 +4065,15 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             );
         },
         else => {},
+    }
+
+    if (detach) {
+        if (builtin_mod.os.tag == .windows) return error.DetachUnsupported;
+        check_exit = false;
+        if (stdout_stream != .inherit and stdout_stream != .ignore) return error.InvalidOptionValue;
+        if (stderr_stream != .inherit and stderr_stream != .ignore) return error.InvalidOptionValue;
+        const protocol_mode_inherit = active_exec_pipe_protocol_mode and (stdout_stream == .inherit or stderr_stream == .inherit);
+        if (protocol_mode_inherit) return error.InvalidOptionValue;
     }
 
     if (active_exec_pipe_protocol_mode) {
@@ -4163,7 +4174,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
-    var child = std.process.Child.init(argv, allocator);
+    const child_allocator = if (detach) std.heap.page_allocator else allocator;
+    var child = std.process.Child.init(argv, child_allocator);
     child.stdin_behavior = if (stdin != .none)
         .Pipe
     else if (stdout_behavior == .Inherit or stderr_behavior == .Inherit)
@@ -4247,6 +4259,36 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 child.stdin = null;
             }
         },
+    }
+
+    if (detach) {
+        try child.waitForSpawn();
+        try spawnDetachedWaiter(child);
+
+        const duration_ms: i64 = @intCast(timer.read() / std.time.ns_per_ms);
+        if (trace) {
+            emitExecTraceBestEffort(allocator, shell_mode, cmd_args, if (shell_mode) null else argv, cwd, .{ .Unknown = 0 }, duration_ms);
+        }
+
+        const pid: i64 = @intCast(child.id);
+        const entries = try allocator.alloc(MapEntry, 2);
+        errdefer {
+            for (entries) |*entry| {
+                entry.key.deinit(allocator);
+                entry.value.deinit(allocator);
+            }
+            allocator.free(entries);
+        }
+
+        entries[0] = .{
+            .key = try keywordValue(allocator, "pid"),
+            .value = .{ .integer = pid },
+        };
+        entries[1] = .{
+            .key = try keywordValue(allocator, "duration-ms"),
+            .value = .{ .integer = duration_ms },
+        };
+        return .{ .map = entries };
     }
 
     var stdout_bytes: ?[]u8 = null;
@@ -4573,6 +4615,28 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
 
     return .{ .map = entries };
+}
+
+// Detached `exec` would otherwise leak zombie processes on POSIX; reaping in a detached thread
+// keeps the parent responsive while ensuring the exit status is collected.
+const DetachedWaiter = struct {
+    child: std.process.Child,
+
+    fn threadMain(self: *DetachedWaiter) void {
+        _ = self.child.wait() catch {};
+        std.heap.page_allocator.destroy(self);
+    }
+};
+
+fn spawnDetachedWaiter(child: std.process.Child) anyerror!void {
+    if (builtin_mod.single_threaded) return error.DetachUnsupported;
+
+    const waiter = try std.heap.page_allocator.create(DetachedWaiter);
+    errdefer std.heap.page_allocator.destroy(waiter);
+    waiter.* = .{ .child = child };
+
+    var thread = try std.Thread.spawn(.{}, DetachedWaiter.threadMain, .{waiter});
+    thread.detach();
 }
 
 fn execStubValueFor(stubs: []const MapEntry, shell_mode: bool, cmd_args: []const Value) ?Value {
@@ -5757,6 +5821,7 @@ fn applyExecOptions(
     shell_bin_overridden: *bool,
     shell_rc: *bool,
     check_exit: *bool,
+    detach: *bool,
     trace: *bool,
     stdout_stream: *ExecStream,
     stderr_stream: *ExecStream,
@@ -5827,6 +5892,14 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "check")) {
             check_exit.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "detach")) {
+            detach.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -7731,6 +7804,33 @@ test "exec runs a command and returns a structured result" {
     try std.testing.expectEqualStrings("aGVsbG8K", mapKeywordString(out.map, "out-b64") orelse "");
     try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
     try std.testing.expectEqualStrings("", mapKeywordString(out.map, "err-b64") orelse "<missing>");
+}
+
+test "exec supports :detach true to spawn a background process" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(allocator, env, "(exec {:detach true :stdio :ignore} \"/bin/sleep\" \"60\")");
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    const pid = mapKeywordInt(out.map, "pid") orelse return error.UnexpectedResult;
+    try std.testing.expect(pid > 0);
+    try std.testing.expect(mapKeywordInt(out.map, "duration-ms") != null);
+
+    const posix_pid: std.posix.pid_t = std.math.cast(std.posix.pid_t, pid) orelse return error.InvalidPid;
+    errdefer posixKillChecked(posix_pid, 15) catch {};
+
+    const source = try std.fmt.allocPrint(allocator, "(kill {d} :term)", .{pid});
+    defer allocator.free(source);
+
+    var kill_out = try evalOne(allocator, env, source);
+    defer kill_out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(kill_out) == .nil);
 }
 
 test "exec supports :stdin option" {

@@ -162,6 +162,7 @@ Should:
 - A clean FFI surface for shell builtins and functions (where feasible).
 - Job control primitives (foreground/background, signals).
   - Status (prototype, 2026-01-18): Add `(kill <pid> [<signal>])` builtin to send signals to processes (default `:term`; signal can be a keyword like `:term`/`:kill` or an integer).
+  - Status (prototype, 2026-01-19): `exec` supports `{:detach true :stdio :inherit|:ignore}` to spawn a background process (returns `{:pid ... :duration-ms ...}`) and reaps it on exit to avoid zombies.
 - A “shell AST” abstraction so the same program can target zsh first, then bash where possible (fish later).
 
 ### 8.3 Testing (world-class, from day 1)
