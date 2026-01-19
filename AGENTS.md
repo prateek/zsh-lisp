@@ -76,6 +76,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig 0.15 treats “local variable is never mutated” as an error; prefer `const` for temporaries.
 - Zig 0.15 treats unused function parameters as an error; remove them or rename to `_`.
 - Zig 0.15: avoid `_ = param;` if you still use `param` later (errors with “pointless discard of function parameter”).
+- Zig 0.15: you can’t ignore non-void return values; assign to `_` (e.g. `_ = setFoo(...);`).
 - Zig: in `catch` expressions returning a tagged union, use an explicit typed union literal (e.g. `child.wait() catch std.process.Child.Term{ .Unknown = 0 }`).
 - `Env.replaceOwned(name, value)` replaces a binding without cloning and returns the previous `Value` (caller must `deinit` it).
 - Ref-count cycles: avoid storing a lambda in the same `Env` it captures; `let*` uses an env chain (store each binding in a new child env) to prevent leaks.

@@ -42,6 +42,7 @@ threadlocal var active_exec_stub: ?[]const MapEntry = null;
 threadlocal var active_pipe_stub: ?[]const MapEntry = null;
 threadlocal var active_exec_pipe_protocol_mode: bool = false;
 threadlocal var active_parse_cache_token_borrowed: bool = false;
+threadlocal var active_tiered_compile_after_calls: usize = 0;
 threadlocal var active_trace_writer: ?*std.io.Writer = null;
 threadlocal var active_stdout_writer: ?*std.io.Writer = null;
 threadlocal var active_stderr_writer: ?*std.io.Writer = null;
@@ -73,6 +74,16 @@ pub fn setExecPipeProtocolMode(enabled: bool) bool {
 pub fn setParseCacheBorrowTokens(enabled: bool) bool {
     const prev = active_parse_cache_token_borrowed;
     active_parse_cache_token_borrowed = enabled;
+    return prev;
+}
+
+pub fn getTieredCompileAfterCalls() usize {
+    return active_tiered_compile_after_calls;
+}
+
+pub fn setTieredCompileAfterCalls(after_calls: usize) usize {
+    const prev = active_tiered_compile_after_calls;
+    active_tiered_compile_after_calls = after_calls;
     return prev;
 }
 
@@ -1873,7 +1884,16 @@ pub fn callLambda(allocator: std.mem.Allocator, callee_name: ?[]const u8, func: 
         try call_env.set(name, arg);
     }
 
-    if (func.compiled == null) try compileLambdaBody(func);
+    if (func.compiled == null) {
+        const after_calls = active_tiered_compile_after_calls;
+        if (after_calls > 0) {
+            func.call_count += 1;
+            if (func.call_count <= after_calls) {
+                return evalForms(allocator, call_env, func.body);
+            }
+        }
+        try compileLambdaBody(func);
+    }
 
     if (func.compiled) |compiled| return evalCompiledForms(allocator, call_env, compiled.body);
     return evalForms(allocator, call_env, func.body);
@@ -9948,6 +9968,40 @@ test "fn* bodies compile lazily on first call" {
     var called = try callLambda(allocator, null, lambda, &.{});
     defer called.deinit(allocator);
     try std.testing.expectEqual(@as(i64, 42), called.integer);
+
+    try std.testing.expect(lambda.compiled != null);
+}
+
+test "tiered compilation can interpret calls before compiling" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const prev = setTieredCompileAfterCalls(1);
+    defer _ = setTieredCompileAfterCalls(prev);
+
+    var out = try evalOne(allocator, env, "(fn* [] 42)");
+    defer out.deinit(allocator);
+
+    const lambda = switch (out) {
+        .lambda => |ptr| ptr,
+        else => {
+            try std.testing.expect(false);
+            return;
+        },
+    };
+
+    try std.testing.expect(lambda.compiled == null);
+
+    var called = try callLambda(allocator, null, lambda, &.{});
+    defer called.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), called.integer);
+
+    try std.testing.expect(lambda.compiled == null);
+
+    var called2 = try callLambda(allocator, null, lambda, &.{});
+    defer called2.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 42), called2.integer);
 
     try std.testing.expect(lambda.compiled != null);
 }

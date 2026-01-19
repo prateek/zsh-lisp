@@ -275,6 +275,7 @@ Must:
 
 Should:
 - Tiered execution: interpreter → baseline compiler → optimizing JIT for hot paths.
+- Status (prototype, 2026-01-19): Add configurable tiered execution for lambdas: interpret the first N calls and compile on subsequent calls (set N via `$ZSH_LISP_TIERED_COMPILE_AFTER_CALLS`; default 0 compiles on the first call).
 - Multiple backends (e.g., Cranelift/LLVM) evaluated with a performance budget.
 
 ### 8.7 Developer experience & integration

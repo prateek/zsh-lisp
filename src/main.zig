@@ -70,6 +70,21 @@ pub fn main() u8 {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
+    const tiered_env = std.process.getEnvVarOwned(allocator, "ZSH_LISP_TIERED_COMPILE_AFTER_CALLS") catch |err| switch (err) {
+        error.OutOfMemory => return 1,
+        error.EnvironmentVariableNotFound => null,
+        else => null,
+    };
+    if (tiered_env) |value| {
+        defer allocator.free(value);
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        const after_calls = std.fmt.parseInt(usize, trimmed, 10) catch {
+            std.fs.File.stderr().writeAll("Error: $ZSH_LISP_TIERED_COMPILE_AFTER_CALLS must be a non-negative integer\n") catch {};
+            return 2;
+        };
+        _ = zsh_lisp.lisp.setTieredCompileAfterCalls(after_calls);
+    }
+
     const args_z = std.process.argsAlloc(allocator) catch return 1;
     defer std.process.argsFree(allocator, args_z);
 

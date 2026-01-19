@@ -9,6 +9,7 @@ pub const MapEntry = struct {
 pub const Lambda = struct {
     allocator: std.mem.Allocator,
     ref_count: usize = 1,
+    call_count: usize = 0,
     env_ptr: *anyopaque,
     env_release: *const fn (*anyopaque) void,
     params: [][]u8,
