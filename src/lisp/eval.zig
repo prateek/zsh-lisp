@@ -3960,41 +3960,78 @@ fn builtinKill(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
 fn builtinWait(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (builtin_mod.os.tag == .windows) return error.WaitUnsupported;
-    if (args.len != 1) return errors.failExpectedArity("wait", 1, 1, args.len);
+    if (args.len < 1) return errors.failExpectedArity("wait", 1, null, args.len);
 
-    const pid_i64 = switch (args[0]) {
+    const items: []const Value = if (args.len == 1) switch (args[0]) {
+        .list => |list_items| list_items,
+        .vector => |vector_items| vector_items,
+        else => args,
+    } else args;
+
+    const return_vector: bool = if (args.len == 1) switch (args[0]) {
+        .list, .vector => true,
+        else => false,
+    } else true;
+
+    if (!return_vector) {
+        const pid = try waitPidFromValue(items[0]);
+
+        const term = detached_exec_wait_state.waitFor(pid) orelse return error.ProcessNotFound;
+        return waitTermMapValue(allocator, pid, term);
+    }
+
+    const results = try allocator.alloc(Value, items.len);
+    errdefer {
+        for (results) |*result| result.deinit(allocator);
+        allocator.free(results);
+    }
+    for (results) |*result| result.* = .nil;
+
+    for (items, 0..) |item, i| {
+        const pid = try waitPidFromValue(item);
+
+        const term = detached_exec_wait_state.waitFor(pid) orelse return error.ProcessNotFound;
+        results[i] = try waitTermMapValue(allocator, pid, term);
+    }
+
+    return .{ .vector = results };
+}
+
+fn waitPidFromValue(value: Value) anyerror!std.process.Child.Id {
+    const pid_i64 = switch (value) {
         .integer => |v| v,
         else => return error.ExpectedInteger,
     };
-    const pid: std.process.Child.Id = std.math.cast(std.process.Child.Id, pid_i64) orelse return error.InvalidPid;
+    return std.math.cast(std.process.Child.Id, pid_i64) orelse return error.InvalidPid;
+}
 
-    const term = detached_exec_wait_state.waitFor(pid) orelse return error.ProcessNotFound;
-
+fn waitTermMapValue(
+    allocator: std.mem.Allocator,
+    pid: std.process.Child.Id,
+    term: std.process.Child.Term,
+) anyerror!Value {
     const entries = try allocator.alloc(MapEntry, 3);
-    var count: usize = 0;
     errdefer {
-        for (entries[0..count]) |*entry| {
+        for (entries) |*entry| {
             entry.key.deinit(allocator);
             entry.value.deinit(allocator);
         }
         allocator.free(entries);
     }
+    for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
 
-    entries[count] = .{
+    entries[0] = .{
         .key = try keywordValue(allocator, "pid"),
         .value = .{ .integer = @intCast(pid) },
     };
-    count += 1;
-    entries[count] = .{
+    entries[1] = .{
         .key = try keywordValue(allocator, "exit"),
         .value = execExitValue(term),
     };
-    count += 1;
-    entries[count] = .{
+    entries[2] = .{
         .key = try keywordValue(allocator, "signal"),
         .value = execSignalValue(term),
     };
-    count += 1;
 
     return .{ .map = entries };
 }
@@ -7995,6 +8032,107 @@ test "exec supports :detach true to spawn a background process" {
     try std.testing.expect(std.meta.activeTag(wait_out) == .map);
     try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(wait_out.map, "signal"));
     try std.testing.expect(mapKeywordOptionalInt(wait_out.map, "exit") == null);
+}
+
+test "wait supports multiple pids (args and vector)" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const exec_source = "(exec {:detach true :stdio :ignore} \"/bin/sleep\" \"60\")";
+
+    var arg_pids: [2]i64 = undefined;
+    var arg_posix_pids: [2]std.posix.pid_t = undefined;
+    var arg_posix_pid_count: usize = 0;
+    errdefer {
+        for (arg_posix_pids[0..arg_posix_pid_count]) |posix_pid| {
+            posixKillChecked(posix_pid, 15) catch {};
+        }
+    }
+
+    for (arg_pids[0..], 0..) |*pid, i| {
+        var out = try evalOne(allocator, env, exec_source);
+        defer out.deinit(allocator);
+
+        pid.* = mapKeywordInt(out.map, "pid") orelse return error.UnexpectedResult;
+
+        const posix_pid: std.posix.pid_t = std.math.cast(std.posix.pid_t, pid.*) orelse return error.InvalidPid;
+        arg_posix_pids[i] = posix_pid;
+        arg_posix_pid_count += 1;
+    }
+
+    for (arg_pids) |pid| {
+        const kill_source = try std.fmt.allocPrint(allocator, "(kill {d} :term)", .{pid});
+        defer allocator.free(kill_source);
+
+        var kill_out = try evalOne(allocator, env, kill_source);
+        defer kill_out.deinit(allocator);
+    }
+
+    const wait_source = try std.fmt.allocPrint(allocator, "(wait {d} {d})", .{ arg_pids[0], arg_pids[1] });
+    defer allocator.free(wait_source);
+
+    var wait_out = try evalOne(allocator, env, wait_source);
+    defer wait_out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(wait_out) == .vector);
+    try std.testing.expectEqual(@as(usize, 2), wait_out.vector.len);
+
+    for (arg_pids, 0..) |expected_pid, i| {
+        const item = wait_out.vector[i];
+        try std.testing.expect(std.meta.activeTag(item) == .map);
+
+        try std.testing.expectEqual(expected_pid, mapKeywordInt(item.map, "pid") orelse return error.UnexpectedResult);
+        try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(item.map, "signal"));
+        try std.testing.expect(mapKeywordOptionalInt(item.map, "exit") == null);
+    }
+
+    var vec_pids: [2]i64 = undefined;
+    var vec_posix_pids: [2]std.posix.pid_t = undefined;
+    var vec_posix_pid_count: usize = 0;
+    errdefer {
+        for (vec_posix_pids[0..vec_posix_pid_count]) |posix_pid| {
+            posixKillChecked(posix_pid, 15) catch {};
+        }
+    }
+
+    for (vec_pids[0..], 0..) |*pid, i| {
+        var out = try evalOne(allocator, env, exec_source);
+        defer out.deinit(allocator);
+
+        pid.* = mapKeywordInt(out.map, "pid") orelse return error.UnexpectedResult;
+
+        const posix_pid: std.posix.pid_t = std.math.cast(std.posix.pid_t, pid.*) orelse return error.InvalidPid;
+        vec_posix_pids[i] = posix_pid;
+        vec_posix_pid_count += 1;
+    }
+
+    for (vec_pids) |pid| {
+        const kill_source = try std.fmt.allocPrint(allocator, "(kill {d} :term)", .{pid});
+        defer allocator.free(kill_source);
+
+        var kill_out = try evalOne(allocator, env, kill_source);
+        defer kill_out.deinit(allocator);
+    }
+
+    const wait_vec_source = try std.fmt.allocPrint(allocator, "(wait [{d} {d}])", .{ vec_pids[0], vec_pids[1] });
+    defer allocator.free(wait_vec_source);
+
+    var wait_vec_out = try evalOne(allocator, env, wait_vec_source);
+    defer wait_vec_out.deinit(allocator);
+    try std.testing.expect(std.meta.activeTag(wait_vec_out) == .vector);
+    try std.testing.expectEqual(@as(usize, 2), wait_vec_out.vector.len);
+
+    for (vec_pids, 0..) |expected_pid, i| {
+        const item = wait_vec_out.vector[i];
+        try std.testing.expect(std.meta.activeTag(item) == .map);
+
+        try std.testing.expectEqual(expected_pid, mapKeywordInt(item.map, "pid") orelse return error.UnexpectedResult);
+        try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(item.map, "signal"));
+        try std.testing.expect(mapKeywordOptionalInt(item.map, "exit") == null);
+    }
 }
 
 test "exec supports :stdin option" {

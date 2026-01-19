@@ -4245,7 +4245,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "exec")) return "`exec` — run an external command.\n\nExample: `(exec {:shell true} \"echo hello\")`";
     if (std.mem.eql(u8, name, "pipe")) return "`pipe` — run a streaming pipeline.\n\nDefaults to `:stdio :inherit` (no capture). Use `{:stdio :capture}` to capture.\n\nSupports `:stdin`/`:stdin-b64`/`:stdin-file` for first-stage stdin, and `:stdout`/`:stderr` redirects like `{:stdout {:file \"out.txt\"}}`.\n\nExample: `(pipe {:stdio :capture} [\"echo\" \"hello\"] [\"sed\" \"s/hello/world/\"])`";
     if (std.mem.eql(u8, name, "kill")) return "`kill` — send a signal to a pid.\n\nExample: `(kill 1234 :term)`";
-    if (std.mem.eql(u8, name, "wait")) return "`wait` — wait for a detached pid (from `exec {:detach true}`) and return its exit/signal.\n\nExample: `(wait 1234)`";
+    if (std.mem.eql(u8, name, "wait")) return "`wait` — wait for detached pid(s) (from `exec {:detach true}`) and return their exit/signal.\n\nExamples: `(wait 1234)` `(wait 1234 5678)` `(wait [1234 5678])`";
 
     if (std.mem.eql(u8, name, "quote")) return "`quote` — return its argument without evaluation.";
     if (std.mem.eql(u8, name, "if")) return "`if` — conditional evaluation.";
