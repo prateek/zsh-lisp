@@ -18,7 +18,7 @@ const help =
     \\  zsh-lisp koans [<dir>]
     \\  zsh-lisp playground [--host <ip>] [--port <n>]
     \\  zsh-lisp repl
-    \\  zsh-lisp shell
+    \\  zsh-lisp shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc]
     \\  zsh-lisp lsp
     \\  zsh-lisp dap
     \\  zsh-lisp cache [--dir <dir>]
@@ -41,6 +41,7 @@ const help =
     \\    History file: `$ZSH_LISP_HISTORY`, else `$XDG_STATE_HOME/zsh-lisp/history`, else `$HOME/.zsh-lisp_history`.
     \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
     \\  - `shell` starts a shell-first interactive mode: run shell commandlines by default, and evaluate Lisp with `, <form>`.
+    \\    Flags: `--shell-backend zsh|bash`, `--shell-bin <path>`, `--shell-rc`.
     \\  - `playground` starts a local web UI (default: 127.0.0.1 with an ephemeral port).
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
     \\  - `dap` runs a minimal Debug Adapter Protocol server over stdio (stop-on-error + stack traces).
@@ -115,7 +116,7 @@ pub fn main() u8 {
     }
 
     if (std.mem.eql(u8, subcommand, "shell")) {
-        return runShell(allocator);
+        return runShell(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "lsp")) {
@@ -167,6 +168,21 @@ fn usageError() u8 {
     return 2;
 }
 
+const ShellBackendKind = enum { zsh, bash };
+
+fn shellBackendKindFromCliArg(backend: []const u8) ?ShellBackendKind {
+    if (std.mem.eql(u8, backend, "zsh")) return .zsh;
+    if (std.mem.eql(u8, backend, "bash")) return .bash;
+    return null;
+}
+
+fn shellBackendKeyword(kind: ShellBackendKind) []const u8 {
+    return switch (kind) {
+        .zsh => "zsh",
+        .bash => "bash",
+    };
+}
+
 fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
@@ -178,7 +194,6 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
 
     var exec_options: zsh_lisp.ExecOptions = .{};
     var shell_mode = false;
-    const ShellBackendKind = enum { zsh, bash };
     var shell_backend_kind: ShellBackendKind = .zsh;
     var shell_backend_overridden = false;
     var shell_bin: []const u8 = "zsh";
@@ -206,12 +221,7 @@ fn runExec(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
             if (i >= args_z.len) return usageError();
             shell_backend_overridden = true;
             const backend = argSlice(args_z[i]);
-            shell_backend_kind = if (std.mem.eql(u8, backend, "zsh"))
-                .zsh
-            else if (std.mem.eql(u8, backend, "bash"))
-                .bash
-            else
-                return usageError();
+            shell_backend_kind = shellBackendKindFromCliArg(backend) orelse return usageError();
 
             if (!shell_bin_overridden) {
                 shell_bin = switch (shell_backend_kind) {
@@ -7590,12 +7600,54 @@ fn readLineInteractive(
 
 const InteractiveMode = enum { repl, shell };
 
+const ShellExecConfig = struct {
+    shell_backend_kind: ShellBackendKind = .zsh,
+    shell_bin: ?[]const u8 = null,
+    shell_rc: bool = false,
+};
+
 fn runRepl(allocator: std.mem.Allocator) u8 {
-    return runInteractive(allocator, .repl);
+    return runInteractive(allocator, .repl, .{});
 }
 
-fn runShell(allocator: std.mem.Allocator) u8 {
-    return runInteractive(allocator, .shell);
+fn runShell(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var exec_config: ShellExecConfig = .{};
+
+    var i: usize = 2;
+    while (i < args_z.len) {
+        const arg = argSlice(args_z[i]);
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            writeHelp(std.fs.File.stdout()) catch {};
+            return 0;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--shell-backend")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            exec_config.shell_backend_kind = shellBackendKindFromCliArg(argSlice(args_z[i])) orelse return usageError();
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--shell-bin")) {
+            i += 1;
+            if (i >= args_z.len) return usageError();
+            exec_config.shell_bin = argSlice(args_z[i]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--shell-rc")) {
+            exec_config.shell_rc = true;
+            i += 1;
+            continue;
+        }
+        return usageError();
+    }
+
+    if (i != args_z.len) return usageError();
+    return runInteractive(allocator, .shell, exec_config);
 }
 
 const ShellEnvDeltaEntry = struct {
@@ -7836,7 +7888,7 @@ fn getTempDirPathAlloc(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "/tmp");
 }
 
-fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
+fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode, shell_exec: ShellExecConfig) u8 {
     const env = zsh_lisp.lisp.initCoreEnv(allocator) catch return 1;
     defer env.teardown();
 
@@ -7959,7 +8011,7 @@ fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
                 if (raw_mode) |*term_mode| term_mode.enterExecMode();
                 defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
-                replRunShellCommand(allocator, env, cmdline) catch |err| {
+                replRunShellCommand(allocator, env, cmdline, shell_exec) catch |err| {
                     replRememberError(allocator, env, stderr, err);
                 };
                 continue;
@@ -7986,9 +8038,9 @@ fn runInteractive(allocator: std.mem.Allocator, mode: InteractiveMode) u8 {
                     defer if (raw_mode) |*term_mode| term_mode.enterInputMode();
 
                     (if (shell_state) |*state|
-                        replRunShellCommandWithCwdTracking(allocator, env, state, shell_cmdline)
+                        replRunShellCommandWithCwdTracking(allocator, env, state, shell_cmdline, shell_exec)
                     else
-                        replRunShellCommand(allocator, env, shell_cmdline)) catch |err| {
+                        replRunShellCommand(allocator, env, shell_cmdline, shell_exec)) catch |err| {
                         replRememberError(allocator, env, stderr, err);
                     };
                     continue;
@@ -8101,6 +8153,7 @@ fn replRunShellCommandWithCwdTracking(
     env: *zsh_lisp.lisp.Env,
     shell_state: *ShellModeState,
     cmdline: []const u8,
+    shell_exec: ShellExecConfig,
 ) anyerror!void {
     shell_state.clearPwdFile();
     shell_state.clearEnvFile();
@@ -8113,7 +8166,7 @@ fn replRunShellCommandWithCwdTracking(
     ) catch null;
     defer if (wrapped_cmdline) |s| allocator.free(s);
 
-    var form = try replShellExecFormOwned(allocator, wrapped_cmdline orelse cmdline, shell_state.cwd, shell_state.env_delta);
+    var form = try replShellExecFormOwned(allocator, wrapped_cmdline orelse cmdline, shell_state.cwd, shell_state.env_delta, shell_exec);
     defer form.deinit(allocator);
 
     var out = try zsh_lisp.lisp.eval(allocator, env, form);
@@ -8163,8 +8216,9 @@ fn replRunShellCommand(
     allocator: std.mem.Allocator,
     env: *zsh_lisp.lisp.Env,
     cmdline: []const u8,
+    shell_exec: ShellExecConfig,
 ) anyerror!void {
-    var form = try replShellExecFormOwned(allocator, cmdline, null, &[_]ShellEnvDeltaEntry{});
+    var form = try replShellExecFormOwned(allocator, cmdline, null, &[_]ShellEnvDeltaEntry{}, shell_exec);
     defer form.deinit(allocator);
 
     var out = try zsh_lisp.lisp.eval(allocator, env, form);
@@ -8177,6 +8231,7 @@ fn replShellExecFormOwned(
     cmdline: []const u8,
     cwd: ?[]const u8,
     env_delta: []const ShellEnvDeltaEntry,
+    shell_exec: ShellExecConfig,
 ) !zsh_lisp.lisp.Value {
     const Value = zsh_lisp.lisp.Value;
 
@@ -8188,7 +8243,7 @@ fn replShellExecFormOwned(
     for (list_items) |*item| item.* = .nil;
 
     list_items[0] = .{ .symbol = try allocator.dupe(u8, "exec") };
-    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator, cwd, env_delta) };
+    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator, cwd, env_delta, shell_exec) };
     list_items[2] = .{ .string = try allocator.dupe(u8, cmdline) };
     return .{ .list = list_items };
 }
@@ -8197,11 +8252,16 @@ fn replShellExecOptionsOwned(
     allocator: std.mem.Allocator,
     cwd: ?[]const u8,
     env_delta: []const ShellEnvDeltaEntry,
+    shell_exec: ShellExecConfig,
 ) ![]zsh_lisp.lisp.MapEntry {
     const include_env = env_delta.len != 0;
     const env_entries_len: usize = if (include_env) 1 else 0;
     const cwd_entries_len: usize = if (cwd != null) 1 else 0;
-    const entries_len: usize = 3 + env_entries_len + cwd_entries_len;
+    const shell_backend_entries_len: usize = if (shell_exec.shell_backend_kind != .zsh) 1 else 0;
+    const shell_bin_entries_len: usize = if (shell_exec.shell_bin != null) 1 else 0;
+    const shell_rc_entries_len: usize = if (shell_exec.shell_rc) 1 else 0;
+    const shell_entries_len: usize = shell_backend_entries_len + shell_bin_entries_len + shell_rc_entries_len;
+    const entries_len: usize = 3 + shell_entries_len + env_entries_len + cwd_entries_len;
     const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, entries_len);
     errdefer {
         for (entries) |*entry| {
@@ -8226,6 +8286,30 @@ fn replShellExecOptionsOwned(
     };
 
     var idx: usize = 3;
+    if (shell_exec.shell_backend_kind != .zsh) {
+        entries[idx] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "shell-backend") },
+            .value = .{ .keyword = try allocator.dupe(u8, shellBackendKeyword(shell_exec.shell_backend_kind)) },
+        };
+        idx += 1;
+    }
+
+    if (shell_exec.shell_bin) |shell_bin| {
+        entries[idx] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "shell-bin") },
+            .value = .{ .string = try allocator.dupe(u8, shell_bin) },
+        };
+        idx += 1;
+    }
+
+    if (shell_exec.shell_rc) {
+        entries[idx] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "shell-rc") },
+            .value = .{ .boolean = true },
+        };
+        idx += 1;
+    }
+
     if (include_env) {
         entries[idx] = .{
             .key = .{ .keyword = try allocator.dupe(u8, "env") },
@@ -9735,7 +9819,7 @@ test "repl :sh parses and runs shell exec" {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
-    var form = try replShellExecFormOwned(allocator, "HELLO", null, &[_]ShellEnvDeltaEntry{});
+    var form = try replShellExecFormOwned(allocator, "HELLO", null, &[_]ShellEnvDeltaEntry{}, .{ .shell_bin = "/bin/echo" });
     defer form.deinit(allocator);
 
     const list_items = switch (form) {
@@ -9748,32 +9832,7 @@ test "repl :sh parses and runs shell exec" {
         else => return error.TestExpectedEqual,
     };
 
-    const new_entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, options_entries.len + 1);
-    var new_entries_attached = false;
-    errdefer if (!new_entries_attached) {
-        for (new_entries) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        allocator.free(new_entries);
-    };
-    for (new_entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
-
-    for (options_entries, 0..) |*entry, i| {
-        new_entries[i] = entry.*;
-        entry.* = .{ .key = .nil, .value = .nil };
-    }
-
-    list_items[1] = .{ .map = new_entries };
-    new_entries_attached = true;
-    allocator.free(options_entries);
-
-    new_entries[new_entries.len - 1] = .{
-        .key = .{ .keyword = try allocator.dupe(u8, "shell-bin") },
-        .value = .{ .string = try allocator.dupe(u8, "/bin/echo") },
-    };
-
-    for (new_entries) |*entry| {
+    for (options_entries) |*entry| {
         const key = switch (entry.key) {
             .keyword => |kw| kw,
             else => continue,
@@ -9815,6 +9874,86 @@ test "repl :sh parses and runs shell exec" {
 
     try std.testing.expectEqual(@as(i64, 0), exit_code orelse return error.TestExpectedEqual);
     try std.testing.expectEqualStrings("-f -o pipefail -c HELLO zsh-lisp\n", stdout_text orelse return error.TestExpectedEqual);
+}
+
+test "repl shell exec form supports bash backend and shell-rc" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    const env = try zsh_lisp.lisp.initCoreEnv(allocator);
+    defer env.teardown();
+
+    const cases = [_]struct {
+        exec: ShellExecConfig,
+        expected_stdout: []const u8,
+    }{
+        .{
+            .exec = .{
+                .shell_backend_kind = .bash,
+                .shell_bin = "/bin/echo",
+            },
+            .expected_stdout = "--noprofile --norc -o pipefail -c HELLO zsh-lisp\n",
+        },
+        .{
+            .exec = .{
+                .shell_backend_kind = .bash,
+                .shell_bin = "/bin/echo",
+                .shell_rc = true,
+            },
+            .expected_stdout = "-o pipefail -c HELLO zsh-lisp\n",
+        },
+    };
+
+    for (cases) |case| {
+        var form = try replShellExecFormOwned(allocator, "HELLO", null, &[_]ShellEnvDeltaEntry{}, case.exec);
+        defer form.deinit(allocator);
+
+        const list_items = switch (form) {
+            .list => |items| items,
+            else => return error.TestExpectedEqual,
+        };
+
+        const options_entries = switch (list_items[1]) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+
+        for (options_entries) |*entry| {
+            const key = switch (entry.key) {
+                .keyword => |kw| kw,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, key, "stdio")) continue;
+
+            entry.value.deinit(allocator);
+            entry.value = .{ .keyword = try allocator.dupe(u8, "capture") };
+        }
+
+        var out = try zsh_lisp.lisp.eval(allocator, env, form);
+        defer out.deinit(allocator);
+
+        const map_entries = switch (out) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+
+        var stdout_text: ?[]const u8 = null;
+        for (map_entries) |entry| {
+            const key = switch (entry.key) {
+                .keyword => |kw| kw,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, key, "out")) continue;
+
+            stdout_text = switch (entry.value) {
+                .string => |s| s,
+                else => null,
+            };
+        }
+
+        try std.testing.expectEqualStrings(case.expected_stdout, stdout_text orelse return error.TestExpectedEqual);
+    }
 }
 
 test "shellWrapCmdlineCaptureStateAlloc appends PWD and env capture and preserves status" {
@@ -9882,7 +10021,7 @@ test "shellComputeEnvDeltaAlloc computes set/unset deltas and filters session va
 test "replShellExecFormOwned includes :cwd option when provided" {
     const allocator = std.testing.allocator;
 
-    var form = try replShellExecFormOwned(allocator, "echo hi", "/tmp", &[_]ShellEnvDeltaEntry{});
+    var form = try replShellExecFormOwned(allocator, "echo hi", "/tmp", &[_]ShellEnvDeltaEntry{}, .{});
     defer form.deinit(allocator);
 
     const list_items = switch (form) {
@@ -9921,7 +10060,7 @@ test "replShellExecFormOwned includes :env option when provided" {
         .{ .key = "BAZ", .value = null },
     };
 
-    var form = try replShellExecFormOwned(allocator, "echo hi", null, &deltas);
+    var form = try replShellExecFormOwned(allocator, "echo hi", null, &deltas, .{});
     defer form.deinit(allocator);
 
     const list_items = switch (form) {

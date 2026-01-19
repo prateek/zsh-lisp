@@ -139,6 +139,7 @@ Must:
   - Interactive mode: failures don’t kill the shell; they’re inspectable values with ergonomic helpers.
   - Status (prototype, 2026-01-18): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error`, `:message`, and `:trace` frames).
   - Status (prototype, 2026-01-18): Add `zsh-lisp shell` for a shell-first interactive mode (runs shell commandlines by default; evaluate Lisp with `, <form>`).
+  - Status (prototype, 2026-01-19): `zsh-lisp shell` supports `--shell-backend`, `--shell-bin`, and `--shell-rc` to configure shell-mode execution.
   - Status (prototype, 2026-01-19): `zsh-lisp shell` persists the working directory across shell commandlines by capturing the child shell’s `$PWD` and passing it as `:cwd` for subsequent runs.
   - Status (prototype, 2026-01-19): `zsh-lisp shell` persists exported environment variables across shell commandlines by capturing the child shell’s environment and applying deltas via `:env`.
 - Redirection and file descriptor control.

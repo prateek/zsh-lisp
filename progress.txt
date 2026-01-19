@@ -138,3 +138,4 @@
 2026-01-19 04:03 Add `exec {:detach true}` to spawn background processes (reaped in a detached waiter thread) + tests
 2026-01-19 04:26 Speed up compiled eval by skipping compilation of quoted subtrees and non-compiled special forms + tests
 2026-01-19 04:46 Add `(wait <pid>)` builtin to wait for `exec {:detach true}` pids + tests
+2026-01-19 05:24 Add `zsh-lisp shell` flags: `--shell-backend`/`--shell-bin`/`--shell-rc` (plumb into shell exec) + tests
