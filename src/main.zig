@@ -59,7 +59,7 @@ const help =
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
     \\  - `koans` writes a `koans/` directory with small, guided exercises (default: `./koans`).
-    \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
+    \\  - `install` copies the current executable into a bin dir (defaults to `$XDG_BIN_HOME`, else `$HOME/.local/bin`) and warns when it isn't on PATH.
     \\  - `update` downloads a prebuilt binary from GitHub Releases and replaces the current executable in place by default (Windows: downloads `*.new.exe` and prints manual replacement instructions).
     \\  - `bench` runs a small benchmark suite and prints JSON results. Use `--check` to enforce default budgets. Passing any `--max-*` budget flag disables defaults for unspecified budgets (budget flags require `--check`).
     \\
@@ -1770,6 +1770,78 @@ fn failWithMessage(stderr: *std.io.Writer, message: []const u8) u8 {
     return 1;
 }
 
+fn pathDirIsOnPath(allocator: std.mem.Allocator, bin_dir_input: []const u8, bin_dir_abs: []const u8) bool {
+    const path_env = std.process.getEnvVarOwned(allocator, "PATH") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return false,
+        else => return true,
+    };
+    defer allocator.free(path_env);
+
+    const candidate_input = if (std.fs.path.isAbsolute(bin_dir_input)) bin_dir_input else bin_dir_abs;
+    const candidates = [_][]const u8{
+        trimTrailingPathSeparators(candidate_input),
+        trimTrailingPathSeparators(bin_dir_abs),
+    };
+
+    var it = std.mem.splitScalar(u8, path_env, std.fs.path.delimiter);
+    while (it.next()) |raw| {
+        var entry = std.mem.trim(u8, raw, " \t\r\n");
+        if (entry.len == 0) continue;
+        if (entry.len >= 2 and entry[0] == '"' and entry[entry.len - 1] == '"') entry = entry[1 .. entry.len - 1];
+        entry = trimTrailingPathSeparators(entry);
+        if (entry.len == 0) continue;
+
+        if (pathDirMatchesAny(entry, candidates[0..])) return true;
+
+        const entry_abs = std.fs.cwd().realpathAlloc(allocator, entry) catch null;
+        if (entry_abs) |abs| {
+            defer allocator.free(abs);
+            if (pathDirMatchesAny(trimTrailingPathSeparators(abs), candidates[0..])) return true;
+        }
+    }
+
+    return false;
+}
+
+fn pathDirMatchesAny(path: []const u8, candidates: []const []const u8) bool {
+    for (candidates) |candidate| {
+        if (candidate.len == 0) continue;
+        if (builtin.os.tag == .windows) {
+            if (pathDirEqlWindows(path, candidate)) return true;
+        } else {
+            if (std.mem.eql(u8, path, candidate)) return true;
+        }
+    }
+    return false;
+}
+
+fn pathDirEqlWindows(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const na: u8 = if (ca == '/') '\\' else ca;
+        const nb: u8 = if (cb == '/') '\\' else cb;
+        if (std.ascii.toLower(na) != std.ascii.toLower(nb)) return false;
+    }
+    return true;
+}
+
+fn trimTrailingPathSeparators(input: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    const seps = if (builtin.os.tag == .windows) "\\/" else "/";
+    const without = std.mem.trimRight(u8, trimmed, seps);
+    if (without.len == 0 and trimmed.len != 0) return trimmed[0..1];
+
+    if (builtin.os.tag == .windows) {
+        if (without.len == 2 and trimmed.len >= 3) {
+            if (std.ascii.isAlphabetic(without[0]) and without[1] == ':' and (trimmed[2] == '\\' or trimmed[2] == '/')) {
+                return trimmed[0..3];
+            }
+        }
+    }
+
+    return without;
+}
+
 fn runCacheWithIo(
     allocator: std.mem.Allocator,
     args_z: []const [:0]u8,
@@ -1961,6 +2033,10 @@ fn runInstallWithIo(
     if (std.mem.eql(u8, src_path, dest_path)) {
         stdout.print("Already installed: {s}\n", .{dest_path}) catch return 1;
         stdout.flush() catch return 1;
+        if (!pathDirIsOnPath(allocator, bin_dir_input, bin_dir_abs)) {
+            stderr.print("Note: {s} is not on PATH.\n", .{bin_dir_abs}) catch {};
+            stderr.flush() catch {};
+        }
         return 0;
     }
 
@@ -1993,6 +2069,10 @@ fn runInstallWithIo(
 
     stdout.print("Installed: {s}\n", .{dest_path}) catch return 1;
     stdout.flush() catch return 1;
+    if (!pathDirIsOnPath(allocator, bin_dir_input, bin_dir_abs)) {
+        stderr.print("Note: {s} is not on PATH.\n", .{bin_dir_abs}) catch {};
+        stderr.flush() catch {};
+    }
     return 0;
 }
 
