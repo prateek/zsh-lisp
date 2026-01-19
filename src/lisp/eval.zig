@@ -211,6 +211,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "map", .func = builtinMap },
         .{ .name = "filter", .func = builtinFilter },
         .{ .name = "reduce", .func = builtinReduce },
+        .{ .name = "apply", .func = builtinApply },
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
         .{ .name = "print", .func = builtinPrint },
@@ -2895,6 +2896,23 @@ fn callCallableValue(allocator: std.mem.Allocator, callee: Value, args: []const 
         .lambda => |func| try callLambda(allocator, null, func, args),
         else => error.NotCallable,
     };
+}
+
+fn builtinApply(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 2) return errors.failExpectedArity("apply", 2, null, args.len);
+
+    const callee = args[0];
+    const fixed_args = args[1 .. args.len - 1];
+    const tail_items = try sequenceItemsOrEmpty(args[args.len - 1]);
+
+    const total_len: usize = fixed_args.len + tail_items.len;
+    const call_args = try allocator.alloc(Value, total_len);
+    defer allocator.free(call_args);
+
+    @memcpy(call_args[0..fixed_args.len], fixed_args);
+    @memcpy(call_args[fixed_args.len..], tail_items);
+
+    return callCallableValue(allocator, callee, call_args);
 }
 
 fn builtinMap(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
@@ -7473,6 +7491,51 @@ test "collection builtins: reduce" {
     try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(reduce 1 [1 2])"));
     try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(reduce + {:a 1})"));
     try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reduce +)"));
+}
+
+test "core builtins: apply" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(apply + [1 2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(apply + 1 [2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(apply list 1 [2 3])");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 3), out.list.len);
+        try std.testing.expectEqual(@as(i64, 1), out.list[0].integer);
+        try std.testing.expectEqual(@as(i64, 2), out.list[1].integer);
+        try std.testing.expectEqual(@as(i64, 3), out.list[2].integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(apply list nil)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .list);
+        try std.testing.expectEqual(@as(usize, 0), out.list.len);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(apply (fn* [x y] (+ x y)) [1 2])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 3), out.integer);
+    }
+
+    try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(apply + 1 2)"));
+    try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(apply 1 [2 3])"));
+    try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(apply +)"));
 }
 
 test "slurp reads file contents" {
