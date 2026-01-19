@@ -128,3 +128,4 @@
 2026-01-18 23:10 Docs: update `README.md` fmt workflow (`fmt --write`, mention `fmt --check` for CI)
 2026-01-18 23:22 Add `zsh-lisp run --trace-file <path>` to write exec/pipe JSON trace events to a file + tests
 2026-01-18 23:58 Add `zsh-lisp dap` (minimal Debug Adapter Protocol server; stop-on-error + `stackTrace`) + add protocol-mode `exec`/`pipe` stdio capture to avoid corrupting DAP output + tests
+2026-01-19 00:30 Add LSP semantic tokens (`textDocument/semanticTokens/full`) for syntax highlighting + tests

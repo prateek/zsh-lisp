@@ -3202,9 +3202,36 @@ const LspRenameOptions = struct {
     prepareProvider: bool = true,
 };
 
+const lsp_semantic_token_types = [_][]const u8{
+    "comment",
+    "string",
+    "number",
+    "keyword",
+    "operator",
+    "function",
+    "variable",
+};
+
+const lsp_semantic_token_modifiers = [_][]const u8{};
+
+const LspSemanticTokensLegend = struct {
+    tokenTypes: []const []const u8 = &lsp_semantic_token_types,
+    tokenModifiers: []const []const u8 = &lsp_semantic_token_modifiers,
+};
+
+const LspSemanticTokensOptions = struct {
+    legend: LspSemanticTokensLegend = .{},
+    full: bool = true,
+    range: bool = false,
+};
+
 const LspCompletionItem = struct {
     label: []const u8,
     kind: u8,
+};
+
+const LspSemanticTokens = struct {
+    data: []const u32,
 };
 
 const LspInitializeCapabilities = struct {
@@ -3215,6 +3242,7 @@ const LspInitializeCapabilities = struct {
     completionProvider: LspCompletionOptions = .{},
     renameProvider: LspRenameOptions = .{},
     codeActionProvider: bool = true,
+    semanticTokensProvider: LspSemanticTokensOptions = .{},
 };
 
 const LspInitializeResult = struct {
@@ -3408,6 +3436,11 @@ const LspServer = struct {
 
             if (std.mem.eql(u8, method, "textDocument/codeAction")) {
                 try self.handleCodeAction(id, params);
+                return null;
+            }
+
+            if (std.mem.eql(u8, method, "textDocument/semanticTokens/full")) {
+                try self.handleSemanticTokens(id, params);
                 return null;
             }
 
@@ -3792,6 +3825,23 @@ const LspServer = struct {
         defer result.deinit(self.allocator);
 
         return self.sendResponse(id, result.actions);
+    }
+
+    fn handleSemanticTokens(self: *LspServer, id: std.json.Value, params: ?std.json.Value) !void {
+        const empty_data: []const u32 = &[_]u32{};
+        const empty_tokens: LspSemanticTokens = .{ .data = empty_data };
+
+        const p = params orelse return self.sendResponse(id, empty_tokens);
+
+        const doc = jsonObjectField(p, "textDocument") orelse return self.sendResponse(id, empty_tokens);
+        const uri = jsonStringField(doc, "uri") orelse return self.sendResponse(id, empty_tokens);
+
+        const source = self.docs.get(uri) orelse return self.sendResponse(id, empty_tokens);
+
+        const data = try lspSemanticTokensDataAlloc(self.allocator, source);
+        defer self.allocator.free(data);
+
+        return self.sendResponse(id, LspSemanticTokens{ .data = data });
     }
 
     fn publishEmptyDiagnostics(self: *LspServer, uri: []const u8) !void {
@@ -4520,6 +4570,351 @@ fn lspDiagnosticsAlloc(
         .diagnostics = diags_owned,
         .owned_messages = owned_messages_owned,
     };
+}
+
+const LspSemanticTokenType = enum(u32) {
+    comment,
+    string,
+    number,
+    keyword,
+    operator,
+    function,
+    variable,
+};
+
+const lsp_semantic_special_forms = [_][]const u8{
+    "quote",
+    "if",
+    "do",
+    "ns",
+    "load",
+    "require",
+    "with-exec-stub",
+    "with-exec",
+    "def!",
+    "set!",
+    "let*",
+    "fn*",
+    "defmacro!",
+    "deftest",
+    "use-fixtures",
+    "snapshot",
+    "macroexpand",
+    "run-tests",
+};
+
+const lsp_semantic_operator_builtins = [_][]const u8{
+    "+",
+    "-",
+    "*",
+    "/",
+    "=",
+};
+
+const lsp_semantic_function_builtins = [_][]const u8{
+    "count",
+    "first",
+    "rest",
+    "nth",
+    "get",
+    "assoc",
+    "dissoc",
+    "conj",
+    "map",
+    "filter",
+    "reduce",
+    "str",
+    "pr-str",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "json/parse",
+    "json/stringify",
+    "slurp",
+    "spit",
+    "path/join",
+    "path/dirname",
+    "path/basename",
+    "time/now-ms",
+    "time/sleep-ms",
+    "env/get",
+    "zsh/glob",
+    "exec",
+    "pipe",
+    "kill",
+    "is",
+    "list",
+};
+
+fn lspSemanticListContains(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn lspSemanticIsAtomDelimiter(ch: u8) bool {
+    return std.ascii.isWhitespace(ch) or switch (ch) {
+        '(', ')', '[', ']', '{', '}', '"', '\'', ';', '#' => true,
+        else => false,
+    };
+}
+
+fn lspSemanticAdvanceUtf16(text: []const u8, index: *usize, line: *u32, character: *u32) void {
+    if (index.* >= text.len) return;
+
+    if (text[index.*] == '\n') {
+        line.* += 1;
+        character.* = 0;
+        index.* += 1;
+        return;
+    }
+
+    const len_u3 = std.unicode.utf8ByteSequenceLength(text[index.*]) catch {
+        character.* += 1;
+        index.* += 1;
+        return;
+    };
+    const len: usize = @intCast(len_u3);
+    if (index.* + len > text.len) {
+        character.* += 1;
+        index.* = text.len;
+        return;
+    }
+
+    const slice = text[index.* .. index.* + len];
+    const cp: u21 = switch (len) {
+        1 => slice[0],
+        2 => std.unicode.utf8Decode2(slice[0..2].*) catch {
+            character.* += 1;
+            index.* += 1;
+            return;
+        },
+        3 => std.unicode.utf8Decode3(slice[0..3].*) catch {
+            character.* += 1;
+            index.* += 1;
+            return;
+        },
+        4 => std.unicode.utf8Decode4(slice[0..4].*) catch {
+            character.* += 1;
+            index.* += 1;
+            return;
+        },
+        else => unreachable,
+    };
+
+    character.* += @intCast(std.unicode.utf16CodepointSequenceLength(cp) catch 1);
+    index.* += len;
+}
+
+fn lspSemanticTokenLooksNumeric(token: []const u8) bool {
+    if (token.len == 0) return false;
+
+    const start: usize = if (token[0] == '-' or token[0] == '+') 1 else 0;
+    if (start == token.len) return false;
+
+    var is_int = true;
+    for (token[start..]) |ch| {
+        if (!std.ascii.isDigit(ch)) {
+            is_int = false;
+            break;
+        }
+    }
+    if (is_int) return true;
+
+    const has_float_hint = std.mem.indexOfScalar(u8, token, '.') != null or std.mem.indexOfAny(u8, token, "eE") != null;
+    if (!has_float_hint) return false;
+    _ = std.fmt.parseFloat(f64, token) catch return false;
+    return true;
+}
+
+fn lspSemanticAtomTokenType(token: []const u8) LspSemanticTokenType {
+    if (token.len == 0) return .variable;
+
+    if (token[0] == ':') return .keyword;
+    if (std.mem.eql(u8, token, "nil") or std.mem.eql(u8, token, "true") or std.mem.eql(u8, token, "false")) return .keyword;
+
+    if (lspSemanticTokenLooksNumeric(token)) return .number;
+
+    if (lspSemanticListContains(lsp_semantic_special_forms[0..], token)) return .keyword;
+    if (lspSemanticListContains(lsp_semantic_operator_builtins[0..], token)) return .operator;
+    if (lspSemanticListContains(lsp_semantic_function_builtins[0..], token)) return .function;
+
+    return .variable;
+}
+
+fn lspSemanticTokensAppend(
+    out: *std.array_list.Managed(u32),
+    prev_line: *u32,
+    prev_character: *u32,
+    have_prev: *bool,
+    token_type: LspSemanticTokenType,
+    start_line: u32,
+    start_character: u32,
+    length: u32,
+) std.mem.Allocator.Error!void {
+    if (length == 0) return;
+
+    const delta_line: u32 = if (have_prev.*) start_line - prev_line.* else start_line;
+    const delta_start: u32 = if (have_prev.* and delta_line == 0) start_character - prev_character.* else start_character;
+
+    try out.appendSlice(&.{
+        delta_line,
+        delta_start,
+        length,
+        @intFromEnum(token_type),
+        0,
+    });
+
+    prev_line.* = start_line;
+    prev_character.* = start_character;
+    have_prev.* = true;
+}
+
+fn lspSemanticTokensDataAlloc(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error![]u32 {
+    const parts = shebang.splitShebang(source);
+    const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+    var out = std.array_list.Managed(u32).init(allocator);
+    errdefer out.deinit();
+
+    var i: usize = base_offset;
+    const pos = lspPositionFromByteIndexUtf16(source, base_offset);
+    var line: u32 = pos.line;
+    var character: u32 = pos.character;
+
+    var prev_line: u32 = 0;
+    var prev_character: u32 = 0;
+    var have_prev = false;
+
+    while (i < source.len) {
+        const ch = source[i];
+        switch (ch) {
+            ' ', '\t', '\r', '\n' => lspSemanticAdvanceUtf16(source, &i, &line, &character),
+            ';' => {
+                const start_line = line;
+                const start_character = character;
+
+                while (i < source.len and source[i] != '\n') {
+                    lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                }
+
+                try lspSemanticTokensAppend(
+                    &out,
+                    &prev_line,
+                    &prev_character,
+                    &have_prev,
+                    .comment,
+                    start_line,
+                    start_character,
+                    character - start_character,
+                );
+            },
+            '#' => {
+                if (i + 1 < source.len and source[i + 1] == '{') {
+                    lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                    lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                    continue;
+                }
+                lspSemanticAdvanceUtf16(source, &i, &line, &character);
+            },
+            '(', ')', '[', ']', '{', '}', '\'' => lspSemanticAdvanceUtf16(source, &i, &line, &character),
+            '"' => {
+                var seg_start_line = line;
+                var seg_start_character = character;
+
+                lspSemanticAdvanceUtf16(source, &i, &line, &character);
+
+                while (i < source.len) {
+                    const b = source[i];
+                    if (b == '"') {
+                        lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                        try lspSemanticTokensAppend(
+                            &out,
+                            &prev_line,
+                            &prev_character,
+                            &have_prev,
+                            .string,
+                            seg_start_line,
+                            seg_start_character,
+                            character - seg_start_character,
+                        );
+                        break;
+                    }
+
+                    if (b == '\n') {
+                        try lspSemanticTokensAppend(
+                            &out,
+                            &prev_line,
+                            &prev_character,
+                            &have_prev,
+                            .string,
+                            seg_start_line,
+                            seg_start_character,
+                            character - seg_start_character,
+                        );
+
+                        lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                        seg_start_line = line;
+                        seg_start_character = character;
+                        continue;
+                    }
+
+                    if (b == '\\') {
+                        lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                        if (i < source.len and source[i] != '\n') {
+                            lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                        }
+                        continue;
+                    }
+
+                    lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                }
+
+                if (i >= source.len and (seg_start_line != line or seg_start_character != character)) {
+                    try lspSemanticTokensAppend(
+                        &out,
+                        &prev_line,
+                        &prev_character,
+                        &have_prev,
+                        .string,
+                        seg_start_line,
+                        seg_start_character,
+                        character - seg_start_character,
+                    );
+                }
+            },
+            else => {
+                const start_index = i;
+                const start_line = line;
+                const start_character = character;
+
+                while (i < source.len) {
+                    const b = source[i];
+                    if (lspSemanticIsAtomDelimiter(b)) break;
+                    lspSemanticAdvanceUtf16(source, &i, &line, &character);
+                }
+
+                const token = source[start_index..i];
+                const token_type = lspSemanticAtomTokenType(token);
+                try lspSemanticTokensAppend(
+                    &out,
+                    &prev_line,
+                    &prev_character,
+                    &have_prev,
+                    token_type,
+                    start_line,
+                    start_character,
+                    character - start_character,
+                );
+            },
+        }
+    }
+
+    const data = try out.toOwnedSlice();
+    out.deinit();
+    return data;
 }
 
 const LspCodeActionsResult = struct {
@@ -8183,6 +8578,130 @@ test "lspUriToPathAlloc returns null for invalid percent escapes" {
     defer if (path) |buf| allocator.free(buf);
 
     try std.testing.expect(path == null);
+}
+
+const DecodedSemanticToken = struct {
+    line: u32,
+    character: u32,
+    length: u32,
+    token_type: u32,
+};
+
+fn decodeSemanticTokensAlloc(allocator: std.mem.Allocator, data: []const u32) ![]DecodedSemanticToken {
+    if (data.len % 5 != 0) return error.TestExpectedEqual;
+    const token_count = data.len / 5;
+
+    const tokens = try allocator.alloc(DecodedSemanticToken, token_count);
+    var i: usize = 0;
+    var line: u32 = 0;
+    var character: u32 = 0;
+
+    while (i < token_count) : (i += 1) {
+        const base = i * 5;
+        const delta_line = data[base + 0];
+        const delta_start = data[base + 1];
+        const length = data[base + 2];
+        const token_type = data[base + 3];
+
+        line += delta_line;
+        character = if (delta_line == 0) character + delta_start else delta_start;
+
+        tokens[i] = .{
+            .line = line,
+            .character = character,
+            .length = length,
+            .token_type = token_type,
+        };
+    }
+
+    return tokens;
+}
+
+test "lspSemanticTokensDataAlloc returns semantic tokens for basic syntax" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\#!/usr/bin/env zsh-lisp
+        \\; hello
+        \\(def! x 1)
+        \\(println :cwd "hi")
+    ;
+
+    const data = try lspSemanticTokensDataAlloc(allocator, source);
+    defer allocator.free(data);
+
+    const tokens = try decodeSemanticTokensAlloc(allocator, data);
+    defer allocator.free(tokens);
+
+    const want_comment = DecodedSemanticToken{
+        .line = 1,
+        .character = 0,
+        .length = "; hello".len,
+        .token_type = @intFromEnum(LspSemanticTokenType.comment),
+    };
+
+    const want_def = DecodedSemanticToken{
+        .line = 2,
+        .character = 1,
+        .length = "def!".len,
+        .token_type = @intFromEnum(LspSemanticTokenType.keyword),
+    };
+
+    const want_x = DecodedSemanticToken{
+        .line = 2,
+        .character = 6,
+        .length = 1,
+        .token_type = @intFromEnum(LspSemanticTokenType.variable),
+    };
+
+    const want_one = DecodedSemanticToken{
+        .line = 2,
+        .character = 8,
+        .length = 1,
+        .token_type = @intFromEnum(LspSemanticTokenType.number),
+    };
+
+    const want_println = DecodedSemanticToken{
+        .line = 3,
+        .character = 1,
+        .length = "println".len,
+        .token_type = @intFromEnum(LspSemanticTokenType.function),
+    };
+
+    const want_cwd = DecodedSemanticToken{
+        .line = 3,
+        .character = 9,
+        .length = ":cwd".len,
+        .token_type = @intFromEnum(LspSemanticTokenType.keyword),
+    };
+
+    const want_hi = DecodedSemanticToken{
+        .line = 3,
+        .character = 14,
+        .length = "\"hi\"".len,
+        .token_type = @intFromEnum(LspSemanticTokenType.string),
+    };
+
+    const wants = [_]DecodedSemanticToken{
+        want_comment,
+        want_def,
+        want_x,
+        want_one,
+        want_println,
+        want_cwd,
+        want_hi,
+    };
+
+    for (wants) |want| {
+        var found = false;
+        for (tokens) |got| {
+            if (got.line == want.line and got.character == want.character and got.length == want.length and got.token_type == want.token_type) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
 }
 
 test "lspDiagnosticsAlloc includes check diagnostics even with trailing parse errors" {

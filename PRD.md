@@ -1,7 +1,7 @@
 # PRD: zsh-lisp (working name)
 
 Status: Draft  
-Last updated: 2026-01-18  
+Last updated: 2026-01-19  
 
 ## 1) Summary
 
@@ -252,6 +252,7 @@ Must:
 - Status (prototype, 2026-01-18): LSP completion/hover include the `with-exec-stub` testing helper.
 - Syntax highlighting (tree-sitter or similar).
 - Status (prototype, 2026-01-17): Add a minimal VS Code TextMate grammar extension for `.zl` under `editors/vscode`.
+- Status (prototype, 2026-01-19): LSP supports semantic tokens (`textDocument/semanticTokens/full`) for syntax highlighting.
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 - Status (prototype, 2026-01-18): Add `zsh-lisp dap` to run a minimal Debug Adapter Protocol (DAP) server over stdio (run scripts via `launch`, stop on exceptions, and serve `stackTrace`).
 - Status (prototype, 2026-01-18): `exec`/`pipe` support `:trace` (and default via `with-exec {:trace ...}`) to emit JSON trace events to stderr (includes best-effort callsite `path:line:col` when spans are available).
