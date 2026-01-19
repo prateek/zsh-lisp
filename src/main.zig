@@ -4357,6 +4357,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "apply")) return "`apply` — call a function with args, splicing the final list/vector argument.\n\nExamples: `(apply + [1 2 3])` `(apply list 1 [2 3])`";
     if (std.mem.eql(u8, name, "str")) return "`str` — concatenate arguments into a string (strings as-is, nil as empty).";
     if (std.mem.eql(u8, name, "pr-str")) return "`pr-str` — stringify values using the printer (strings quoted).";
+    if (std.mem.eql(u8, name, "string/split")) return "`string/split` — split a string by a delimiter, returning a vector of strings.\n\nExample: `(string/split \"a,b\" \",\")`";
     if (std.mem.eql(u8, name, "print")) return "`print` — write values to stdout (strings are written as-is).";
     if (std.mem.eql(u8, name, "println")) return "`println` — like `print`, but with a trailing newline.";
     if (std.mem.eql(u8, name, "eprint")) return "`eprint` — write values to stderr (strings are written as-is).";
@@ -4771,6 +4772,7 @@ const lsp_semantic_function_builtins = [_][]const u8{
     "reduce",
     "str",
     "pr-str",
+    "string/split",
     "print",
     "println",
     "eprint",
@@ -5667,6 +5669,7 @@ fn addStaticCompletionCandidates(
         "apply",
         "str",
         "pr-str",
+        "string/split",
         "print",
         "println",
         "eprint",

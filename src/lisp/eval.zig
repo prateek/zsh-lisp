@@ -214,6 +214,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "apply", .func = builtinApply },
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
+        .{ .name = "string/split", .func = builtinStringSplit },
         .{ .name = "print", .func = builtinPrint },
         .{ .name = "println", .func = builtinPrintln },
         .{ .name = "eprint", .func = builtinEprint },
@@ -3032,6 +3033,38 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
     }
 
     return .{ .string = try out.toOwnedSlice() };
+}
+
+fn appendStringValue(out: *std.array_list.Managed(Value), allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!void {
+    const owned = try allocator.dupe(u8, bytes);
+    errdefer allocator.free(owned);
+    try out.append(.{ .string = owned });
+}
+
+fn builtinStringSplit(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 2) return errors.failExpectedArity("string/split", 2, 2, args.len);
+
+    const input = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    const delimiter = switch (args[1]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+    if (delimiter.len == 0) return error.InvalidSplitDelimiter;
+
+    var out = std.array_list.Managed(Value).init(allocator);
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit();
+    }
+
+    var it = std.mem.splitSequence(u8, input, delimiter);
+    while (it.next()) |part| try appendStringValue(&out, allocator, part);
+
+    return .{ .vector = try out.toOwnedSlice() };
 }
 
 fn shellQuoteWrite(writer: anytype, raw: []const u8) anyerror!void {
@@ -7085,6 +7118,49 @@ test "pr-str renders values into a string" {
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("\"a\" 1 b", out.string);
     }
+}
+
+test "string/split splits strings by a delimiter" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(string/split \"a,b,c\" \",\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 3), out.vector.len);
+        try std.testing.expect(std.meta.activeTag(out.vector[0]) == .string);
+        try std.testing.expect(std.meta.activeTag(out.vector[1]) == .string);
+        try std.testing.expect(std.meta.activeTag(out.vector[2]) == .string);
+        try std.testing.expectEqualStrings("a", out.vector[0].string);
+        try std.testing.expectEqualStrings("b", out.vector[1].string);
+        try std.testing.expectEqualStrings("c", out.vector[2].string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(string/split \"a,,b\" \",\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 3), out.vector.len);
+        try std.testing.expect(std.meta.activeTag(out.vector[0]) == .string);
+        try std.testing.expect(std.meta.activeTag(out.vector[1]) == .string);
+        try std.testing.expect(std.meta.activeTag(out.vector[2]) == .string);
+        try std.testing.expectEqualStrings("a", out.vector[0].string);
+        try std.testing.expectEqualStrings("", out.vector[1].string);
+        try std.testing.expectEqualStrings("b", out.vector[2].string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(string/split \"abc\" \",\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 1), out.vector.len);
+        try std.testing.expect(std.meta.activeTag(out.vector[0]) == .string);
+        try std.testing.expectEqualStrings("abc", out.vector[0].string);
+    }
+
+    try std.testing.expectError(error.InvalidSplitDelimiter, evalOne(allocator, env, "(string/split \"a\" \"\")"));
 }
 
 test "shell/quote returns a single shell token" {

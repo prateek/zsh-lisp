@@ -1182,6 +1182,7 @@ const Scope = struct {
             "apply",
             "str",
             "pr-str",
+            "string/split",
             "print",
             "println",
             "eprint",

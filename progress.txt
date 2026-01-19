@@ -145,3 +145,4 @@
 2026-01-19 07:41 Add core builtin `apply` (Clojure-style) + check/LSP wiring + tests
 2026-01-19 08:04 Add core builtins shell/quote + shell/template (safe shell command construction) + check allowance + tests
 2026-01-19 08:29 Add `.zsh-lisp/config.zl` support for `fmt` to default `--drop-comments` (with `--no-config`) + tests
+2026-01-19 08:53 Add core builtin `string/split` (split strings by delimiter) + check/LSP wiring + tests

@@ -755,6 +755,7 @@ fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !vo
         error.DivideByZero => try writer.print("{s}Error: Divide by zero\n", .{prefix}),
         error.NotCallable => try writer.print("{s}Error: Value is not callable\n", .{prefix}),
         error.ExpectedString => try writer.print("{s}Error: Expected string\n", .{prefix}),
+        error.InvalidSplitDelimiter => try writer.print("{s}Error: Invalid delimiter for string/split (expected non-empty string)\n", .{prefix}),
         error.InvalidShellTemplate => try writer.print("{s}Error: Invalid shell template (use `{{}}` placeholders; escape braces with `{{{{` and `}}}}`)\n", .{prefix}),
         error.ShellTemplateArityMismatch => try writer.print("{s}Error: Shell template placeholder count mismatch\n", .{prefix}),
         error.ExpectedList => try writer.print("{s}Error: Expected list\n", .{prefix}),
