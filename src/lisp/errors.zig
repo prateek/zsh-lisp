@@ -782,6 +782,7 @@ fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !vo
         error.ExpectedEvenBindings => try writer.print("{s}Error: Expected even number of binding forms\n", .{prefix}),
         error.ExpectedEvenKeyValues => try writer.print("{s}Error: Expected even number of key/value forms\n", .{prefix}),
         error.InvalidNsDirective => try writer.print("{s}Error: Invalid `ns` directive (expected `(require ...)` or `(load ...)`)\n", .{prefix}),
+        error.CircularRequire => try writer.print("{s}Error: Circular require detected\n", .{prefix}),
         error.MacroExpansionLimit => try writer.print("{s}Error: Macro expansion limit exceeded\n", .{prefix}),
         error.IndexOutOfBounds => try writer.print("{s}Error: Index out of bounds\n", .{prefix}),
         error.DurationTooLarge => try writer.print("{s}Error: Duration too large\n", .{prefix}),

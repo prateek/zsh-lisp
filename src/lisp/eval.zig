@@ -23,6 +23,7 @@ const namespace_binding_name = "__zsh_lisp_ns__";
 const namespace_aliases_binding_name = "__zsh_lisp_ns_aliases__";
 const load_dir_binding_name = "__zsh_lisp_load_dir__";
 const require_set_binding_name = "__zsh_lisp_required__";
+const require_loading_set_binding_name = "__zsh_lisp_requiring__";
 const snapshot_file_binding_name = "__zsh_lisp_snapshot_file__";
 const snapshots_binding_name = "__zsh_lisp_snapshots__";
 const update_snapshots_binding_name = "__zsh_lisp_update_snapshots__";
@@ -698,23 +699,22 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         return .nil;
     }
 
-    const existing_require_set = root.get(require_set_binding_name);
+    if (isAlreadyRequiring(root, resolved_path)) return error.CircularRequire;
 
-    var prev_require_set: Value = .nil;
-    var had_prev_require_set = false;
-    if (existing_require_set) |v| {
-        prev_require_set = try v.clone(allocator);
-        had_prev_require_set = true;
+    const existing_require_loading_set = root.get(require_loading_set_binding_name);
+
+    var prev_require_loading_set: Value = .nil;
+    var had_prev_require_loading_set = false;
+    if (existing_require_loading_set) |v| {
+        prev_require_loading_set = try v.clone(allocator);
+        had_prev_require_loading_set = true;
     }
-    defer prev_require_set.deinit(allocator);
-
-    var did_update_require_set = false;
-    errdefer if (did_update_require_set) restoreRequireSetAfterFailureBestEffort(root, had_prev_require_set, &prev_require_set);
+    defer prev_require_loading_set.deinit(allocator);
+    errdefer restoreRequireLoadingSetAfterLoad(allocator, root, had_prev_require_loading_set, &prev_require_loading_set) catch {};
 
     {
-        const updated_set = try appendStringToSetValueAlloc(allocator, existing_require_set, resolved_path);
-        try root.setOwned(require_set_binding_name, updated_set);
-        did_update_require_set = true;
+        const updated_set = try appendStringToSetValueAlloc(allocator, existing_require_loading_set, resolved_path);
+        try root.setOwned(require_loading_set_binding_name, updated_set);
     }
 
     var prev_ns: Value = .nil;
@@ -769,8 +769,6 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
             try evalFormsCompiled(allocator, root, cached.forms);
         defer out.deinit(allocator);
 
-        did_update_require_set = false;
-
         if (alias) |name| {
             const from_ns = valueNameBytes(prev_ns) orelse "";
             try setNamespaceAlias(allocator, root, from_ns, name, target_ns.?);
@@ -780,6 +778,12 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         restore_load_dir_on_error = false;
         try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
         restore_ns_on_error = false;
+
+        const existing_require_set = root.get(require_set_binding_name);
+        const updated_set = try appendStringToSetValueAlloc(allocator, existing_require_set, resolved_path);
+        try root.setOwned(require_set_binding_name, updated_set);
+
+        try restoreRequireLoadingSetAfterLoad(allocator, root, had_prev_require_loading_set, &prev_require_loading_set);
 
         return .nil;
     }
@@ -827,8 +831,6 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     var out = try evalFormsCompiled(allocator, root, forms);
     defer out.deinit(allocator);
 
-    did_update_require_set = false;
-
     if (alias) |name| {
         const from_ns = valueNameBytes(prev_ns) orelse "";
         try setNamespaceAlias(allocator, root, from_ns, name, target_ns.?);
@@ -838,6 +840,12 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
     restore_load_dir_on_error = false;
     try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
     restore_ns_on_error = false;
+
+    const existing_require_set = root.get(require_set_binding_name);
+    const updated_set = try appendStringToSetValueAlloc(allocator, existing_require_set, resolved_path);
+    try root.setOwned(require_set_binding_name, updated_set);
+
+    try restoreRequireLoadingSetAfterLoad(allocator, root, had_prev_require_loading_set, &prev_require_loading_set);
 
     return .nil;
 }
@@ -2112,19 +2120,21 @@ fn restoreLoadDirAfterLoadBestEffort(
     }
 }
 
-fn restoreRequireSetAfterFailureBestEffort(
+fn restoreRequireLoadingSetAfterLoad(
+    allocator: std.mem.Allocator,
     root: *Env,
-    had_prev_require_set: bool,
-    prev_require_set: *Value,
-) void {
-    if (had_prev_require_set) {
-        root.setOwned(require_set_binding_name, prev_require_set.*) catch return;
-        prev_require_set.* = .nil;
+    had_prev_require_loading_set: bool,
+    prev_require_loading_set: *Value,
+) anyerror!void {
+    _ = allocator;
+    if (had_prev_require_loading_set) {
+        try root.setOwned(require_loading_set_binding_name, prev_require_loading_set.*);
+        prev_require_loading_set.* = .nil;
         return;
     }
 
-    if (root.get(require_set_binding_name) != null) {
-        root.setOwned(require_set_binding_name, .nil) catch {};
+    if (root.get(require_loading_set_binding_name) != null) {
+        try root.setOwned(require_loading_set_binding_name, .nil);
     }
 }
 
@@ -2208,6 +2218,23 @@ fn resolveLoadPathAlloc(allocator: std.mem.Allocator, root: *Env, path: []const 
 
 fn isAlreadyRequired(root: *Env, resolved_path: []const u8) bool {
     const value = root.get(require_set_binding_name) orelse return false;
+    const items = switch (value) {
+        .set => |set_items| set_items,
+        else => return false,
+    };
+
+    for (items) |item| {
+        const s = switch (item) {
+            .string => |str| str,
+            else => continue,
+        };
+        if (std.mem.eql(u8, s, resolved_path)) return true;
+    }
+    return false;
+}
+
+fn isAlreadyRequiring(root: *Env, resolved_path: []const u8) bool {
+    const value = root.get(require_loading_set_binding_name) orelse return false;
     const items = switch (value) {
         .set => |set_items| set_items,
         else => return false,
@@ -12251,6 +12278,47 @@ test "require loads a file once (canonicalizes paths)" {
     const contents = try tmp.dir.readFileAlloc(allocator, "marker.txt", 16 * 1024);
     defer allocator.free(contents);
     try std.testing.expectEqualStrings("loaded\n", contents);
+}
+
+test "require errors on circular dependencies" {
+    if (builtin_mod.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "a.zl",
+        .data =
+        \\(require "b.zl")
+        \\(def! a-val 1)
+        \\
+        ,
+    });
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "b.zl",
+        .data =
+        \\(require "a.zl")
+        \\(def! b-val 2)
+        \\
+        ,
+    });
+
+    try setLoadDirOwned(allocator, rootEnv(env), tmp_abs);
+
+    _ = evalOne(allocator, env, "(require \"a.zl\")") catch |err| {
+        try std.testing.expect(err == error.CircularRequire);
+        return;
+    };
+
+    try std.testing.expect(false);
 }
 
 test "require resolves paths under .zsh-lisp/deps" {

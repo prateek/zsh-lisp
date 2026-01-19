@@ -164,3 +164,4 @@
 2026-01-19 16:14 Add compiler-front-end fuzz test (compile parsed random bytes) + tests
 2026-01-19 16:39 Add core builtin `path/expand-user` (expand leading `~` using HOME/USERPROFILE; respects `with-exec :env`) + check/LSP wiring + tests
 2026-01-19 17:02 Optimize `if` by skipping evaluation of literal conditions to avoid allocations (interpreter + compiled eval) + tests
+2026-01-19 17:29 Detect circular `require` dependencies (error on cycles) + tests

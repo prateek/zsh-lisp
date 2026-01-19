@@ -62,6 +62,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Run a Lisp script: `zig build run -- run <file>` (shebang `#!...` line is ignored)
 - Script args in `run` are available as `*args*`; pass them via `zig build run -- run <file> -- <args...>`
 - File-relative loading: `load`/`require` resolve relative paths against the current script/test file’s directory (and nested `load`/`require` update it while evaluating the loaded file).
+- `require` tracks in-flight module loads (via `__zsh_lisp_requiring__`) and errors on circular dependencies (`error.CircularRequire`).
 - Project deps: `zsh-lisp deps [--dir <dir>]` syncs `deps.zl` (git/path) into `.zsh-lisp/deps/` and writes `deps.lock.zl`; `load`/`require` can resolve paths under `.zsh-lisp/deps/`.
 - Run Lisp tests: `zig build run -- test <file>`
 - Focus Lisp tests: `zig build run -- test <file> --filter <substring>`
