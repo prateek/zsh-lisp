@@ -3299,6 +3299,7 @@ fn builtinEnvGet(allocator: std.mem.Allocator, args: []const Value) anyerror!Val
             if (!env_name_ctx.eql(env_key, key)) continue;
             switch (entry.value) {
                 .string => return entry.value.clone(allocator),
+                .nil => return fallback.clone(allocator),
                 else => return error.ExpectedString,
             }
         }
@@ -3756,11 +3757,11 @@ fn applyExecContextEnv(
 
     for (entries) |entry| {
         const env_key = try envKeySlice(entry.key);
-        const env_value = switch (entry.value) {
-            .string => |s| s,
+        switch (entry.value) {
+            .string => |s| try env_map.put(env_key, s),
+            .nil => env_map.remove(env_key),
             else => return error.ExpectedString,
-        };
-        try env_map.put(env_key, env_value);
+        }
     }
 }
 
@@ -5713,11 +5714,11 @@ fn applyPipeOptions(
 
             for (env_entries) |env_entry| {
                 const env_key = try envKeySlice(env_entry.key);
-                const env_value = switch (env_entry.value) {
-                    .string => |s| s,
+                switch (env_entry.value) {
+                    .string => |s| try env_map.put(env_key, s),
+                    .nil => env_map.remove(env_key),
                     else => return error.ExpectedString,
-                };
-                try env_map.put(env_key, env_value);
+                }
             }
 
             continue;
@@ -5921,11 +5922,11 @@ fn applyExecOptions(
 
             for (env_entries) |env_entry| {
                 const env_key = try envKeySlice(env_entry.key);
-                const env_value = switch (env_entry.value) {
-                    .string => |s| s,
+                switch (env_entry.value) {
+                    .string => |s| try env_map.put(env_key, s),
+                    .nil => env_map.remove(env_key),
                     else => return error.ExpectedString,
-                };
-                try env_map.put(env_key, env_value);
+                }
             }
 
             continue;
@@ -7265,6 +7266,17 @@ test "env/get reads env vars and supports default" {
         try std.testing.expect(std.meta.activeTag(out) == .string);
         try std.testing.expectEqualStrings("overridden", out.string);
     }
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-exec {:env {\"ZSH_LISP_TEST_ENV_GET_OVERRIDE\" \"overridden\"}} (with-exec {:env {\"ZSH_LISP_TEST_ENV_GET_OVERRIDE\" nil}} (env/get \"ZSH_LISP_TEST_ENV_GET_OVERRIDE\" \"fallback\")))",
+        );
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings("fallback", out.string);
+    }
 }
 
 test "zsh/glob expands patterns in :cwd" {
@@ -8270,6 +8282,25 @@ test "exec supports :env option" {
     try std.testing.expect(std.meta.activeTag(out) == .map);
     const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
     try std.testing.expect(std.mem.containsAtLeast(u8, stdout, 1, "ZSH_LISP_TEST_FOO=bar\n"));
+}
+
+test "exec supports :env nil to unset vars" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const key = "ZSH_LISP_TEST_UNSET_7F574A6C2ACB4E028C59DE6EB6A2E55B";
+    const input = "(with-exec {:env {\"" ++ key ++ "\" \"bar\"}} (exec {:env {\"" ++ key ++ "\" nil}} \"/usr/bin/env\"))";
+
+    var out = try evalOne(allocator, env, input);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    const stdout = mapKeywordOptionalString(out.map, "out") orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, stdout, key ++ "=") == null);
 }
 
 test "exec supports :shell option via zsh" {

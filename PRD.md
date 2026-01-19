@@ -140,6 +140,7 @@ Must:
   - Status (prototype, 2026-01-18): `repl` remembers the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map with `:error`, `:message`, and `:trace` frames).
   - Status (prototype, 2026-01-18): Add `zsh-lisp shell` for a shell-first interactive mode (runs shell commandlines by default; evaluate Lisp with `, <form>`).
   - Status (prototype, 2026-01-19): `zsh-lisp shell` persists the working directory across shell commandlines by capturing the child shell’s `$PWD` and passing it as `:cwd` for subsequent runs.
+  - Status (prototype, 2026-01-19): `zsh-lisp shell` persists exported environment variables across shell commandlines by capturing the child shell’s environment and applying deltas via `:env`.
 - Redirection and file descriptor control.
   - Status (prototype, 2026-01-17): Lisp builtin `exec` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
   - Status (prototype, 2026-01-18): Lisp builtin `pipe` supports redirecting stdout/stderr to files via `:stdout` / `:stderr`.
@@ -148,6 +149,7 @@ Must:
 - Environment variable + working directory control scoped to blocks/threads/tasks.
   - Status (prototype, 2026-01-16): `zsh-lisp exec` supports `--cwd <dir>` and `--env <KEY=VALUE>` overrides.
   - Status (prototype, 2026-01-17): Lisp builtin `(exec {:cwd <dir> :env <map>} ...)` supports `:cwd` and `:env` overrides.
+  - Status (prototype, 2026-01-19): `:env` map entries can use `nil` values to unset environment variables.
   - Status (prototype, 2026-01-17): Add `(with-exec {:cwd <dir?> :env <map?>} <forms...>)` to scope default `:cwd`/`:env` for nested `exec` and `pipe` calls.
   - Status (prototype, 2026-01-18): Add core builtin `(env/get <key> [<default>])` to read environment variables (including `with-exec {:env ...}` overrides).
 - Interop with zsh as the “ground truth” for quoting/globbing behaviors (configurable).

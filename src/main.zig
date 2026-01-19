@@ -4262,7 +4262,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
 
 fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`/`pipe` (or default via `with-exec`).";
-    if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`).";
+    if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`); values are strings or `nil` to unset.";
     if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via a shell backend (default `:zsh`).";
     if (std.mem.eql(u8, name, "shell-backend")) return "`:shell-backend` — when `:shell true`, choose `:zsh` (default) or `:bash`.";
     if (std.mem.eql(u8, name, "shell-bin")) return "`:shell-bin` — when `:shell true`, override the shell executable (default depends on `:shell-backend`).";
@@ -7559,11 +7559,95 @@ fn runShell(allocator: std.mem.Allocator) u8 {
     return runInteractive(allocator, .shell);
 }
 
+const ShellEnvDeltaEntry = struct {
+    key: []const u8,
+    value: ?[]const u8,
+};
+
+fn shellShouldPersistEnvKey(key: []const u8) bool {
+    if (std.mem.eql(u8, key, "SHLVL")) return false;
+    if (std.mem.eql(u8, key, "_")) return false;
+    if (std.mem.eql(u8, key, "PWD")) return false;
+    return true;
+}
+
+fn shellComputeEnvDeltaAlloc(
+    scratch_allocator: std.mem.Allocator,
+    result_allocator: std.mem.Allocator,
+    base_env: *const std.process.EnvMap,
+    env_output: []const u8,
+) ![]ShellEnvDeltaEntry {
+    var current_env = std.process.EnvMap.init(scratch_allocator);
+    defer current_env.deinit();
+
+    var lines = std.mem.splitScalar(u8, env_output, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimRight(u8, line, "\r");
+        if (trimmed.len == 0) continue;
+        const idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        if (idx == 0) continue;
+
+        const key = trimmed[0..idx];
+        if (!shellShouldPersistEnvKey(key)) continue;
+        const value = trimmed[idx + 1 ..];
+        try current_env.put(key, value);
+    }
+
+    var delta = std.array_list.Managed(ShellEnvDeltaEntry).init(result_allocator);
+    defer delta.deinit();
+    errdefer {
+        for (delta.items) |entry| {
+            result_allocator.free(@constCast(entry.key));
+            if (entry.value) |value| result_allocator.free(@constCast(value));
+        }
+    }
+
+    var current_it = current_env.iterator();
+    while (current_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+
+        const base_value = base_env.get(key);
+        if (base_value) |base| {
+            if (std.mem.eql(u8, base, value)) continue;
+        }
+
+        const key_copy = try result_allocator.dupe(u8, key);
+        const value_copy = try result_allocator.dupe(u8, value);
+        try delta.append(.{ .key = key_copy, .value = value_copy });
+    }
+
+    var base_it = base_env.iterator();
+    while (base_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!shellShouldPersistEnvKey(key)) continue;
+        if (current_env.get(key) != null) continue;
+
+        const key_copy = try result_allocator.dupe(u8, key);
+        try delta.append(.{ .key = key_copy, .value = null });
+    }
+
+    return try delta.toOwnedSlice();
+}
+
+fn shellEnvDeltaDeinit(allocator: std.mem.Allocator, delta: []ShellEnvDeltaEntry) void {
+    for (delta) |entry| {
+        allocator.free(@constCast(entry.key));
+        if (entry.value) |value| allocator.free(@constCast(value));
+    }
+    allocator.free(delta);
+}
+
 const ShellModeState = struct {
     cwd: ?[]u8,
     tmp_dir: []u8,
     pwd_file_name: []u8,
     pwd_file_path: []u8,
+    env_file_name: []u8,
+    env_file_path: []u8,
+    base_env: std.process.EnvMap,
+    env_arena: std.heap.ArenaAllocator,
+    env_delta: []ShellEnvDeltaEntry,
 
     fn init(allocator: std.mem.Allocator) !ShellModeState {
         const cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch null;
@@ -7587,24 +7671,46 @@ const ShellModeState = struct {
         const pwd_file_name = try std.fmt.allocPrint(allocator, "zsh-lisp-shell-pwd-{s}.txt", .{nonce_hex[0..]});
         errdefer allocator.free(pwd_file_name);
 
+        const env_file_name = try std.fmt.allocPrint(allocator, "zsh-lisp-shell-env-{s}.txt", .{nonce_hex[0..]});
+        errdefer allocator.free(env_file_name);
+
         const pwd_file_path = try std.fs.path.join(allocator, &.{ tmp_dir, pwd_file_name });
         errdefer allocator.free(pwd_file_path);
 
+        const env_file_path = try std.fs.path.join(allocator, &.{ tmp_dir, env_file_name });
+        errdefer allocator.free(env_file_path);
+
+        const capture_flags: std.fs.File.CreateFlags = .{
+            .truncate = true,
+            .exclusive = true,
+            .mode = if (builtin.os.tag == .windows) 0 else 0o600,
+        };
         {
-            const flags: std.fs.File.CreateFlags = .{
-                .truncate = true,
-                .exclusive = true,
-                .mode = if (builtin.os.tag == .windows) 0 else 0o600,
-            };
-            var file = try std.fs.createFileAbsolute(pwd_file_path, flags);
+            var file = try std.fs.createFileAbsolute(pwd_file_path, capture_flags);
             file.close();
         }
+
+        {
+            var file = try std.fs.createFileAbsolute(env_file_path, capture_flags);
+            file.close();
+        }
+
+        const base_env = try std.process.getEnvMap(allocator);
+        errdefer base_env.deinit();
+
+        var env_arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer env_arena.deinit();
 
         return .{
             .cwd = cwd,
             .tmp_dir = tmp_dir,
             .pwd_file_name = pwd_file_name,
             .pwd_file_path = pwd_file_path,
+            .env_file_name = env_file_name,
+            .env_file_path = env_file_path,
+            .base_env = base_env,
+            .env_arena = env_arena,
+            .env_delta = &[_]ShellEnvDeltaEntry{},
         };
     }
 
@@ -7613,17 +7719,29 @@ const ShellModeState = struct {
             var tmp = dir;
             defer tmp.close();
             tmp.deleteFile(self.pwd_file_name) catch {};
+            tmp.deleteFile(self.env_file_name) catch {};
         }
+
+        self.env_arena.deinit();
+        self.base_env.deinit();
 
         if (self.cwd) |cwd| allocator.free(cwd);
         allocator.free(self.tmp_dir);
         allocator.free(self.pwd_file_name);
         allocator.free(self.pwd_file_path);
+        allocator.free(self.env_file_name);
+        allocator.free(self.env_file_path);
     }
 
     fn clearPwdFile(self: *ShellModeState) void {
         const flags: std.fs.File.CreateFlags = .{ .truncate = true, .mode = if (builtin.os.tag == .windows) 0 else 0o600 };
         var file = std.fs.createFileAbsolute(self.pwd_file_path, flags) catch return;
+        file.close();
+    }
+
+    fn clearEnvFile(self: *ShellModeState) void {
+        const flags: std.fs.File.CreateFlags = .{ .truncate = true, .mode = if (builtin.os.tag == .windows) 0 else 0o600 };
+        var file = std.fs.createFileAbsolute(self.env_file_path, flags) catch return;
         file.close();
     }
 
@@ -7643,6 +7761,29 @@ const ShellModeState = struct {
         const new_cwd = allocator.dupe(u8, trimmed) catch return;
         if (self.cwd) |old| allocator.free(old);
         self.cwd = new_cwd;
+    }
+
+    fn updateEnvFromEnvFile(self: *ShellModeState, allocator: std.mem.Allocator) void {
+        var file = std.fs.openFileAbsolute(self.env_file_path, .{}) catch return;
+        defer file.close();
+
+        const bytes = file.readToEndAlloc(allocator, 64 * 1024 * 1024) catch return;
+        defer allocator.free(bytes);
+
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        var new_arena = std.heap.ArenaAllocator.init(allocator);
+        const new_alloc = new_arena.allocator();
+
+        const delta = shellComputeEnvDeltaAlloc(allocator, new_alloc, &self.base_env, trimmed) catch {
+            new_arena.deinit();
+            return;
+        };
+
+        self.env_arena.deinit();
+        self.env_arena = new_arena;
+        self.env_delta = delta;
     }
 };
 
@@ -7923,11 +8064,17 @@ fn replRunShellCommandWithCwdTracking(
     cmdline: []const u8,
 ) anyerror!void {
     shell_state.clearPwdFile();
+    shell_state.clearEnvFile();
 
-    const wrapped_cmdline = shellWrapCmdlineCapturePwdAlloc(allocator, cmdline, shell_state.pwd_file_path) catch null;
+    const wrapped_cmdline = shellWrapCmdlineCaptureStateAlloc(
+        allocator,
+        cmdline,
+        shell_state.pwd_file_path,
+        shell_state.env_file_path,
+    ) catch null;
     defer if (wrapped_cmdline) |s| allocator.free(s);
 
-    var form = try replShellExecFormOwned(allocator, wrapped_cmdline orelse cmdline, shell_state.cwd);
+    var form = try replShellExecFormOwned(allocator, wrapped_cmdline orelse cmdline, shell_state.cwd, shell_state.env_delta);
     defer form.deinit(allocator);
 
     var out = try zsh_lisp.lisp.eval(allocator, env, form);
@@ -7935,20 +8082,25 @@ fn replRunShellCommandWithCwdTracking(
     out = .nil;
 
     shell_state.updateCwdFromPwdFile(allocator);
+    shell_state.updateEnvFromEnvFile(allocator);
 }
 
-fn shellWrapCmdlineCapturePwdAlloc(
+fn shellWrapCmdlineCaptureStateAlloc(
     allocator: std.mem.Allocator,
     cmdline: []const u8,
     pwd_file_path: []const u8,
+    env_file_path: []const u8,
 ) ![]u8 {
     const quoted_path = try shellSingleQuoteAlloc(allocator, pwd_file_path);
     defer allocator.free(quoted_path);
 
+    const quoted_env_path = try shellSingleQuoteAlloc(allocator, env_file_path);
+    defer allocator.free(quoted_env_path);
+
     return std.fmt.allocPrint(
         allocator,
-        "{s}\nst=$?\nprintf '%s\\n' \"$PWD\" >| {s}\nexit $st\n",
-        .{ cmdline, quoted_path },
+        "{s}\nst=$?\nprintf '%s\\n' \"$PWD\" >| {s}\ncommand env >| {s}\nexit $st\n",
+        .{ cmdline, quoted_path, quoted_env_path },
     );
 }
 
@@ -7973,7 +8125,7 @@ fn replRunShellCommand(
     env: *zsh_lisp.lisp.Env,
     cmdline: []const u8,
 ) anyerror!void {
-    var form = try replShellExecFormOwned(allocator, cmdline, null);
+    var form = try replShellExecFormOwned(allocator, cmdline, null, &[_]ShellEnvDeltaEntry{});
     defer form.deinit(allocator);
 
     var out = try zsh_lisp.lisp.eval(allocator, env, form);
@@ -7981,7 +8133,12 @@ fn replRunShellCommand(
     out = .nil;
 }
 
-fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8, cwd: ?[]const u8) !zsh_lisp.lisp.Value {
+fn replShellExecFormOwned(
+    allocator: std.mem.Allocator,
+    cmdline: []const u8,
+    cwd: ?[]const u8,
+    env_delta: []const ShellEnvDeltaEntry,
+) !zsh_lisp.lisp.Value {
     const Value = zsh_lisp.lisp.Value;
 
     const list_items = try allocator.alloc(Value, 3);
@@ -7992,13 +8149,20 @@ fn replShellExecFormOwned(allocator: std.mem.Allocator, cmdline: []const u8, cwd
     for (list_items) |*item| item.* = .nil;
 
     list_items[0] = .{ .symbol = try allocator.dupe(u8, "exec") };
-    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator, cwd) };
+    list_items[1] = .{ .map = try replShellExecOptionsOwned(allocator, cwd, env_delta) };
     list_items[2] = .{ .string = try allocator.dupe(u8, cmdline) };
     return .{ .list = list_items };
 }
 
-fn replShellExecOptionsOwned(allocator: std.mem.Allocator, cwd: ?[]const u8) ![]zsh_lisp.lisp.MapEntry {
-    const entries_len: usize = if (cwd != null) 4 else 3;
+fn replShellExecOptionsOwned(
+    allocator: std.mem.Allocator,
+    cwd: ?[]const u8,
+    env_delta: []const ShellEnvDeltaEntry,
+) ![]zsh_lisp.lisp.MapEntry {
+    const include_env = env_delta.len != 0;
+    const env_entries_len: usize = if (include_env) 1 else 0;
+    const cwd_entries_len: usize = if (cwd != null) 1 else 0;
+    const entries_len: usize = 3 + env_entries_len + cwd_entries_len;
     const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, entries_len);
     errdefer {
         for (entries) |*entry| {
@@ -8022,10 +8186,43 @@ fn replShellExecOptionsOwned(allocator: std.mem.Allocator, cwd: ?[]const u8) ![]
         .value = .{ .boolean = false },
     };
 
+    var idx: usize = 3;
+    if (include_env) {
+        entries[idx] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, "env") },
+            .value = .{ .map = try replShellEnvMapOwned(allocator, env_delta) },
+        };
+        idx += 1;
+    }
+
     if (cwd) |path| {
-        entries[3] = .{
+        entries[idx] = .{
             .key = .{ .keyword = try allocator.dupe(u8, "cwd") },
             .value = .{ .string = try allocator.dupe(u8, path) },
+        };
+    }
+
+    return entries;
+}
+
+fn replShellEnvMapOwned(allocator: std.mem.Allocator, env_delta: []const ShellEnvDeltaEntry) ![]zsh_lisp.lisp.MapEntry {
+    const entries = try allocator.alloc(zsh_lisp.lisp.MapEntry, env_delta.len);
+    errdefer {
+        for (entries) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+    for (entries) |*entry| entry.* = .{ .key = .nil, .value = .nil };
+
+    for (env_delta, 0..) |delta, i| {
+        entries[i] = .{
+            .key = .{ .keyword = try allocator.dupe(u8, delta.key) },
+            .value = if (delta.value) |value|
+                .{ .string = try allocator.dupe(u8, value) }
+            else
+                .nil,
         };
     }
 
@@ -9499,7 +9696,7 @@ test "repl :sh parses and runs shell exec" {
     const env = try zsh_lisp.lisp.initCoreEnv(allocator);
     defer env.teardown();
 
-    var form = try replShellExecFormOwned(allocator, "HELLO", null);
+    var form = try replShellExecFormOwned(allocator, "HELLO", null, &[_]ShellEnvDeltaEntry{});
     defer form.deinit(allocator);
 
     const list_items = switch (form) {
@@ -9581,22 +9778,72 @@ test "repl :sh parses and runs shell exec" {
     try std.testing.expectEqualStrings("-f -o pipefail -c HELLO zsh-lisp\n", stdout_text orelse return error.TestExpectedEqual);
 }
 
-test "shellWrapCmdlineCapturePwdAlloc appends PWD capture and preserves status" {
+test "shellWrapCmdlineCaptureStateAlloc appends PWD and env capture and preserves status" {
     const allocator = std.testing.allocator;
 
     const cmdline = "echo hi # trailing comment";
-    const wrapped = try shellWrapCmdlineCapturePwdAlloc(allocator, cmdline, "/tmp/zsh-lisp-pwd");
+    const wrapped = try shellWrapCmdlineCaptureStateAlloc(allocator, cmdline, "/tmp/zsh-lisp-pwd", "/tmp/zsh-lisp-env");
     defer allocator.free(wrapped);
 
     try std.testing.expect(std.mem.indexOf(u8, wrapped, "st=$?") != null);
     try std.testing.expect(std.mem.indexOf(u8, wrapped, "exit $st") != null);
     try std.testing.expect(std.mem.indexOf(u8, wrapped, "# trailing comment\nst=$?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "command env >|") != null);
+}
+
+test "shellComputeEnvDeltaAlloc computes set/unset deltas and filters session vars" {
+    const allocator = std.testing.allocator;
+
+    var base_env = std.process.EnvMap.init(allocator);
+    defer base_env.deinit();
+    try base_env.put("FOO", "orig");
+    try base_env.put("BAR", "same");
+    try base_env.put("BAZ", "gone");
+    try base_env.put("SHLVL", "1");
+    try base_env.put("PWD", "/base");
+
+    const env_output =
+        \\FOO=changed
+        \\BAR=same
+        \\NEW=val
+        \\SHLVL=999
+        \\PWD=/tmp
+        \\_=ignore
+        \\
+    ;
+
+    const delta = try shellComputeEnvDeltaAlloc(allocator, allocator, &base_env, env_output);
+    defer shellEnvDeltaDeinit(allocator, delta);
+
+    var found_foo = false;
+    var found_new = false;
+    var found_baz_unset = false;
+    for (delta) |entry| {
+        if (std.mem.eql(u8, entry.key, "FOO")) {
+            try std.testing.expectEqualStrings("changed", entry.value orelse return error.TestExpectedEqual);
+            found_foo = true;
+        } else if (std.mem.eql(u8, entry.key, "NEW")) {
+            try std.testing.expectEqualStrings("val", entry.value orelse return error.TestExpectedEqual);
+            found_new = true;
+        } else if (std.mem.eql(u8, entry.key, "BAZ")) {
+            try std.testing.expect(entry.value == null);
+            found_baz_unset = true;
+        } else {
+            try std.testing.expect(!std.mem.eql(u8, entry.key, "BAR"));
+            try std.testing.expect(!std.mem.eql(u8, entry.key, "SHLVL"));
+            try std.testing.expect(!std.mem.eql(u8, entry.key, "PWD"));
+            try std.testing.expect(!std.mem.eql(u8, entry.key, "_"));
+        }
+    }
+    try std.testing.expect(found_foo);
+    try std.testing.expect(found_new);
+    try std.testing.expect(found_baz_unset);
 }
 
 test "replShellExecFormOwned includes :cwd option when provided" {
     const allocator = std.testing.allocator;
 
-    var form = try replShellExecFormOwned(allocator, "echo hi", "/tmp");
+    var form = try replShellExecFormOwned(allocator, "echo hi", "/tmp", &[_]ShellEnvDeltaEntry{});
     defer form.deinit(allocator);
 
     const list_items = switch (form) {
@@ -9625,6 +9872,62 @@ test "replShellExecFormOwned includes :cwd option when provided" {
         found = true;
     }
     try std.testing.expect(found);
+}
+
+test "replShellExecFormOwned includes :env option when provided" {
+    const allocator = std.testing.allocator;
+
+    const deltas = [_]ShellEnvDeltaEntry{
+        .{ .key = "FOO", .value = "bar" },
+        .{ .key = "BAZ", .value = null },
+    };
+
+    var form = try replShellExecFormOwned(allocator, "echo hi", null, &deltas);
+    defer form.deinit(allocator);
+
+    const list_items = switch (form) {
+        .list => |items| items,
+        else => return error.TestExpectedEqual,
+    };
+
+    const options_entries = switch (list_items[1]) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+
+    const env_map = for (options_entries) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, key, "env")) continue;
+        break switch (entry.value) {
+            .map => |m| m,
+            else => return error.TestExpectedEqual,
+        };
+    } else return error.TestExpectedEqual;
+
+    var found_foo = false;
+    var found_baz = false;
+    for (env_map) |entry| {
+        const key = switch (entry.key) {
+            .keyword => |kw| kw,
+            else => continue,
+        };
+        if (std.mem.eql(u8, key, "FOO")) {
+            const value = switch (entry.value) {
+                .string => |s| s,
+                else => return error.TestExpectedEqual,
+            };
+            try std.testing.expectEqualStrings("bar", value);
+            found_foo = true;
+        } else if (std.mem.eql(u8, key, "BAZ")) {
+            try std.testing.expect(std.meta.activeTag(entry.value) == .nil);
+            found_baz = true;
+        }
+    }
+    try std.testing.expect(found_foo);
+    try std.testing.expect(found_baz);
 }
 
 test "replReadNeedsMoreInput treats incomplete forms as continuations" {
