@@ -160,3 +160,4 @@
 2026-01-19 14:28 Add core builtin `swap!` to update atoms + check/LSP wiring + tests
 2026-01-19 15:01 Canonicalize evaluated map/set ordering (stable `pr-str`/print output)
 2026-01-19 15:32 Extend `wait` to support no-arg form (wait for all detached exec pids) + tests
+2026-01-19 15:55 Compile `with-exec` / `with-exec-stub` / `with-pipe-stub` (cacheable `.zlpc` compiled forms; avoids interpreter fallback + per-form recompilation)

@@ -863,20 +863,7 @@ fn evalWithPipeStub(allocator: std.mem.Allocator, env: *Env, items: []const Valu
     return evalFormsCompiled(allocator, env, items[2..]);
 }
 
-fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
-    if (items.len < 3) return errors.failExpectedArity("with-exec", 2, null, items.len - 1);
-
-    var opts_value = try eval(allocator, env, items[1]);
-    defer opts_value.deinit(allocator);
-
-    const opts_entries = switch (opts_value) {
-        .map => |entries| entries,
-        .nil => &[_]MapEntry{},
-        else => return error.ExpectedMap,
-    };
-
-    const prev = active_exec_context;
-    var ctx: ExecContext = .{ .prev = prev };
+fn applyWithExecOpts(ctx: *ExecContext, opts_entries: []const MapEntry) anyerror!void {
     for (opts_entries) |entry| {
         const key = switch (entry.key) {
             .keyword => |kw| kw,
@@ -909,6 +896,23 @@ fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) a
 
         return error.UnknownOption;
     }
+}
+
+fn evalWithExec(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return errors.failExpectedArity("with-exec", 2, null, items.len - 1);
+
+    var opts_value = try eval(allocator, env, items[1]);
+    defer opts_value.deinit(allocator);
+
+    const opts_entries = switch (opts_value) {
+        .map => |entries| entries,
+        .nil => &[_]MapEntry{},
+        else => return error.ExpectedMap,
+    };
+
+    const prev = active_exec_context;
+    var ctx: ExecContext = .{ .prev = prev };
+    try applyWithExecOpts(&ctx, opts_entries);
 
     active_exec_context = &ctx;
     defer active_exec_context = prev;
@@ -1283,7 +1287,8 @@ fn compileExprSlice(allocator: std.mem.Allocator, items: []const Value) std.mem.
 
 fn listKindSupportsCompiledEval(kind: Lambda.ListKind) bool {
     return switch (kind) {
-        .call, .quote, .if_, .do, .def, .let_, .set_bang => true,
+        .call, .quote, .if_, .do, .def, .let_, .set_bang, .with_exec => true,
+        .with_exec_stub, .with_pipe_stub => supports_host_io,
         else => false,
     };
 }
@@ -1436,6 +1441,9 @@ fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
         .def => try evalDefCompiled(allocator, env, list),
         .set_bang => try evalSetBangCompiled(allocator, env, list),
         .let_ => try evalLetCompiled(allocator, env, list),
+        .with_exec => try evalWithExecCompiled(allocator, env, list),
+        .with_exec_stub => try evalWithExecStubCompiled(allocator, env, list),
+        .with_pipe_stub => try evalWithPipeStubCompiled(allocator, env, list),
         .call => try evalCallCompiled(allocator, env, list),
         else => unreachable,
     };
@@ -1528,6 +1536,62 @@ fn evalLetCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.
     }
 
     return evalCompiledForms(allocator, current, list.compiled_items[2..]);
+}
+
+fn evalWithExecCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len < 3) return errors.failExpectedArity("with-exec", 2, null, list.items.len - 1);
+
+    var opts_value = try evalCompiled(allocator, env, list.compiled_items[1]);
+    defer opts_value.deinit(allocator);
+
+    const opts_entries = switch (opts_value) {
+        .map => |entries| entries,
+        .nil => &[_]MapEntry{},
+        else => return error.ExpectedMap,
+    };
+
+    const prev = active_exec_context;
+    var ctx: ExecContext = .{ .prev = prev };
+    try applyWithExecOpts(&ctx, opts_entries);
+
+    active_exec_context = &ctx;
+    defer active_exec_context = prev;
+
+    return evalCompiledForms(allocator, env, list.compiled_items[2..]);
+}
+
+fn evalWithExecStubCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len < 3) return errors.failExpectedArity("with-exec-stub", 2, null, list.items.len - 1);
+
+    var stubs_value = try evalCompiled(allocator, env, list.compiled_items[1]);
+    defer stubs_value.deinit(allocator);
+
+    const prev_stub = active_exec_stub;
+    active_exec_stub = switch (stubs_value) {
+        .map => |entries| entries,
+        .nil => null,
+        else => return error.ExpectedMap,
+    };
+    defer active_exec_stub = prev_stub;
+
+    return evalCompiledForms(allocator, env, list.compiled_items[2..]);
+}
+
+fn evalWithPipeStubCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
+    if (list.items.len < 3) return errors.failExpectedArity("with-pipe-stub", 2, null, list.items.len - 1);
+
+    var stubs_value = try evalCompiled(allocator, env, list.compiled_items[1]);
+    defer stubs_value.deinit(allocator);
+
+    const prev_stub = active_pipe_stub;
+    active_pipe_stub = switch (stubs_value) {
+        .map => |entries| entries,
+        .nil => null,
+        else => return error.ExpectedMap,
+    };
+    defer active_pipe_stub = prev_stub;
+
+    return evalCompiledForms(allocator, env, list.compiled_items[2..]);
 }
 
 fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {

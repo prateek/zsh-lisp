@@ -18,7 +18,7 @@ const DecodeError = std.mem.Allocator.Error || error{
 };
 
 const compiled_section_magic = "ZLCC";
-const compiled_section_version: u32 = 1;
+const compiled_section_version: u32 = 2;
 
 pub const CacheMeta = struct {
     source_len: u64,
@@ -726,6 +726,9 @@ fn compiledListKindOrNull(items: []const Value) ?Lambda.ListKind {
     if (std.mem.eql(u8, head, "def!")) return .def;
     if (std.mem.eql(u8, head, "set!")) return .set_bang;
     if (std.mem.eql(u8, head, "let*")) return .let_;
+    if (std.mem.eql(u8, head, "with-exec")) return .with_exec;
+    if (std.mem.eql(u8, head, "with-exec-stub")) return .with_exec_stub;
+    if (std.mem.eql(u8, head, "with-pipe-stub")) return .with_pipe_stub;
 
     if (isNonCompiledSpecialFormHead(head)) {
         return null;
@@ -738,9 +741,6 @@ fn isNonCompiledSpecialFormHead(head: []const u8) bool {
     return std.mem.eql(u8, head, "ns") or
         std.mem.eql(u8, head, "load") or
         std.mem.eql(u8, head, "require") or
-        std.mem.eql(u8, head, "with-exec-stub") or
-        std.mem.eql(u8, head, "with-pipe-stub") or
-        std.mem.eql(u8, head, "with-exec") or
         std.mem.eql(u8, head, "deftest") or
         std.mem.eql(u8, head, "use-fixtures") or
         std.mem.eql(u8, head, "snapshot") or
@@ -869,7 +869,7 @@ fn readCompiledExprAlloc(allocator: std.mem.Allocator, r: *BytesReader, id_to_pt
             const kind_byte = try r.readByte();
             const kind: Lambda.ListKind = @enumFromInt(kind_byte);
             switch (kind) {
-                .call, .quote, .if_, .do, .def, .set_bang, .let_ => {},
+                .call, .quote, .if_, .do, .def, .set_bang, .let_, .with_exec, .with_exec_stub, .with_pipe_stub => {},
                 else => return error.InvalidCache,
             }
 
