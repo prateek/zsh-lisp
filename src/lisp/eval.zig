@@ -249,6 +249,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "str", .func = builtinStr },
         .{ .name = "pr-str", .func = builtinPrStr },
         .{ .name = "string/split", .func = builtinStringSplit },
+        .{ .name = "string/join", .func = builtinStringJoin },
         .{ .name = "print", .func = builtinPrint },
         .{ .name = "println", .func = builtinPrintln },
         .{ .name = "eprint", .func = builtinEprint },
@@ -3123,6 +3124,36 @@ fn builtinPrStr(allocator: std.mem.Allocator, args: []const Value) anyerror!Valu
     for (args, 0..) |arg, i| {
         if (i > 0) try writer.writeByte(' ');
         try printer.writeValue(writer, arg);
+    }
+
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+fn builtinStringJoin(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1 and args.len != 2) return errors.failExpectedArity("string/join", 1, 2, args.len);
+
+    const items_value = if (args.len == 2) args[1] else args[0];
+    const separator = if (args.len == 2)
+        switch (args[0]) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        }
+    else
+        "";
+
+    const items = try sequenceItemsOrEmpty(items_value);
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+
+    const writer = out.writer();
+    for (items, 0..) |item, i| {
+        if (i > 0) try writer.writeAll(separator);
+        switch (item) {
+            .nil => {},
+            .string => |buf| try writer.writeAll(buf),
+            else => try printer.writeValue(writer, item),
+        }
     }
 
     return .{ .string = try out.toOwnedSlice() };
@@ -7969,6 +8000,30 @@ test "string/split splits strings by a delimiter" {
     }
 
     try std.testing.expectError(error.InvalidSplitDelimiter, evalOne(allocator, env, "(string/split \"a\" \"\")"));
+}
+
+test "string/join joins values with a delimiter" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(string/join \",\" [\"a\" \"b\" \"c\"])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("a,b,c", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(string/join [\"a\" \"b\" \"c\"])");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("abc", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(string/join \",\" (list 1 nil 2))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("1,,2", out.string);
+    }
 }
 
 test "shell/quote returns a single shell token" {

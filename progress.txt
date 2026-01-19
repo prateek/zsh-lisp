@@ -152,3 +152,4 @@
 2026-01-19 11:02 Add regression tests for immutable collection ops (`assoc`/`dissoc`/`conj`)
 2026-01-19 11:20 Optimize compiled evaluator calls by avoiding per-call heap allocations for small arities (stack args fast path) + test
 2026-01-19 12:09 Add WebAssembly build + browser harness (zig build wasm)
+2026-01-19 12:33 Add core builtin `string/join` (optional separator) + check/LSP wiring + tests
