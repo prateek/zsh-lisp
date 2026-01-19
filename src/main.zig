@@ -4423,6 +4423,7 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "atom")) return "`atom` — create a mutable reference.\n\nExamples: `(def! a (atom 0))` `(deref a)`";
     if (std.mem.eql(u8, name, "deref")) return "`deref` — read the current value of an atom.\n\nExample: `(deref a)`";
     if (std.mem.eql(u8, name, "reset!")) return "`reset!` — set an atom to a new value; returns the new value.\n\nExample: `(reset! a 1)`";
+    if (std.mem.eql(u8, name, "swap!")) return "`swap!` — update an atom by applying a function; returns the new value.\n\nExample: `(swap! a (fn* [x] (+ x 1)))`";
     if (std.mem.eql(u8, name, "inc")) return "`inc` — add 1.\n\nExample: `(inc 41)`";
     if (std.mem.eql(u8, name, "dec")) return "`dec` — subtract 1.\n\nExample: `(dec 2)`";
     if (std.mem.eql(u8, name, "not")) return "`not` — logical negation (based on truthiness).\n\nExample: `(not nil)`";
@@ -4851,6 +4852,7 @@ const lsp_semantic_function_builtins = [_][]const u8{
     "atom",
     "deref",
     "reset!",
+    "swap!",
     "count",
     "first",
     "rest",
@@ -5749,6 +5751,7 @@ fn addStaticCompletionCandidates(
         "atom",
         "deref",
         "reset!",
+        "swap!",
         "inc",
         "dec",
         "not",

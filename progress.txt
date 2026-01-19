@@ -157,3 +157,4 @@
 2026-01-19 13:13 Compile `set!` in the compiled evaluator (including parse-cache compiled forms) + tests
 2026-01-19 13:35 Improve `install` UX by warning when the install dir isn’t on PATH
 2026-01-19 14:05 Add core mutable references: `atom`, `deref`, `reset!` + check/LSP wiring + tests
+2026-01-19 14:28 Add core builtin `swap!` to update atoms + check/LSP wiring + tests

@@ -1169,6 +1169,7 @@ const Scope = struct {
             "atom",
             "deref",
             "reset!",
+            "swap!",
             "inc",
             "dec",
             "not",

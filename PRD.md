@@ -106,7 +106,7 @@ Should:
 - Persistent/immutable data structures by default.
 - Status (prototype, 2026-01-19): Core collection operations (`assoc`/`dissoc`/`conj`) return new values and do not mutate their inputs.
 - A small, principled stdlib (collections, strings, paths, time, concurrency primitives).
-- Status (prototype, 2026-01-19): Add `atom`, `deref`, and `reset!` core builtins for mutable references.
+- Status (prototype, 2026-01-19): Add `atom`, `deref`, `reset!`, and `swap!` core builtins for mutable references.
 - Status (prototype, 2026-01-17): Add `str` and `pr-str` for basic string concatenation and value stringification.
 - Status (prototype, 2026-01-19): Add `string/split` core builtin to split a string by a delimiter (returns a vector of strings).
 - Status (prototype, 2026-01-19): Add `string/join` core builtin to join a list/vector into a string (optional separator).

@@ -168,6 +168,7 @@ pub const Atom = struct {
     allocator: std.mem.Allocator,
     ref_count: usize = 1,
     mutex: std.Thread.Mutex = .{},
+    version: usize = 0,
     value: Value,
 
     pub fn create(allocator: std.mem.Allocator, initial: Value) !*Atom {
@@ -181,6 +182,7 @@ pub const Atom = struct {
             .allocator = allocator,
             .ref_count = 1,
             .mutex = .{},
+            .version = 0,
             .value = value,
         };
         return atom;
@@ -215,6 +217,7 @@ pub const Atom = struct {
 
         self.value.deinit(self.allocator);
         self.value = owned;
+        self.version += 1;
     }
 };
 

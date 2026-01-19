@@ -238,6 +238,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "atom", .func = builtinAtom },
         .{ .name = "deref", .func = builtinDeref },
         .{ .name = "reset!", .func = builtinResetBang },
+        .{ .name = "swap!", .func = builtinSwapBang },
         .{ .name = "count", .func = builtinCount },
         .{ .name = "first", .func = builtinFirst },
         .{ .name = "rest", .func = builtinRest },
@@ -2739,6 +2740,60 @@ fn builtinResetBang(allocator: std.mem.Allocator, args: []const Value) anyerror!
     };
     try atom.reset(args[1]);
     return args[1].clone(allocator);
+}
+
+fn builtinSwapBang(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len < 2) return errors.failExpectedArity("swap!", 2, null, args.len);
+
+    const atom = switch (args[0]) {
+        .atom => |ptr| ptr,
+        else => return error.ExpectedAtom,
+    };
+
+    const op = args[1];
+    const tail_args = args[2..];
+
+    while (true) {
+        var start_version: usize = 0;
+        var old_value: Value = .nil;
+        {
+            atom.mutex.lock();
+            defer atom.mutex.unlock();
+            start_version = atom.version;
+            old_value = try atom.value.clone(allocator);
+        }
+        defer old_value.deinit(allocator);
+
+        const total_len: usize = tail_args.len + 1;
+        const call_args = try allocator.alloc(Value, total_len);
+        defer allocator.free(call_args);
+
+        call_args[0] = old_value;
+        @memcpy(call_args[1..], tail_args);
+
+        var new_value = try callCallableValue(allocator, op, call_args);
+        errdefer new_value.deinit(allocator);
+
+        {
+            atom.mutex.lock();
+            defer atom.mutex.unlock();
+
+            if (atom.version == start_version) {
+                const atom_allocator = atom.allocator;
+
+                var owned = try new_value.clone(atom_allocator);
+                errdefer owned.deinit(atom_allocator);
+
+                atom.value.deinit(atom_allocator);
+                atom.value = owned;
+                atom.version += 1;
+
+                return new_value;
+            }
+        }
+
+        new_value.deinit(allocator);
+    }
 }
 
 fn cloneValuesAlloc(allocator: std.mem.Allocator, values: []const Value) std.mem.Allocator.Error![]Value {
@@ -8668,7 +8723,7 @@ test "collection builtins: reduce" {
     try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reduce +)"));
 }
 
-test "core builtins: atom/deref/reset!" {
+test "core builtins: atom/deref/reset!/swap!" {
     const allocator = std.testing.allocator;
     const env = try initCoreEnv(allocator);
     defer env.teardown();
@@ -8686,6 +8741,18 @@ test "core builtins: atom/deref/reset!" {
     }
 
     {
+        var out = try evalOne(allocator, env, "(let* [a (atom 0)] (swap! a (fn* [x] (+ x 1))) (deref a))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [a (atom 1)] (swap! a (fn* [x y z] (+ x y z)) 2 3) (deref a))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 6), out.integer);
+    }
+
+    {
         var out = try evalOne(allocator, env, "(deref (atom))");
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
@@ -8694,6 +8761,9 @@ test "core builtins: atom/deref/reset!" {
     try std.testing.expectError(error.ExpectedAtom, evalOne(allocator, env, "(deref 1)"));
     try std.testing.expectError(error.ExpectedAtom, evalOne(allocator, env, "(reset! 1 2)"));
     try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reset! (atom 0))"));
+    try std.testing.expectError(error.ExpectedAtom, evalOne(allocator, env, "(swap! 1 (fn* [x] x))"));
+    try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(swap! (atom 0) 1)"));
+    try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(swap! (atom 0))"));
 }
 
 test "core builtins: apply" {
