@@ -560,6 +560,7 @@ const Checker = struct {
             if (std.mem.eql(u8, sym, "load")) return self.checkLoadOrRequire(scope, items, realized);
             if (std.mem.eql(u8, sym, "require")) return self.checkLoadOrRequire(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec-stub")) return self.checkDo(scope, items, realized);
+            if (std.mem.eql(u8, sym, "with-pipe-stub")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "with-exec")) return self.checkDo(scope, items, realized);
             if (std.mem.eql(u8, sym, "def!")) return self.checkDef(scope, items, realized);
             if (std.mem.eql(u8, sym, "set!")) return self.checkSetBang(scope, items, realized);
@@ -1325,6 +1326,23 @@ test "checkForms understands with-exec-stub special form" {
     const forms = try readAll(
         allocator,
         "(with-exec-stub {[\"/does/not/exist\"] {:exit 0 :out \"ok\\n\"}} (exec \"/does/not/exist\"))",
+    );
+    defer {
+        for (forms) |*form| form.deinit(allocator);
+        allocator.free(forms);
+    }
+
+    const diags = try checkForms(allocator, forms);
+    defer allocator.free(diags);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "checkForms understands with-pipe-stub special form" {
+    const allocator = std.testing.allocator;
+    const forms = try readAll(
+        allocator,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 0}} (pipe [\"/does/not/exist\"] [\"cat\"]))",
     );
     defer {
         for (forms) |*form| form.deinit(allocator);

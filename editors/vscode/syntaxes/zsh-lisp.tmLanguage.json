@@ -45,7 +45,7 @@
     "keywords": {
       "patterns": [
         {
-          "match": "(^|[\\s\\(\\[\\{'])(quote|if|do|ns|load|require|with-exec-stub|with-exec|def!|deftest|use-fixtures|snapshot|defmacro!|let\\*|fn\\*|macroexpand|run-tests)(?=$|[\\s\\)\\]\\};])",
+          "match": "(^|[\\s\\(\\[\\{'])(quote|if|do|ns|load|require|with-exec-stub|with-pipe-stub|with-exec|def!|deftest|use-fixtures|snapshot|defmacro!|let\\*|fn\\*|macroexpand|run-tests)(?=$|[\\s\\)\\]\\};])",
           "captures": {
             "2": {
               "name": "keyword.control.zsh-lisp"

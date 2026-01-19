@@ -738,6 +738,7 @@ fn isNonCompiledSpecialFormHead(head: []const u8) bool {
         std.mem.eql(u8, head, "load") or
         std.mem.eql(u8, head, "require") or
         std.mem.eql(u8, head, "with-exec-stub") or
+        std.mem.eql(u8, head, "with-pipe-stub") or
         std.mem.eql(u8, head, "with-exec") or
         std.mem.eql(u8, head, "set!") or
         std.mem.eql(u8, head, "deftest") or

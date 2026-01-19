@@ -182,6 +182,7 @@ Must:
 - Status (prototype, 2026-01-17): GitHub Actions CI runs `zig fmt --check`, `zig build`, and `zig build test` (installs `zsh`).
 - Testable command execution with deterministic stubbing/mocking primitives.
   - Status (prototype, 2026-01-17): Add `(with-exec-stub <map> ...)` to stub `(exec ...)` deterministically (supports `[:shell ...]` keys for `:shell true`; respects `:check`, `:max-output-bytes`, and stdout/stderr file redirects).
+  - Status (prototype, 2026-01-19): Add `(with-pipe-stub <map> ...)` to stub `(pipe ...)` deterministically (keys are stage argv vectors; respects `:check`, `:max-output-bytes`, and stdout/stderr file redirects).
 - CI-friendly output (JUnit/JSON) and great diffs.
   - Status (prototype, 2026-01-17): `zsh-lisp test <file> --json` prints a machine-readable JSON summary (including failures).
   - Status (prototype, 2026-01-17): `zsh-lisp test <file> --junit` prints a JUnit XML report (including failures).
@@ -242,7 +243,7 @@ Must:
 - Status (prototype, 2026-01-19): Store compiled top-level forms in the on-disk parse cache and reuse them on cache hits for `run` and `load`/`require` to skip per-run compilation.
 - Status (prototype, 2026-01-19): Reduce compiled-eval overhead by skipping compilation of quoted subtrees and non-compiled special forms (they fall back to the interpreter).
 - Status (prototype, 2026-01-19): Evaluate `load`/`require` file forms via the compiled evaluator (`evalFormsCompiled`) for faster module loading (especially parse-cache hits).
-- Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec` and `with-exec-stub` also evaluate their bodies via the compiled evaluator.
+- Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec`, `with-exec-stub`, and `with-pipe-stub` also evaluate their bodies via the compiled evaluator.
 - Status (prototype, 2026-01-19): Speed up warm `run`/`load`/`require` parse-cache hits by decoding cached tokens without per-token allocations/copies (borrow slices from the cache file bytes under an arena allocator).
 - Status (prototype, 2026-01-18): `zsh-lisp run` evaluates scripts using an arena allocator (including parse-cache hits) to reduce allocation/cleanup overhead.
 - Status (prototype, 2026-01-18): Speed up cold startup by storing core builtin names as static Env keys (no per-builtin string duplication/freeing during `initCoreEnv`).
@@ -266,7 +267,7 @@ Must:
 - Language server (LSP): completion, hover docs, go-to-def, rename, diagnostics.
 - Status (prototype, 2026-01-17): `zsh-lisp lsp` implements a minimal stdio LSP server with `textDocument/formatting` + `textDocument/completion` + `textDocument/hover` + `textDocument/definition` + `textDocument/rename` (and `textDocument/prepareRename`), and publishes diagnostics (unbound symbols / unused locals / exec safety lints) on open/edit.
 - Status (prototype, 2026-01-18): LSP diagnostics and go-to-definition use best-effort parsing (stop on read errors) so partially-edited files still get results when possible.
-- Status (prototype, 2026-01-18): LSP completion/hover include the `with-exec-stub` testing helper.
+- Status (prototype, 2026-01-18): LSP completion/hover include the `with-exec-stub` and `with-pipe-stub` testing helpers.
 - Syntax highlighting (tree-sitter or similar).
 - Status (prototype, 2026-01-17): Add a minimal VS Code TextMate grammar extension for `.zl` under `editors/vscode`.
 - Status (prototype, 2026-01-19): LSP supports semantic tokens (`textDocument/semanticTokens/full`) for syntax highlighting.

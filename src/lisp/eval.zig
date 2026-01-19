@@ -35,6 +35,7 @@ const ExecContext = struct {
 
 threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
+threadlocal var active_pipe_stub: ?[]const MapEntry = null;
 threadlocal var active_exec_pipe_protocol_mode: bool = false;
 threadlocal var active_parse_cache_token_borrowed: bool = false;
 threadlocal var active_trace_writer: ?*std.io.Writer = null;
@@ -310,6 +311,7 @@ fn evalList(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
     if (isSymbol(items[0], "load")) return evalLoad(allocator, env, items);
     if (isSymbol(items[0], "require")) return evalRequire(allocator, env, items);
     if (isSymbol(items[0], "with-exec-stub")) return evalWithExecStub(allocator, env, items);
+    if (isSymbol(items[0], "with-pipe-stub")) return evalWithPipeStub(allocator, env, items);
     if (isSymbol(items[0], "with-exec")) return evalWithExec(allocator, env, items);
     if (isSymbol(items[0], "def!")) return evalDef(allocator, env, items);
     if (isSymbol(items[0], "set!")) return evalSetBang(allocator, env, items);
@@ -789,6 +791,23 @@ fn evalWithExecStub(allocator: std.mem.Allocator, env: *Env, items: []const Valu
         else => return error.ExpectedMap,
     };
     defer active_exec_stub = prev_stub;
+
+    return evalFormsCompiled(allocator, env, items[2..]);
+}
+
+fn evalWithPipeStub(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
+    if (items.len < 3) return errors.failExpectedArity("with-pipe-stub", 2, null, items.len - 1);
+
+    var stubs_value = try eval(allocator, env, items[1]);
+    defer stubs_value.deinit(allocator);
+
+    const prev_stub = active_pipe_stub;
+    active_pipe_stub = switch (stubs_value) {
+        .map => |entries| entries,
+        .nil => null,
+        else => return error.ExpectedMap,
+    };
+    defer active_pipe_stub = prev_stub;
 
     return evalFormsCompiled(allocator, env, items[2..]);
 }
@@ -1284,6 +1303,7 @@ fn compileListKind(items: []const Value) Lambda.ListKind {
     if (std.mem.eql(u8, head, "load")) return .load;
     if (std.mem.eql(u8, head, "require")) return .require;
     if (std.mem.eql(u8, head, "with-exec-stub")) return .with_exec_stub;
+    if (std.mem.eql(u8, head, "with-pipe-stub")) return .with_pipe_stub;
     if (std.mem.eql(u8, head, "with-exec")) return .with_exec;
     if (std.mem.eql(u8, head, "def!")) return .def;
     if (std.mem.eql(u8, head, "set!")) return .set_bang;
@@ -2167,6 +2187,7 @@ fn isSpecialFormHead(value: Value) bool {
         isSymbol(value, "load") or
         isSymbol(value, "require") or
         isSymbol(value, "with-exec-stub") or
+        isSymbol(value, "with-pipe-stub") or
         isSymbol(value, "with-exec") or
         isSymbol(value, "def!") or
         isSymbol(value, "set!") or
@@ -5094,6 +5115,56 @@ fn execStubKeyMatches(shell_mode: bool, cmd_args: []const Value, key: Value) boo
     return true;
 }
 
+fn pipeStubValueFor(stubs: []const MapEntry, cmd_args: []const Value) ?Value {
+    var i = stubs.len;
+    while (i > 0) {
+        i -= 1;
+        if (pipeStubKeyMatches(cmd_args, stubs[i].key)) return stubs[i].value;
+    }
+    return null;
+}
+
+fn pipeStubStageMatches(cmd_stage: Value, key_stage: Value) bool {
+    const cmd_items = switch (cmd_stage) {
+        .vector => |items| items,
+        .list => |items| items,
+        else => return false,
+    };
+    const key_items = switch (key_stage) {
+        .vector => |items| items,
+        .list => |items| items,
+        else => return false,
+    };
+
+    if (cmd_items.len != key_items.len) return false;
+    for (cmd_items, 0..) |cmd_item, idx| {
+        const cmd_str = switch (cmd_item) {
+            .string => |s| s,
+            else => return false,
+        };
+        const key_str = switch (key_items[idx]) {
+            .string => |s| s,
+            else => return false,
+        };
+        if (!std.mem.eql(u8, cmd_str, key_str)) return false;
+    }
+    return true;
+}
+
+fn pipeStubKeyMatches(cmd_args: []const Value, key: Value) bool {
+    const stages = switch (key) {
+        .vector => |items| items,
+        .list => |items| items,
+        else => return false,
+    };
+
+    if (stages.len != cmd_args.len) return false;
+    for (cmd_args, 0..) |cmd, idx| {
+        if (!pipeStubStageMatches(cmd, stages[idx])) return false;
+    }
+    return true;
+}
+
 fn stubOutputBytes(
     allocator: std.mem.Allocator,
     stub_entries: []const MapEntry,
@@ -5349,6 +5420,255 @@ const PipeArgv = struct {
     argv: []const []const u8,
 };
 
+fn termFromStubExitSignal(exit_i64: i64, signal_i64: ?i64) anyerror!std.process.Child.Term {
+    if (exit_i64 < 0 or exit_i64 > 255) return error.InvalidOptionValue;
+    const exit_code: u8 = @intCast(exit_i64);
+
+    const signal_code: ?u32 = if (signal_i64) |sig| blk: {
+        if (sig < 0) return error.InvalidOptionValue;
+        break :blk std.math.cast(u32, sig) orelse return error.InvalidOptionValue;
+    } else null;
+
+    return if (signal_code) |sig| .{ .Signal = @intCast(sig) } else .{ .Exited = exit_code };
+}
+
+fn pipeStubTermFromStageValue(stage_value: Value) anyerror!std.process.Child.Term {
+    const stage_entries = switch (stage_value) {
+        .map => |entries| entries,
+        else => return error.ExpectedMap,
+    };
+
+    const exit_i64 = mapKeywordOptionalInt(stage_entries, "exit") orelse 0;
+    const signal_i64 = mapKeywordOptionalInt(stage_entries, "signal");
+    return termFromStubExitSignal(exit_i64, signal_i64);
+}
+
+fn pipeFromStub(
+    allocator: std.mem.Allocator,
+    stub_value: Value,
+    check_exit: bool,
+    trace: bool,
+    cmd_args: []const Value,
+    stdout_stream: ExecStream,
+    stderr_stream: ExecStream,
+    max_output_bytes: usize,
+    cwd: ?[]const u8,
+    forward_stdout: bool,
+    forward_stderr: bool,
+) anyerror!Value {
+    const stub_entries = switch (stub_value) {
+        .map => |entries| entries,
+        else => return error.ExpectedMap,
+    };
+
+    const duration_ms = mapKeywordOptionalInt(stub_entries, "duration-ms") orelse 0;
+    if (duration_ms < 0) return error.InvalidOptionValue;
+
+    var stdout_bytes_owned: ?[]u8 = null;
+    defer if (stdout_bytes_owned) |buf| allocator.free(buf);
+    const stdout_bytes = try stubOutputBytes(allocator, stub_entries, "out", "out-b64", &stdout_bytes_owned);
+
+    var stderr_bytes_owned: ?[]u8 = null;
+    defer if (stderr_bytes_owned) |buf| allocator.free(buf);
+    const stderr_bytes = try stubOutputBytes(allocator, stub_entries, "err", "err-b64", &stderr_bytes_owned);
+
+    const stage_count = cmd_args.len;
+    if (stage_count < 2) return errors.failExpectedArity("pipe", 2, null, stage_count);
+
+    const default_exit_i64 = mapKeywordOptionalInt(stub_entries, "exit") orelse 0;
+    const default_signal_i64 = mapKeywordOptionalInt(stub_entries, "signal");
+    const default_term = try termFromStubExitSignal(default_exit_i64, default_signal_i64);
+
+    const terms = try allocator.alloc(std.process.Child.Term, stage_count);
+    defer allocator.free(terms);
+
+    if (mapKeywordValue(stub_entries, "stages")) |stages_value| {
+        const stage_values = switch (stages_value) {
+            .vector => |items| items,
+            .list => |items| items,
+            else => return error.ExpectedVector,
+        };
+        if (stage_values.len != stage_count) return error.InvalidOptionValue;
+
+        for (stage_values, 0..) |stage_value, idx| {
+            terms[idx] = try pipeStubTermFromStageValue(stage_value);
+        }
+    } else {
+        for (0..stage_count) |idx| {
+            terms[idx] = if (idx + 1 == stage_count) default_term else .{ .Exited = 0 };
+        }
+    }
+
+    const has_redirect = stdout_stream == .to_stderr or stderr_stream == .to_stdout;
+    if (has_redirect and stdout_stream == .to_stderr and stderr_stream == .to_stdout) return error.InvalidOptionValue;
+
+    var stdout_file: std.fs.File = undefined;
+    var has_stdout_file = false;
+    defer if (has_stdout_file) stdout_file.close();
+
+    var stderr_file: std.fs.File = undefined;
+    var has_stderr_file = false;
+    defer if (has_stderr_file) stderr_file.close();
+
+    var stdout_redirect: ?ExecFileRedirect = null;
+    var stderr_redirect: ?ExecFileRedirect = null;
+
+    switch (stdout_stream) {
+        .file => |redirect| stdout_redirect = redirect,
+        else => {},
+    }
+    switch (stderr_stream) {
+        .file => |redirect| stderr_redirect = redirect,
+        else => {},
+    }
+
+    var shared_redirect_file = false;
+    if (stdout_redirect) |stdout_r| {
+        if (stderr_redirect) |stderr_r| {
+            shared_redirect_file = try redirectsShareFile(allocator, cwd, stdout_r, stderr_r);
+        }
+    }
+
+    if (stdout_redirect) |redirect| {
+        stdout_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+        has_stdout_file = true;
+    }
+
+    if (stderr_redirect) |redirect| {
+        if (!shared_redirect_file) {
+            stderr_file = try openRedirectFile(cwd, redirect.path, redirect.append);
+            has_stderr_file = true;
+        }
+    }
+
+    var stdout_capture = std.array_list.Managed(u8).init(allocator);
+    defer stdout_capture.deinit();
+    var stderr_capture = std.array_list.Managed(u8).init(allocator);
+    defer stderr_capture.deinit();
+
+    var stdout_captured_owned: ?[]u8 = null;
+    defer if (stdout_captured_owned) |buf| allocator.free(buf);
+    var stderr_captured_owned: ?[]u8 = null;
+    defer if (stderr_captured_owned) |buf| allocator.free(buf);
+
+    const stdout_sink = execSinkForStdoutPipe(stdout_stream, stderr_stream);
+    const stderr_sink = execSinkForStderrPipe(stdout_stream, stderr_stream);
+
+    const want_capture_stdout = stdout_sink == .capture_stdout or stderr_sink == .capture_stdout;
+    const want_capture_stderr = stdout_sink == .capture_stderr or stderr_sink == .capture_stderr;
+
+    if (has_redirect) {
+        try execWriteSinkStub(
+            stdout_sink,
+            stdout_bytes,
+            &stdout_capture,
+            &stderr_capture,
+            max_output_bytes,
+            &stdout_file,
+            &stderr_file,
+            shared_redirect_file,
+        );
+        try execWriteSinkStub(
+            stderr_sink,
+            stderr_bytes,
+            &stdout_capture,
+            &stderr_capture,
+            max_output_bytes,
+            &stdout_file,
+            &stderr_file,
+            shared_redirect_file,
+        );
+
+        if (want_capture_stdout) stdout_captured_owned = try stdout_capture.toOwnedSlice();
+        if (want_capture_stderr) stderr_captured_owned = try stderr_capture.toOwnedSlice();
+    } else {
+        if (stdout_redirect != null) try stdout_file.writeAll(stdout_bytes);
+        if (stderr_redirect != null) {
+            const file: *std.fs.File = if (shared_redirect_file) &stdout_file else &stderr_file;
+            try file.writeAll(stderr_bytes);
+        }
+
+        if (stdout_stream == .capture and stdout_bytes.len > max_output_bytes)
+            return errors.failStdoutStreamTooLong(max_output_bytes);
+        if (stderr_stream == .capture and stderr_bytes.len > max_output_bytes)
+            return errors.failStderrStreamTooLong(max_output_bytes);
+    }
+
+    const stdout_out_bytes = if (stdout_captured_owned) |buf| buf else stdout_bytes;
+    const stderr_out_bytes = if (stderr_captured_owned) |buf| buf else stderr_bytes;
+
+    if (trace) {
+        const argvs = try allocator.alloc(PipeArgv, stage_count);
+        var argvs_built: usize = 0;
+        defer {
+            for (argvs[0..argvs_built]) |owned| allocator.free(owned.argv);
+            allocator.free(argvs);
+        }
+
+        for (cmd_args, 0..) |cmd, idx| {
+            const argv = try argvFromCommandValue(allocator, cmd);
+            argvs[idx] = .{ .argv = argv };
+            argvs_built += 1;
+        }
+
+        emitPipeTraceBestEffort(allocator, argvs, terms, cwd, duration_ms);
+    }
+
+    if (check_exit) {
+        if (pipeCheckError(terms)) |err| {
+            if (forward_stdout) try writeBytesToPrintStream(.stdout, stdout_out_bytes);
+            if (forward_stderr) try writeBytesToPrintStream(.stderr, stderr_out_bytes);
+            return err;
+        }
+    }
+
+    var stages_value = try pipeStagesValue(allocator, terms);
+    errdefer stages_value.deinit(allocator);
+
+    const entries = try allocator.alloc(MapEntry, 8);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| {
+            entry.key.deinit(allocator);
+            entry.value.deinit(allocator);
+        }
+        allocator.free(entries);
+    }
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "exit"),
+        .value = pipeExitValue(terms),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "signal"),
+        .value = pipeSignalValue(terms),
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "duration-ms"),
+        .value = .{ .integer = duration_ms },
+    };
+    count += 1;
+
+    entries[count] = .{
+        .key = try keywordValue(allocator, "stages"),
+        .value = stages_value,
+    };
+    stages_value = .nil;
+    count += 1;
+
+    try appendExecStreamEntries(allocator, entries, &count, stdout_stream, stdout_out_bytes, "out", "out-b64");
+    try appendExecStreamEntries(allocator, entries, &count, stderr_stream, stderr_out_bytes, "err", "err-b64");
+
+    if (forward_stdout) try writeBytesToPrintStream(.stdout, stdout_out_bytes);
+    if (forward_stderr) try writeBytesToPrintStream(.stderr, stderr_out_bytes);
+
+    return .{ .map = entries };
+}
+
 const PipeForwarder = struct {
     src: std.fs.File,
     dst: std.fs.File,
@@ -5594,6 +5914,24 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     if (cmd_args.len < 2) return errors.failExpectedArity("pipe", 2, null, cmd_args.len);
     const stage_count = cmd_args.len;
+
+    if (active_pipe_stub) |stubs| {
+        if (pipeStubValueFor(stubs, cmd_args)) |stub_value| {
+            return pipeFromStub(
+                allocator,
+                stub_value,
+                check_exit,
+                trace,
+                cmd_args,
+                stdout_stream,
+                stderr_stream,
+                max_output_bytes,
+                cwd,
+                forward_stdout,
+                forward_stderr,
+            );
+        }
+    }
 
     var timer = try std.time.Timer.start();
 
@@ -8916,6 +9254,189 @@ test "with-exec-stub supports :stdout/:stderr file redirects" {
         defer allocator.free(contents);
         try std.testing.expectEqualStrings("OUTERR", contents);
     }
+}
+
+test "with-pipe-stub ignores :stdin-file" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 0 :out \"ok\\n\"}} (pipe {:stdio :capture :stdin-file \"./nope\"} [\"/does/not/exist\"] [\"cat\"]))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+}
+
+test "with-pipe-stub stubs pipe by argv and restores after" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 0 :out \"ok\\n\"}} (pipe {:stdio :capture} [\"/does/not/exist\"] [\"cat\"]))",
+        );
+        defer out.deinit(allocator);
+
+        try std.testing.expect(std.meta.activeTag(out) == .map);
+        try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+        try std.testing.expect(mapKeywordOptionalInt(out.map, "signal") == null);
+        try std.testing.expectEqual(@as(i64, 0), mapKeywordInt(out.map, "duration-ms") orelse -1);
+        try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+        try std.testing.expectEqualStrings("b2sK", mapKeywordString(out.map, "out-b64") orelse "");
+
+        const stages_value = mapKeywordValue(out.map, "stages") orelse return error.TestExpectedEqual;
+        const stage_items = switch (stages_value) {
+            .vector => |items| items,
+            else => return error.TestExpectedEqual,
+        };
+        try std.testing.expectEqual(@as(usize, 2), stage_items.len);
+
+        const stage0_entries = switch (stage_items[0]) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+        const stage1_entries = switch (stage_items[1]) {
+            .map => |entries| entries,
+            else => return error.TestExpectedEqual,
+        };
+        try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage0_entries, "exit"));
+        try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage1_entries, "exit"));
+    }
+
+    _ = evalOne(allocator, env, "(pipe [\"/does/not/exist\"] [\"cat\"])") catch |err| {
+        try std.testing.expect(err == error.FileNotFound);
+        return;
+    };
+    try std.testing.expect(false);
+}
+
+test "with-pipe-stub respects :check semantics" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    _ = evalOne(
+        allocator,
+        env,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 1}} (pipe {:stdio :capture} [\"/does/not/exist\"] [\"cat\"]))",
+    ) catch |err| {
+        try std.testing.expect(err == error.ExecNonZeroExit);
+        return;
+    };
+    try std.testing.expect(false);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:stages [{:exit 1} {:exit 0}] :out \"ok\\n\"}} (pipe {:check false :stdio :capture} [\"/does/not/exist\"] [\"cat\"]))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings("ok\n", mapKeywordOptionalString(out.map, "out") orelse "");
+
+    const stages_value = mapKeywordValue(out.map, "stages") orelse return error.TestExpectedEqual;
+    const stage_items = switch (stages_value) {
+        .vector => |items| items,
+        else => return error.TestExpectedEqual,
+    };
+    try std.testing.expectEqual(@as(usize, 2), stage_items.len);
+
+    const stage0_entries = switch (stage_items[0]) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+    const stage1_entries = switch (stage_items[1]) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+    try std.testing.expectEqual(@as(?i64, 1), mapKeywordOptionalInt(stage0_entries, "exit"));
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(stage1_entries, "exit"));
+}
+
+test "with-pipe-stub supports :stdout/:stderr file redirects" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    const out_path = try std.fs.path.join(allocator, &[_][]const u8{ tmp_abs, "out.txt" });
+    defer allocator.free(out_path);
+
+    const source = try std.fmt.allocPrint(
+        allocator,
+        "(with-pipe-stub {{[[\"/does/not/exist\"] [\"cat\"]] {{:exit 0 :out \"hello\\n\"}}}} (pipe {{:stdio :capture :stdout {{:file \"{s}\"}}}} [\"/does/not/exist\"] [\"cat\"]))",
+        .{out_path},
+    );
+    defer allocator.free(source);
+
+    var out = try evalOne(allocator, env, source);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
+    try std.testing.expectEqualStrings("", mapKeywordOptionalString(out.map, "err") orelse "<missing>");
+
+    const contents = try tmp.dir.readFileAlloc(allocator, "out.txt", 16 * 1024);
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings("hello\n", contents);
+}
+
+test "with-pipe-stub enforces :max-output-bytes only when capturing" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    _ = evalOne(
+        allocator,
+        env,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 0 :out \"hello\"}} (pipe {:stdio :capture :max-output-bytes 2} [\"/does/not/exist\"] [\"cat\"]))",
+    ) catch |err| {
+        try std.testing.expect(err == error.StdoutStreamTooLong);
+        return;
+    };
+    try std.testing.expect(false);
+
+    var out = try evalOne(
+        allocator,
+        env,
+        "(with-pipe-stub {[[\"/does/not/exist\"] [\"cat\"]] {:exit 0 :out \"hello\"}} (pipe {:stdio :ignore :max-output-bytes 2} [\"/does/not/exist\"] [\"cat\"]))",
+    );
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expect(mapKeywordOptionalString(out.map, "out") == null);
+    try std.testing.expect(mapKeywordString(out.map, "out-b64") == null);
 }
 
 test "exec errors on non-zero exit by default" {
