@@ -1,0 +1,15 @@
+{
+  "name": "tree-sitter-zsh-lisp",
+  "version": "0.0.1",
+  "description": "tree-sitter grammar for zsh-lisp",
+  "keywords": [
+    "tree-sitter",
+    "grammar",
+    "lisp",
+    "zsh-lisp"
+  ],
+  "files": [
+    "grammar.js",
+    "queries"
+  ]
+}

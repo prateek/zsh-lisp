@@ -289,6 +289,7 @@ Must:
 - Status (prototype, 2026-01-18): LSP completion/hover include the `with-exec-stub` and `with-pipe-stub` testing helpers.
 - Syntax highlighting (tree-sitter or similar).
 - Status (prototype, 2026-01-17): Add a minimal VS Code TextMate grammar extension for `.zl` under `editors/vscode`.
+- Status (prototype, 2026-01-19): Add a minimal tree-sitter grammar for `.zl` under `editors/tree-sitter-zsh-lisp`.
 - Status (prototype, 2026-01-19): LSP supports semantic tokens (`textDocument/semanticTokens/full`) for syntax highlighting.
 - Debugging integration (DAP or adapter) + tracing (“why did this run?”).
 - Status (prototype, 2026-01-18): Add `zsh-lisp dap` to run a minimal Debug Adapter Protocol (DAP) server over stdio (run scripts via `launch`, stop on exceptions, and serve `stackTrace`).

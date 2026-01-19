@@ -1,0 +1,5 @@
+/.tree-sitter/
+/node_modules/
+/package-lock.json
+/src/
+

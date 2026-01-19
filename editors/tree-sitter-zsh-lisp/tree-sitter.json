@@ -1,0 +1,18 @@
+{
+  "grammars": [
+    {
+      "name": "zsh_lisp",
+      "path": ".",
+      "scope": "source.zsh-lisp",
+      "file-types": [
+        "zl"
+      ],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.0.1",
+    "description": "tree-sitter grammar for zsh-lisp"
+  }
+}
+
