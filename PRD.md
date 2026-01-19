@@ -163,6 +163,7 @@ Must:
 
 Should:
 - A clean FFI surface for shell builtins and functions (where feasible).
+  - Status (prototype, 2026-01-19): `exec` supports `:capture-shell-state true` in shell mode to return `:cwd` and `:env` deltas (captured from `$PWD` and `command env`; filters `PWD`, `SHLVL`, and `_`).
 - Job control primitives (foreground/background, signals).
   - Status (prototype, 2026-01-18): Add `(kill <pid> [<signal>])` builtin to send signals to processes (default `:term`; signal can be a keyword like `:term`/`:kill` or an integer).
   - Status (prototype, 2026-01-19): `exec` supports `{:detach true :stdio :inherit|:ignore}` to spawn a background process (returns `{:pid ... :duration-ms ...}`) and reaps it on exit to avoid zombies.

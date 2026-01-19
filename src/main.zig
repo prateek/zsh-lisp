@@ -4412,6 +4412,8 @@ fn staticHoverMarkdownForKeyword(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "cwd")) return "`:cwd` — working directory for `exec`/`pipe` (or default via `with-exec`).";
     if (std.mem.eql(u8, name, "env")) return "`:env` — environment overrides for `exec`/`pipe` (or default via `with-exec`); values are strings or `nil` to unset.";
     if (std.mem.eql(u8, name, "shell")) return "`:shell` — run via a shell backend (default `:zsh`).";
+    if (std.mem.eql(u8, name, "capture-shell-state"))
+        return "`:capture-shell-state` — when `:shell true`, capture `$PWD` and exported env changes (excluding `PWD`, `SHLVL`, and `_`) and return them as `:cwd`/`:env` in the `exec` result map.";
     if (std.mem.eql(u8, name, "shell-backend")) return "`:shell-backend` — when `:shell true`, choose `:zsh` (default) or `:bash`.";
     if (std.mem.eql(u8, name, "shell-bin")) return "`:shell-bin` — when `:shell true`, override the shell executable (default depends on `:shell-backend`).";
     if (std.mem.eql(u8, name, "shell-rc")) return "`:shell-rc` — when `:shell true`, allow reading startup files (zsh: omit `-f`; bash: omit `--noprofile --norc`).";
@@ -5726,6 +5728,7 @@ fn addStaticCompletionCandidates(
         ":cwd",
         ":env",
         ":shell",
+        ":capture-shell-state",
         ":shell-backend",
         ":shell-bin",
         ":shell-rc",

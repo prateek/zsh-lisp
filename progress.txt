@@ -147,3 +147,4 @@
 2026-01-19 08:29 Add `.zsh-lisp/config.zl` support for `fmt` to default `--drop-comments` (with `--no-config`) + tests
 2026-01-19 08:53 Add core builtin `string/split` (split strings by delimiter) + check/LSP wiring + tests
 2026-01-19 09:28 Add `(with-pipe-stub ...)` to stub `(pipe ...)` deterministically + tests + tooling wiring
+2026-01-19 10:12 Add `exec` option `:capture-shell-state` to capture `$PWD` + exported env deltas from shell commandlines + tests + LSP keyword docs

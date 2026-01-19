@@ -4378,6 +4378,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var cwd: ?[]const u8 = activeExecCwd();
     var trace = activeExecTrace();
     var shell_mode = false;
+    var capture_shell_state = false;
     var shell_backend_kind: ShellBackendKind = .zsh;
     var shell_backend_overridden = false;
     var shell_rc = false;
@@ -4410,6 +4411,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 options,
                 &cwd,
                 &shell_mode,
+                &capture_shell_state,
                 &shell_backend_kind,
                 &shell_backend_overridden,
                 &shell_bin,
@@ -4437,6 +4439,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         if (stderr_stream != .inherit and stderr_stream != .ignore) return error.InvalidOptionValue;
         const protocol_mode_inherit = active_exec_pipe_protocol_mode and (stdout_stream == .inherit or stderr_stream == .inherit);
         if (protocol_mode_inherit) return error.InvalidOptionValue;
+        if (capture_shell_state) return error.InvalidOptionValue;
     }
 
     if (active_exec_pipe_protocol_mode) {
@@ -4454,6 +4457,7 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
                 check_exit,
                 trace,
                 shell_mode,
+                capture_shell_state,
                 cmd_args,
                 stdout_stream,
                 stderr_stream,
@@ -4467,16 +4471,32 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         .zsh => .{ .zsh = .{ .bin = shell_bin, .rc = shell_rc } },
         .bash => .{ .bash = .{ .bin = shell_bin, .rc = shell_rc } },
     };
+
+    var shell_state_capture: ?ExecShellStateCapture = null;
+    defer if (shell_state_capture) |*cap| cap.deinit(allocator);
+
+    var cmdline_for_exec: ?[]const u8 = null;
+    if (shell_mode) {
+        cmdline_for_exec = switch (cmd_args[0]) {
+            .string => |s| s,
+            else => return error.ExpectedString,
+        };
+    }
+
+    if (capture_shell_state) {
+        if (builtin_mod.os.tag == .windows) return error.InvalidOptionValue;
+        const cmdline = cmdline_for_exec orelse return error.InvalidOptionValue;
+        shell_state_capture = try ExecShellStateCapture.init(allocator, cmdline);
+        cmdline_for_exec = shell_state_capture.?.wrapped_cmdline;
+    }
+
     const argv_len: usize = if (shell_mode) backend.execArgvLen(cmd_args.len - 1) else cmd_args.len;
     const argv = try allocator.alloc([]const u8, argv_len);
     defer allocator.free(argv);
 
     if (shell_mode) {
         const prefix_len = backend.writeExecPrefix(argv);
-        argv[prefix_len] = switch (cmd_args[0]) {
-            .string => |s| s,
-            else => return error.ExpectedString,
-        };
+        argv[prefix_len] = cmdline_for_exec orelse return error.ExpectedString;
         argv[prefix_len + 1] = shell_arg0;
         for (cmd_args[1..], 0..) |arg, i| {
             argv[prefix_len + 2 + i] = switch (arg) {
@@ -4895,7 +4915,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         }
     }
 
-    const entries = try allocator.alloc(MapEntry, 7);
+    const entries_len: usize = if (capture_shell_state) 9 else 7;
+    const entries = try allocator.alloc(MapEntry, entries_len);
     var count: usize = 0;
     errdefer {
         for (entries[0..count]) |*entry| {
@@ -4979,6 +5000,32 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     }
     if (stderr_bytes) |buf| {
         if (stderr_str == null) allocator.free(buf);
+    }
+
+    if (capture_shell_state) {
+        var base_env_owned: ?std.process.EnvMap = null;
+        defer if (base_env_owned) |*map| map.deinit();
+
+        const base_env: *const std.process.EnvMap = if (has_env_map) &env_map else blk: {
+            base_env_owned = try std.process.getEnvMap(allocator);
+            break :blk &base_env_owned.?;
+        };
+
+        const cap = shell_state_capture orelse return error.InvalidOptionValue;
+
+        const cwd_value = cap.readCwdValue(allocator);
+        entries[count] = .{
+            .key = try keywordValue(allocator, "cwd"),
+            .value = cwd_value,
+        };
+        count += 1;
+
+        const env_entries = try cap.readEnvDeltaMapAlloc(allocator, base_env);
+        entries[count] = .{
+            .key = try keywordValue(allocator, "env"),
+            .value = .{ .map = env_entries },
+        };
+        count += 1;
     }
 
     return .{ .map = entries };
@@ -5241,6 +5288,7 @@ fn execFromStub(
     check_exit: bool,
     trace: bool,
     shell_mode: bool,
+    capture_shell_state: bool,
     cmd_args: []const Value,
     stdout_stream: ExecStream,
     stderr_stream: ExecStream,
@@ -5380,7 +5428,8 @@ fn execFromStub(
             return errors.failStderrStreamTooLong(max_output_bytes);
     }
 
-    const entries = try allocator.alloc(MapEntry, 7);
+    const entries_len: usize = if (capture_shell_state) 9 else 7;
+    const entries = try allocator.alloc(MapEntry, entries_len);
     var count: usize = 0;
     errdefer {
         for (entries[0..count]) |*entry| {
@@ -5412,6 +5461,35 @@ fn execFromStub(
     const stderr_out_bytes = if (stderr_captured_owned) |buf| buf else stderr_bytes;
     try appendExecStreamEntries(allocator, entries, &count, stdout_stream, stdout_out_bytes, "out", "out-b64");
     try appendExecStreamEntries(allocator, entries, &count, stderr_stream, stderr_out_bytes, "err", "err-b64");
+
+    if (capture_shell_state) {
+        const cwd_value = mapKeywordValue(stub_entries, "cwd") orelse .nil;
+        entries[count] = .{
+            .key = try keywordValue(allocator, "cwd"),
+            .value = switch (cwd_value) {
+                .string => |s| .{ .string = try allocator.dupe(u8, s) },
+                .nil => .nil,
+                else => return error.ExpectedString,
+            },
+        };
+        count += 1;
+
+        const env_value = mapKeywordValue(stub_entries, "env") orelse .nil;
+        var env_out: Value = .nil;
+        errdefer env_out.deinit(allocator);
+        switch (env_value) {
+            .map => env_out = try env_value.clone(allocator),
+            .nil => env_out = .{ .map = try allocator.alloc(MapEntry, 0) },
+            else => return error.ExpectedMap,
+        }
+
+        entries[count] = .{
+            .key = try keywordValue(allocator, "env"),
+            .value = env_out,
+        };
+        count += 1;
+        env_out = .nil;
+    }
 
     return .{ .map = entries };
 }
@@ -6557,6 +6635,7 @@ fn applyExecOptions(
     options: []const MapEntry,
     cwd: *?[]const u8,
     shell_mode: *bool,
+    capture_shell_state: *bool,
     shell_backend_kind: *ShellBackendKind,
     shell_backend_overridden: *bool,
     shell_bin: *[]const u8,
@@ -6596,6 +6675,14 @@ fn applyExecOptions(
 
         if (std.mem.eql(u8, key, "shell")) {
             shell_mode.* = switch (entry.value) {
+                .boolean => |b| b,
+                else => return error.ExpectedBoolean,
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, key, "capture-shell-state")) {
+            capture_shell_state.* = switch (entry.value) {
                 .boolean => |b| b,
                 else => return error.ExpectedBoolean,
             };
@@ -6763,6 +6850,7 @@ fn applyExecOptions(
     if (shell_rc.* and !shell_mode.*) return error.InvalidOptionValue;
     if (shell_bin_overridden.* and !shell_mode.*) return error.InvalidOptionValue;
     if (shell_backend_overridden.* and !shell_mode.*) return error.InvalidOptionValue;
+    if (capture_shell_state.* and !shell_mode.*) return error.InvalidOptionValue;
 
     if (stdio_set) {
         stdout_stream.* = stdio_value;
@@ -6781,6 +6869,245 @@ fn envKeySlice(value: Value) anyerror![]const u8 {
         else => error.ExpectedString,
     };
 }
+
+fn shellShouldPersistEnvKey(key: []const u8) bool {
+    if (std.mem.eql(u8, key, "SHLVL")) return false;
+    if (std.mem.eql(u8, key, "_")) return false;
+    if (std.mem.eql(u8, key, "PWD")) return false;
+    return true;
+}
+
+fn shellEnvDeltaEntryLessThan(a: MapEntry, b: MapEntry) bool {
+    const a_key = switch (a.key) {
+        .keyword => |kw| kw,
+        else => "",
+    };
+    const b_key = switch (b.key) {
+        .keyword => |kw| kw,
+        else => "",
+    };
+    return std.mem.lessThan(u8, a_key, b_key);
+}
+
+fn shellComputeEnvDeltaMapAlloc(
+    scratch_allocator: std.mem.Allocator,
+    result_allocator: std.mem.Allocator,
+    base_env: *const std.process.EnvMap,
+    env_output: []const u8,
+) std.mem.Allocator.Error![]MapEntry {
+    var current_env = std.process.EnvMap.init(scratch_allocator);
+    defer current_env.deinit();
+
+    // Note: `command env` output is newline-separated; values containing newlines won't round-trip.
+    var lines = std.mem.splitScalar(u8, env_output, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimRight(u8, line, "\r");
+        if (trimmed.len == 0) continue;
+        const idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        if (idx == 0) continue;
+
+        const key = trimmed[0..idx];
+        if (!shellShouldPersistEnvKey(key)) continue;
+        const value = trimmed[idx + 1 ..];
+        try current_env.put(key, value);
+    }
+
+    var delta = std.array_list.Managed(MapEntry).init(result_allocator);
+    errdefer {
+        for (delta.items) |*entry| {
+            entry.key.deinit(result_allocator);
+            entry.value.deinit(result_allocator);
+        }
+        delta.deinit();
+    }
+
+    var current_it = current_env.iterator();
+    while (current_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+
+        const base_value = base_env.get(key);
+        if (base_value) |base| {
+            if (std.mem.eql(u8, base, value)) continue;
+        }
+
+        const key_copy = try result_allocator.dupe(u8, key);
+        errdefer result_allocator.free(key_copy);
+        const value_copy = try result_allocator.dupe(u8, value);
+        errdefer result_allocator.free(value_copy);
+        try delta.append(.{
+            .key = .{ .keyword = key_copy },
+            .value = .{ .string = value_copy },
+        });
+    }
+
+    var base_it = base_env.iterator();
+    while (base_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!shellShouldPersistEnvKey(key)) continue;
+        if (current_env.get(key) != null) continue;
+
+        const key_copy = try result_allocator.dupe(u8, key);
+        errdefer result_allocator.free(key_copy);
+        try delta.append(.{
+            .key = .{ .keyword = key_copy },
+            .value = .nil,
+        });
+    }
+
+    // Insertion sort keeps output stable and avoids relying on std.sort APIs.
+    var idx: usize = 1;
+    while (idx < delta.items.len) : (idx += 1) {
+        var j: usize = idx;
+        while (j > 0) : (j -= 1) {
+            if (!shellEnvDeltaEntryLessThan(delta.items[j], delta.items[j - 1])) break;
+            const tmp = delta.items[j - 1];
+            delta.items[j - 1] = delta.items[j];
+            delta.items[j] = tmp;
+        }
+    }
+
+    return try delta.toOwnedSlice();
+}
+
+fn getTempDirPathAlloc(allocator: std.mem.Allocator) ![]u8 {
+    if (std.process.getEnvVarOwned(allocator, "TMPDIR") catch null) |tmpdir| return tmpdir;
+    if (builtin_mod.os.tag == .windows) {
+        if (std.process.getEnvVarOwned(allocator, "TEMP") catch null) |tmpdir| return tmpdir;
+        if (std.process.getEnvVarOwned(allocator, "TMP") catch null) |tmpdir| return tmpdir;
+        return try allocator.dupe(u8, ".");
+    }
+    return try allocator.dupe(u8, "/tmp");
+}
+
+const ExecShellStateCapture = struct {
+    tmp_dir: []u8,
+    pwd_file_name: []u8,
+    pwd_file_path: []u8,
+    env_file_name: []u8,
+    env_file_path: []u8,
+    wrapped_cmdline: []u8,
+
+    fn init(allocator: std.mem.Allocator, cmdline: []const u8) !ExecShellStateCapture {
+        var tmp_dir = try getTempDirPathAlloc(allocator);
+        errdefer allocator.free(tmp_dir);
+
+        if (!std.fs.path.isAbsolute(tmp_dir)) {
+            const tmp_dir_abs = std.fs.cwd().realpathAlloc(allocator, tmp_dir) catch null;
+            if (tmp_dir_abs) |abs| {
+                allocator.free(tmp_dir);
+                tmp_dir = abs;
+            }
+        }
+
+        var nonce: [8]u8 = undefined;
+        std.crypto.random.bytes(&nonce);
+        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+
+        const pwd_file_name = try std.fmt.allocPrint(allocator, "zsh-lisp-exec-pwd-{s}.txt", .{nonce_hex[0..]});
+        errdefer allocator.free(pwd_file_name);
+
+        const env_file_name = try std.fmt.allocPrint(allocator, "zsh-lisp-exec-env-{s}.txt", .{nonce_hex[0..]});
+        errdefer allocator.free(env_file_name);
+
+        const pwd_file_path = try std.fs.path.join(allocator, &.{ tmp_dir, pwd_file_name });
+        errdefer allocator.free(pwd_file_path);
+
+        const env_file_path = try std.fs.path.join(allocator, &.{ tmp_dir, env_file_name });
+        errdefer allocator.free(env_file_path);
+
+        const capture_flags: std.fs.File.CreateFlags = .{
+            .truncate = true,
+            .exclusive = true,
+            .mode = if (builtin_mod.os.tag == .windows) 0 else 0o600,
+        };
+        {
+            var file = try std.fs.createFileAbsolute(pwd_file_path, capture_flags);
+            file.close();
+        }
+
+        {
+            var file = try std.fs.createFileAbsolute(env_file_path, capture_flags);
+            file.close();
+        }
+
+        var pwd_quoted = std.array_list.Managed(u8).init(allocator);
+        defer pwd_quoted.deinit();
+        try shellQuoteWrite(pwd_quoted.writer(), pwd_file_path);
+
+        var env_quoted = std.array_list.Managed(u8).init(allocator);
+        defer env_quoted.deinit();
+        try shellQuoteWrite(env_quoted.writer(), env_file_path);
+
+        const wrapped_cmdline = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n__zsh_lisp_code=$?\nprintf '%s\\n' \"$PWD\" >| {s}\ncommand env >| {s}\nexit $__zsh_lisp_code\n",
+            .{ cmdline, pwd_quoted.items, env_quoted.items },
+        );
+        errdefer allocator.free(wrapped_cmdline);
+
+        return .{
+            .tmp_dir = tmp_dir,
+            .pwd_file_name = pwd_file_name,
+            .pwd_file_path = pwd_file_path,
+            .env_file_name = env_file_name,
+            .env_file_path = env_file_path,
+            .wrapped_cmdline = wrapped_cmdline,
+        };
+    }
+
+    fn deinit(self: *ExecShellStateCapture, allocator: std.mem.Allocator) void {
+        if (std.fs.openDirAbsolute(self.tmp_dir, .{}) catch null) |dir| {
+            var tmp = dir;
+            defer tmp.close();
+            tmp.deleteFile(self.pwd_file_name) catch {};
+            tmp.deleteFile(self.env_file_name) catch {};
+        }
+
+        allocator.free(self.wrapped_cmdline);
+        allocator.free(self.tmp_dir);
+        allocator.free(self.pwd_file_name);
+        allocator.free(self.pwd_file_path);
+        allocator.free(self.env_file_name);
+        allocator.free(self.env_file_path);
+    }
+
+    fn readCwdValue(self: ExecShellStateCapture, allocator: std.mem.Allocator) Value {
+        var file = std.fs.openFileAbsolute(self.pwd_file_path, .{}) catch return .nil;
+        defer file.close();
+
+        const bytes = file.readToEndAlloc(allocator, 64 * 1024) catch return .nil;
+        defer allocator.free(bytes);
+
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return .nil;
+        const owned = allocator.dupe(u8, trimmed) catch return .nil;
+        return .{ .string = owned };
+    }
+
+    fn readEnvDeltaMapAlloc(
+        self: ExecShellStateCapture,
+        allocator: std.mem.Allocator,
+        base_env: *const std.process.EnvMap,
+    ) std.mem.Allocator.Error![]MapEntry {
+        var file = std.fs.openFileAbsolute(self.env_file_path, .{}) catch return allocator.alloc(MapEntry, 0);
+        defer file.close();
+
+        const bytes = file.readToEndAlloc(allocator, 64 * 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return allocator.alloc(MapEntry, 0),
+        };
+        defer allocator.free(bytes);
+
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return allocator.alloc(MapEntry, 0);
+
+        var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+        defer scratch_arena.deinit();
+
+        return shellComputeEnvDeltaMapAlloc(scratch_arena.allocator(), allocator, base_env, trimmed);
+    }
+};
 
 const StdinWriter = struct {
     dst: std.fs.File,
@@ -9801,6 +10128,88 @@ test "exec rejects :shell-backend without :shell true" {
     };
     defer out.deinit(allocator);
     try std.testing.expect(false);
+}
+
+test "exec rejects :capture-shell-state without :shell true" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:capture-shell-state true} \"/bin/echo\" \"hi\")") catch |err| {
+        try std.testing.expect(err == error.InvalidOptionValue);
+        return;
+    };
+    defer out.deinit(allocator);
+    try std.testing.expect(false);
+}
+
+test "exec rejects :capture-shell-state with :detach true" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    var out = evalOne(allocator, env, "(exec {:shell true :detach true :capture-shell-state true :stdio :ignore} \"true\")") catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        try std.testing.expect(err == error.InvalidOptionValue);
+        return;
+    };
+    defer out.deinit(allocator);
+    try std.testing.expect(false);
+}
+
+test "exec :capture-shell-state captures cwd and env delta" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const key = "ZSH_LISP_TEST_CAPTURE_9E3E01E6354E4D8D8A3C1F7D2D4A6D0F";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+
+    var tmp_abs_quoted = std.array_list.Managed(u8).init(allocator);
+    defer tmp_abs_quoted.deinit();
+    try shellQuoteWrite(tmp_abs_quoted.writer(), tmp_abs);
+
+    const cmdline = try std.fmt.allocPrint(
+        allocator,
+        "cd {s}; export {s}=bar",
+        .{ tmp_abs_quoted.items, key },
+    );
+    defer allocator.free(cmdline);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "(exec {{:shell true :capture-shell-state true :check false}} \"{s}\")",
+        .{cmdline},
+    );
+    defer allocator.free(input);
+
+    var out = evalOne(allocator, env, input) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer out.deinit(allocator);
+
+    try std.testing.expect(std.meta.activeTag(out) == .map);
+    try std.testing.expectEqual(@as(?i64, 0), mapKeywordOptionalInt(out.map, "exit"));
+    try std.testing.expectEqualStrings(tmp_abs, mapKeywordOptionalString(out.map, "cwd") orelse "");
+
+    const env_value = mapKeywordValue(out.map, "env") orelse return error.TestExpectedEqual;
+    const env_entries = switch (env_value) {
+        .map => |entries| entries,
+        else => return error.TestExpectedEqual,
+    };
+    try std.testing.expectEqualStrings("bar", mapKeywordOptionalString(env_entries, key) orelse "");
 }
 
 test "exec :shell uses pipefail for pipelines" {
