@@ -159,3 +159,4 @@
 2026-01-19 14:05 Add core mutable references: `atom`, `deref`, `reset!` + check/LSP wiring + tests
 2026-01-19 14:28 Add core builtin `swap!` to update atoms + check/LSP wiring + tests
 2026-01-19 15:01 Canonicalize evaluated map/set ordering (stable `pr-str`/print output)
+2026-01-19 15:32 Extend `wait` to support no-arg form (wait for all detached exec pids) + tests

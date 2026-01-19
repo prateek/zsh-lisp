@@ -4659,7 +4659,24 @@ fn builtinKill(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
 fn builtinWait(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (builtin_mod.os.tag == .windows) return error.WaitUnsupported;
-    if (args.len < 1) return errors.failExpectedArity("wait", 1, null, args.len);
+    if (args.len == 0) {
+        const pids = try detached_exec_wait_state.pidsAlloc(allocator);
+        defer allocator.free(pids);
+
+        const results = try allocator.alloc(Value, pids.len);
+        errdefer {
+            for (results) |*result| result.deinit(allocator);
+            allocator.free(results);
+        }
+        for (results) |*result| result.* = .nil;
+
+        for (pids, 0..) |pid, i| {
+            const term = detached_exec_wait_state.waitFor(pid) orelse return error.ProcessNotFound;
+            results[i] = try waitTermMapValue(allocator, pid, term);
+        }
+
+        return .{ .vector = results };
+    }
 
     const items: []const Value = if (args.len == 1) switch (args[0]) {
         .list => |list_items| list_items,
@@ -5466,6 +5483,37 @@ const DetachedExecWaitState = struct {
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     map: std.AutoHashMapUnmanaged(std.process.Child.Id, DetachedExecWaitEntry) = .{},
+
+    fn pidsAlloc(self: *DetachedExecWaitState, allocator: std.mem.Allocator) std.mem.Allocator.Error![]std.process.Child.Id {
+        const pids = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const count = self.map.count();
+            const pids_buf = try allocator.alloc(std.process.Child.Id, count);
+            var i: usize = 0;
+            var it = self.map.iterator();
+            while (it.next()) |entry| {
+                pids_buf[i] = entry.key_ptr.*;
+                i += 1;
+            }
+
+            break :blk pids_buf;
+        };
+
+        std.sort.insertion(
+            std.process.Child.Id,
+            pids,
+            {},
+            struct {
+                fn lessThan(_: void, a: std.process.Child.Id, b: std.process.Child.Id) bool {
+                    return a < b;
+                }
+            }.lessThan,
+        );
+
+        return pids;
+    }
 
     fn register(self: *DetachedExecWaitState, pid: std.process.Child.Id) std.mem.Allocator.Error!void {
         self.mutex.lock();
@@ -9885,6 +9933,86 @@ test "wait supports multiple pids (args and vector)" {
         try std.testing.expectEqual(expected_pid, mapKeywordInt(item.map, "pid") orelse return error.UnexpectedResult);
         try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(item.map, "signal"));
         try std.testing.expect(mapKeywordOptionalInt(item.map, "exit") == null);
+    }
+}
+
+test "wait supports no-arg form (wait all detached exec pids)" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(wait)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 0), out.vector.len);
+    }
+
+    const exec_source = "(exec {:detach true :stdio :ignore} \"/bin/sleep\" \"60\")";
+
+    var pids: [2]i64 = undefined;
+    var posix_pids: [2]std.posix.pid_t = undefined;
+    var posix_pid_count: usize = 0;
+    errdefer {
+        for (posix_pids[0..posix_pid_count]) |posix_pid| {
+            posixKillChecked(posix_pid, 15) catch {};
+        }
+    }
+
+    for (pids[0..], 0..) |*pid, i| {
+        var out = try evalOne(allocator, env, exec_source);
+        defer out.deinit(allocator);
+
+        pid.* = mapKeywordInt(out.map, "pid") orelse return error.UnexpectedResult;
+
+        const posix_pid: std.posix.pid_t = std.math.cast(std.posix.pid_t, pid.*) orelse return error.InvalidPid;
+        posix_pids[i] = posix_pid;
+        posix_pid_count += 1;
+    }
+
+    for (pids) |pid| {
+        const kill_source = try std.fmt.allocPrint(allocator, "(kill {d} :term)", .{pid});
+        defer allocator.free(kill_source);
+
+        var kill_out = try evalOne(allocator, env, kill_source);
+        defer kill_out.deinit(allocator);
+    }
+
+    std.sort.insertion(
+        i64,
+        pids[0..],
+        {},
+        struct {
+            fn lessThan(_: void, a: i64, b: i64) bool {
+                return a < b;
+            }
+        }.lessThan,
+    );
+
+    {
+        var out = try evalOne(allocator, env, "(wait)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 2), out.vector.len);
+
+        for (pids, 0..) |expected_pid, i| {
+            const item = out.vector[i];
+            try std.testing.expect(std.meta.activeTag(item) == .map);
+
+            try std.testing.expectEqual(expected_pid, mapKeywordInt(item.map, "pid") orelse return error.UnexpectedResult);
+            try std.testing.expectEqual(@as(?i64, 15), mapKeywordOptionalInt(item.map, "signal"));
+            try std.testing.expect(mapKeywordOptionalInt(item.map, "exit") == null);
+        }
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(wait)");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .vector);
+        try std.testing.expectEqual(@as(usize, 0), out.vector.len);
     }
 }
 
