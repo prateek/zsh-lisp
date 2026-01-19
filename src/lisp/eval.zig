@@ -10,6 +10,7 @@ const errors = @import("errors.zig");
 const printer = @import("printer.zig");
 const Env = @import("env.zig").Env;
 const MapEntry = @import("value.zig").MapEntry;
+const Atom = @import("value.zig").Atom;
 const Lambda = @import("value.zig").Lambda;
 const Value = @import("value.zig").Value;
 
@@ -234,6 +235,9 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "*", .func = builtinMul },
         .{ .name = "/", .func = builtinDiv },
         .{ .name = "=", .func = builtinEql },
+        .{ .name = "atom", .func = builtinAtom },
+        .{ .name = "deref", .func = builtinDeref },
+        .{ .name = "reset!", .func = builtinResetBang },
         .{ .name = "count", .func = builtinCount },
         .{ .name = "first", .func = builtinFirst },
         .{ .name = "rest", .func = builtinRest },
@@ -316,6 +320,10 @@ pub fn eval(allocator: std.mem.Allocator, env: *Env, form: Value) anyerror!Value
         .macro => |ptr| blk: {
             ptr.retain();
             break :blk .{ .macro = ptr };
+        },
+        .atom => |ptr| blk: {
+            ptr.retain();
+            break :blk .{ .atom = ptr };
         },
         .string, .keyword => try form.clone(allocator),
         .symbol => |name| {
@@ -2293,7 +2301,7 @@ fn isSpecialFormHead(value: Value) bool {
 
 fn snapshotValueSupported(value: Value) bool {
     return switch (value) {
-        .builtin, .lambda, .macro => false,
+        .builtin, .lambda, .macro, .atom => false,
         .nil, .boolean, .integer, .float, .string, .symbol, .keyword => true,
         .list => |items| blk: {
             for (items) |item| {
@@ -2702,6 +2710,35 @@ fn builtinEql(allocator: std.mem.Allocator, args: []const Value) anyerror!Value 
     }
 
     return .{ .boolean = true };
+}
+
+fn builtinAtom(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len > 1) return errors.failExpectedArity("atom", 0, 1, args.len);
+    const initial: Value = if (args.len == 0) .nil else args[0];
+
+    const atom = try Atom.create(allocator, initial);
+    return .{ .atom = atom };
+}
+
+fn builtinDeref(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("deref", 1, 1, args.len);
+
+    const atom = switch (args[0]) {
+        .atom => |ptr| ptr,
+        else => return error.ExpectedAtom,
+    };
+    return atom.derefClone(allocator);
+}
+
+fn builtinResetBang(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 2) return errors.failExpectedArity("reset!", 2, 2, args.len);
+
+    const atom = switch (args[0]) {
+        .atom => |ptr| ptr,
+        else => return error.ExpectedAtom,
+    };
+    try atom.reset(args[1]);
+    return args[1].clone(allocator);
 }
 
 fn cloneValuesAlloc(allocator: std.mem.Allocator, values: []const Value) std.mem.Allocator.Error![]Value {
@@ -3527,7 +3564,7 @@ fn jsonWriteValue(allocator: std.mem.Allocator, jws: *std.json.Stringify, value:
 
             try jws.endObject();
         },
-        .set, .builtin, .lambda, .macro => return error.JsonUnsupportedType,
+        .set, .builtin, .lambda, .macro, .atom => return error.JsonUnsupportedType,
     }
 }
 
@@ -8629,6 +8666,34 @@ test "collection builtins: reduce" {
     try std.testing.expectError(error.NotCallable, evalOne(allocator, env, "(reduce 1 [1 2])"));
     try std.testing.expectError(error.ExpectedSequence, evalOne(allocator, env, "(reduce + {:a 1})"));
     try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reduce +)"));
+}
+
+test "core builtins: atom/deref/reset!" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(deref (atom 1))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [a (atom 0)] (reset! a 2) (deref a))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 2), out.integer);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(deref (atom))");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .nil);
+    }
+
+    try std.testing.expectError(error.ExpectedAtom, evalOne(allocator, env, "(deref 1)"));
+    try std.testing.expectError(error.ExpectedAtom, evalOne(allocator, env, "(reset! 1 2)"));
+    try std.testing.expectError(error.ExpectedArity, evalOne(allocator, env, "(reset! (atom 0))"));
 }
 
 test "core builtins: apply" {

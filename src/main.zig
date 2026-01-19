@@ -4420,6 +4420,9 @@ fn staticHoverMarkdownForSymbol(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "*")) return "`*` — multiply numbers.";
     if (std.mem.eql(u8, name, "/")) return "`/` — divide numbers.";
     if (std.mem.eql(u8, name, "=")) return "`=` — structural equality.";
+    if (std.mem.eql(u8, name, "atom")) return "`atom` — create a mutable reference.\n\nExamples: `(def! a (atom 0))` `(deref a)`";
+    if (std.mem.eql(u8, name, "deref")) return "`deref` — read the current value of an atom.\n\nExample: `(deref a)`";
+    if (std.mem.eql(u8, name, "reset!")) return "`reset!` — set an atom to a new value; returns the new value.\n\nExample: `(reset! a 1)`";
     if (std.mem.eql(u8, name, "inc")) return "`inc` — add 1.\n\nExample: `(inc 41)`";
     if (std.mem.eql(u8, name, "dec")) return "`dec` — subtract 1.\n\nExample: `(dec 2)`";
     if (std.mem.eql(u8, name, "not")) return "`not` — logical negation (based on truthiness).\n\nExample: `(not nil)`";
@@ -4571,7 +4574,7 @@ fn findTokenAtCursorInValue(
             }
             return null;
         },
-        .nil, .boolean, .integer, .float, .string, .builtin, .lambda, .macro => return null,
+        .nil, .boolean, .integer, .float, .string, .builtin, .lambda, .macro, .atom => return null,
     }
 }
 
@@ -4845,6 +4848,9 @@ const lsp_semantic_operator_builtins = [_][]const u8{
 };
 
 const lsp_semantic_function_builtins = [_][]const u8{
+    "atom",
+    "deref",
+    "reset!",
     "count",
     "first",
     "rest",
@@ -5298,7 +5304,7 @@ fn findExecCallForCommandToken(value: zsh_lisp.lisp.Value, cmd_token: []const u8
             }
             return null;
         },
-        .nil, .boolean, .integer, .float, .string, .symbol, .keyword, .builtin, .lambda, .macro => return null,
+        .nil, .boolean, .integer, .float, .string, .symbol, .keyword, .builtin, .lambda, .macro, .atom => return null,
     }
 }
 
@@ -5556,7 +5562,7 @@ fn collectSymbolTokens(
             }
         },
         .set => |items| for (items) |item| try collectSymbolTokens(out, source_map, item),
-        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .atom => {},
     }
 }
 
@@ -5740,6 +5746,9 @@ fn addStaticCompletionCandidates(
         "*",
         "/",
         "=",
+        "atom",
+        "deref",
+        "reset!",
         "inc",
         "dec",
         "not",
@@ -5846,7 +5855,7 @@ fn collectCompletionCandidatesFromValue(
     value: zsh_lisp.lisp.Value,
 ) std.mem.Allocator.Error!void {
     switch (value) {
-        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .symbol => {},
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .atom, .symbol => {},
         .list => |items| try collectCompletionCandidatesFromList(allocator, candidates, owned_names, current_ns, items),
         .vector => |items| for (items) |item| try collectCompletionCandidatesFromValue(allocator, candidates, owned_names, current_ns, item),
         .map => |entries| for (entries) |entry| {
@@ -6101,7 +6110,7 @@ fn findDefinitionInValue(
     realized: usize,
 ) std.mem.Allocator.Error!?zsh_lisp.lisp.Span {
     switch (value) {
-        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => return null,
+        .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .atom => return null,
         .symbol => |name| {
             const span = spanForSlice(source_map, name) orelse return null;
             if (!cursorInSpan(cursor, span)) return null;
@@ -6466,7 +6475,7 @@ fn ifCondTruthiness(value: zsh_lisp.lisp.Value) ?bool {
             if (!std.mem.eql(u8, head, "quote")) return null;
             return !isFalseyValue(items[1]);
         },
-        .builtin, .lambda, .macro => true,
+        .builtin, .lambda, .macro, .atom => true,
     };
 }
 

@@ -164,6 +164,60 @@ pub const Lambda = struct {
     }
 };
 
+pub const Atom = struct {
+    allocator: std.mem.Allocator,
+    ref_count: usize = 1,
+    mutex: std.Thread.Mutex = .{},
+    value: Value,
+
+    pub fn create(allocator: std.mem.Allocator, initial: Value) !*Atom {
+        const atom = try allocator.create(Atom);
+        errdefer allocator.destroy(atom);
+
+        var value = try initial.clone(allocator);
+        errdefer value.deinit(allocator);
+
+        atom.* = .{
+            .allocator = allocator,
+            .ref_count = 1,
+            .mutex = .{},
+            .value = value,
+        };
+        return atom;
+    }
+
+    pub fn retain(self: *Atom) void {
+        self.ref_count += 1;
+    }
+
+    pub fn release(self: *Atom) void {
+        std.debug.assert(self.ref_count > 0);
+        self.ref_count -= 1;
+        if (self.ref_count > 0) return;
+
+        const allocator = self.allocator;
+        self.value.deinit(allocator);
+        allocator.destroy(self);
+    }
+
+    pub fn derefClone(self: *Atom, allocator: std.mem.Allocator) Value.CloneError!Value {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.value.clone(allocator);
+    }
+
+    pub fn reset(self: *Atom, new_value: Value) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var owned = try new_value.clone(self.allocator);
+        errdefer owned.deinit(self.allocator);
+
+        self.value.deinit(self.allocator);
+        self.value = owned;
+    }
+};
+
 pub const Value = union(enum) {
     pub const BuiltinFn = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
     pub const CloneError = std.mem.Allocator.Error;
@@ -182,6 +236,7 @@ pub const Value = union(enum) {
     builtin: BuiltinFn,
     lambda: *Lambda,
     macro: *Lambda,
+    atom: *Atom,
 
     pub fn deinit(self: *Value, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -200,6 +255,7 @@ pub const Value = union(enum) {
             },
             .lambda => |ptr| ptr.release(),
             .macro => |ptr| ptr.release(),
+            .atom => |ptr| ptr.release(),
         }
         self.* = .nil;
     }
@@ -238,6 +294,10 @@ pub const Value = union(enum) {
                 ptr.retain();
                 break :blk .{ .macro = ptr };
             },
+            .atom => |ptr| blk: {
+                ptr.retain();
+                break :blk .{ .atom = ptr };
+            },
         };
     }
 
@@ -258,6 +318,7 @@ pub const Value = union(enum) {
             .builtin => |av| av == b.builtin,
             .lambda => |av| av == b.lambda,
             .macro => |av| av == b.macro,
+            .atom => |av| av == b.atom,
         };
     }
 };

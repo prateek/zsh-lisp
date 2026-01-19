@@ -506,7 +506,7 @@ const Checker = struct {
 
     fn checkValue(self: *Checker, scope: *Scope, value: Value, realized: usize) CheckError!void {
         switch (value) {
-            .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro => {},
+            .nil, .boolean, .integer, .float, .string, .keyword, .builtin, .lambda, .macro, .atom => {},
             .symbol => |name| {
                 if (self.markUsedOrPromised(scope, name, realized)) return;
 
@@ -1080,7 +1080,7 @@ fn ifCondTruthiness(value: Value) ?bool {
             if (!std.mem.eql(u8, head, "quote")) return null;
             return !isFalseyValue(items[1]);
         },
-        .builtin, .lambda, .macro => true,
+        .builtin, .lambda, .macro, .atom => true,
     };
 }
 
@@ -1166,6 +1166,9 @@ const Scope = struct {
             "*",
             "/",
             "=",
+            "atom",
+            "deref",
+            "reset!",
             "inc",
             "dec",
             "not",

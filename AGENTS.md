@@ -49,6 +49,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - When adding a new special form: also update the compiled-eval path (`compileListKind` / `evalCompiledList`) in `src/lisp/eval.zig` (lambda bodies run through cached compiled IR).
 - When adding a new special form: also update LSP completion/hover lists in `src/main.zig` (`addStaticCompletionCandidates`, `staticHoverMarkdownForSymbol`) so editors can discover it.
 - When adding a new core builtin: update `initCoreEnv` (`src/lisp/eval.zig`), checker core symbols (`src/lisp/check.zig` `Scope.defineCore`), and LSP completion/hover lists in `src/main.zig`.
+- When adding a new `Value` union tag: update `Value.clone`/`deinit`/`eql` (`src/lisp/value.zig`) and fix all exhaustive `switch`es that pattern-match on `Value` (Zig 0.15 errors) across `src/lisp/*` and LSP helpers in `src/main.zig`.
 - When adding a host-IO-only builtin (behind `supports_host_io`): prefer sizing `initCoreEnv` capacity via `core_builtins_host.len` (avoid manual count drift).
 - LSP semantic tokens highlighting is driven by `lsp_semantic_*_builtins` in `src/main.zig` (add new builtins there if you want them colored correctly).
 - Core prelude lives in `src/assets/prelude.zl` (embedded + loaded in `initCoreEnv`); exported helpers are surfaced via `resolvePreludeSymbol` (avoid unqualified bindings that would shadow ns-qualified macros).

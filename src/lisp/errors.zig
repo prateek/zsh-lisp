@@ -778,6 +778,7 @@ fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !vo
         error.ExpectedNumber => try writer.print("{s}Error: Expected number\n", .{prefix}),
         error.ExpectedSignal => try writer.print("{s}Error: Expected signal (integer or keyword)\n", .{prefix}),
         error.ExpectedLambda => try writer.print("{s}Error: Expected function\n", .{prefix}),
+        error.ExpectedAtom => try writer.print("{s}Error: Expected atom\n", .{prefix}),
         error.ExpectedEvenBindings => try writer.print("{s}Error: Expected even number of binding forms\n", .{prefix}),
         error.ExpectedEvenKeyValues => try writer.print("{s}Error: Expected even number of key/value forms\n", .{prefix}),
         error.InvalidNsDirective => try writer.print("{s}Error: Invalid `ns` directive (expected `(require ...)` or `(load ...)`)\n", .{prefix}),

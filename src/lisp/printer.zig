@@ -25,6 +25,7 @@ pub fn writeValue(writer: anytype, value: Value) anyerror!void {
         .builtin => try writer.writeAll("#<builtin>"),
         .lambda => try writer.writeAll("#<fn>"),
         .macro => try writer.writeAll("#<macro>"),
+        .atom => try writer.writeAll("#<atom>"),
     }
 }
 
@@ -161,6 +162,17 @@ test "printer formats core values" {
         const printed = try valueToStringAlloc(allocator, set);
         defer allocator.free(printed);
         try std.testing.expectEqualStrings("#{1 2}", printed);
+    }
+
+    {
+        const Atom = @import("value.zig").Atom;
+        const atom = try Atom.create(allocator, .{ .integer = 1 });
+        var atom_value = Value{ .atom = atom };
+        defer atom_value.deinit(allocator);
+
+        const printed = try valueToStringAlloc(allocator, atom_value);
+        defer allocator.free(printed);
+        try std.testing.expectEqualStrings("#<atom>", printed);
     }
 }
 
