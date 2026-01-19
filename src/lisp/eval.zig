@@ -274,6 +274,7 @@ pub fn initCoreEnv(allocator: std.mem.Allocator) !*Env {
         .{ .name = "slurp", .func = builtinSlurp },
         .{ .name = "spit", .func = builtinSpit },
         .{ .name = "path/exists?", .func = builtinPathExists },
+        .{ .name = "path/expand-user", .func = builtinPathExpandUser },
         .{ .name = "time/now-ms", .func = builtinTimeNowMs },
         .{ .name = "time/sleep-ms", .func = builtinTimeSleepMs },
         .{ .name = "env/get", .func = builtinEnvGet },
@@ -3976,6 +3977,85 @@ fn builtinPathExists(allocator: std.mem.Allocator, args: []const Value) anyerror
     };
 
     return .{ .boolean = true };
+}
+
+fn execEnvVarOwnedAllocMaybe(allocator: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+    const env_name_ctx = std.process.EnvMap.EnvNameHashContext{};
+    var ctx = active_exec_context;
+    while (ctx) |node| : (ctx = node.prev) {
+        const entries = node.env_entries orelse continue;
+
+        for (entries) |entry| {
+            const env_key = try envKeySlice(entry.key);
+            if (builtin_mod.os.tag == .windows and !std.unicode.wtf8ValidateSlice(env_key)) return error.InvalidWtf8;
+            if (!env_name_ctx.eql(env_key, key)) continue;
+            return switch (entry.value) {
+                .string => |s| try allocator.dupe(u8, s),
+                .nil => null,
+                else => return error.ExpectedString,
+            };
+        }
+    }
+
+    return std.process.getEnvVarOwned(allocator, key) catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+}
+
+fn homeDirOwnedAlloc(allocator: std.mem.Allocator) anyerror![]u8 {
+    if (try execEnvVarOwnedAllocMaybe(allocator, "HOME")) |home| {
+        if (home.len != 0) return home;
+        allocator.free(home);
+    }
+    if (try execEnvVarOwnedAllocMaybe(allocator, "USERPROFILE")) |profile| {
+        if (profile.len != 0) return profile;
+        allocator.free(profile);
+    }
+
+    if (builtin_mod.os.tag == .windows) {
+        const drive = try execEnvVarOwnedAllocMaybe(allocator, "HOMEDRIVE");
+        defer if (drive) |buf| allocator.free(buf);
+
+        const path = try execEnvVarOwnedAllocMaybe(allocator, "HOMEPATH");
+        defer if (path) |buf| allocator.free(buf);
+
+        if (drive) |drive_part| {
+            if (drive_part.len != 0) {
+                if (path) |path_part| {
+                    if (path_part.len != 0) {
+                        const needs_sep = !pathIsSep(drive_part[drive_part.len - 1]) and !pathIsSep(path_part[0]);
+                        if (needs_sep) return try std.mem.concat(allocator, u8, &.{ drive_part, std.fs.path.sep_str, path_part });
+                        return try std.mem.concat(allocator, u8, &.{ drive_part, path_part });
+                    }
+                }
+            }
+        }
+    }
+
+    return error.HomeNotFound;
+}
+
+fn builtinPathExpandUser(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+    if (args.len != 1) return errors.failExpectedArity("path/expand-user", 1, 1, args.len);
+
+    const path = switch (args[0]) {
+        .string => |s| s,
+        else => return error.ExpectedString,
+    };
+
+    if (path.len == 0 or path[0] != '~') return .{ .string = try allocator.dupe(u8, path) };
+
+    if (path.len == 1) return .{ .string = try homeDirOwnedAlloc(allocator) };
+
+    if (path[1] != '/' and path[1] != '\\') return error.TildeUserUnsupported;
+
+    const suffix = std.mem.trimLeft(u8, path[2..], "/\\");
+    const home = try homeDirOwnedAlloc(allocator);
+    if (suffix.len == 0) return .{ .string = home };
+    defer allocator.free(home);
+
+    return .{ .string = try std.fs.path.join(allocator, &.{ home, suffix }) };
 }
 
 fn pathIsSep(ch: u8) bool {
@@ -9268,6 +9348,54 @@ test "path/exists? checks filesystem existence and respects with-exec :cwd" {
         try std.testing.expect(std.meta.activeTag(out) == .boolean);
         try std.testing.expect(out.boolean);
     }
+}
+
+test "path/expand-user expands ~ and respects with-exec :env" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    {
+        var out = try evalOne(allocator, env, "(path/expand-user \"foo\")");
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings("foo", out.string);
+    }
+
+    {
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-exec {:env {\"HOME\" \"home\"}} (path/expand-user \"~\"))",
+        );
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings("home", out.string);
+    }
+
+    {
+        const expected = try std.fs.path.join(allocator, &.{ "home", "a" });
+        defer allocator.free(expected);
+
+        var out = try evalOne(
+            allocator,
+            env,
+            "(with-exec {:env {\"HOME\" \"home\"}} (path/expand-user \"~/a\"))",
+        );
+        defer out.deinit(allocator);
+        try std.testing.expect(std.meta.activeTag(out) == .string);
+        try std.testing.expectEqualStrings(expected, out.string);
+    }
+
+    try std.testing.expectError(error.TildeUserUnsupported, evalOne(allocator, env, "(path/expand-user \"~root\")"));
+    try std.testing.expectError(
+        error.HomeNotFound,
+        evalOne(
+            allocator,
+            env,
+            "(with-exec {:env {\"HOME\" nil \"USERPROFILE\" nil \"HOMEDRIVE\" nil \"HOMEPATH\" nil}} (path/expand-user \"~\"))",
+        ),
+    );
 }
 
 test "time builtins: now-ms and sleep-ms" {

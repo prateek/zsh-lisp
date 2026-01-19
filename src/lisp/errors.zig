@@ -785,6 +785,8 @@ fn writeErrorMessage(writer: anytype, prefix: []const u8, err_any: anyerror) !vo
         error.MacroExpansionLimit => try writer.print("{s}Error: Macro expansion limit exceeded\n", .{prefix}),
         error.IndexOutOfBounds => try writer.print("{s}Error: Index out of bounds\n", .{prefix}),
         error.DurationTooLarge => try writer.print("{s}Error: Duration too large\n", .{prefix}),
+        error.HomeNotFound => try writer.print("{s}Error: Could not determine home directory (set HOME, or USERPROFILE/HOMEDRIVE+HOMEPATH on Windows)\n", .{prefix}),
+        error.TildeUserUnsupported => try writer.print("{s}Error: Unsupported ~user path (only ~ and ~/... are supported)\n", .{prefix}),
         error.InvalidPid => try writer.print("{s}Error: Invalid pid\n", .{prefix}),
         error.InvalidSignal => try writer.print("{s}Error: Invalid signal\n", .{prefix}),
         error.UnknownSignal => try writer.print("{s}Error: Unknown signal\n", .{prefix}),

@@ -162,3 +162,4 @@
 2026-01-19 15:32 Extend `wait` to support no-arg form (wait for all detached exec pids) + tests
 2026-01-19 15:55 Compile `with-exec` / `with-exec-stub` / `with-pipe-stub` (cacheable `.zlpc` compiled forms; avoids interpreter fallback + per-form recompilation)
 2026-01-19 16:14 Add compiler-front-end fuzz test (compile parsed random bytes) + tests
+2026-01-19 16:39 Add core builtin `path/expand-user` (expand leading `~` using HOME/USERPROFILE; respects `with-exec :env`) + check/LSP wiring + tests
