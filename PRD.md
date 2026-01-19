@@ -1,6 +1,6 @@
 # PRD: zsh-lisp (working name)
 
-Status: Draft  
+Status: Draft (all listed requirements prototyped)  
 Last updated: 2026-01-19  
 
 ## 1) Summary
