@@ -449,7 +449,7 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
         });
         defer _ = errors.setSourceContext(prev_ctx);
 
-        var out = try evalForms(allocator, root, cached.forms);
+        var out = try evalFormsCompiled(allocator, root, cached.forms);
         errdefer out.deinit(allocator);
 
         try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
@@ -498,7 +498,7 @@ fn evalLoad(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyer
         }
     }
 
-    var out = try evalForms(allocator, root, forms);
+    var out = try evalFormsCompiled(allocator, root, forms);
     errdefer out.deinit(allocator);
 
     try restoreNamespaceAfterLoad(allocator, root, had_prev_ns, &prev_ns);
@@ -596,7 +596,7 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         });
         defer _ = errors.setSourceContext(prev_ctx);
 
-        var out = try evalForms(allocator, root, cached.forms);
+        var out = try evalFormsCompiled(allocator, root, cached.forms);
         defer out.deinit(allocator);
 
         did_update_require_set = false;
@@ -654,7 +654,7 @@ fn evalRequire(allocator: std.mem.Allocator, env: *Env, items: []const Value) an
         }
     }
 
-    var out = try evalForms(allocator, root, forms);
+    var out = try evalFormsCompiled(allocator, root, forms);
     defer out.deinit(allocator);
 
     did_update_require_set = false;

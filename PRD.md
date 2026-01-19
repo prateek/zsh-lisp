@@ -230,6 +230,7 @@ Must:
 - A clear, incremental compilation story (bytecode or IR with caching).
 - Status (prototype, 2026-01-18): Compile `fn*`/`deftest` bodies into a cached in-memory IR (with compiled execution for common special forms and calls; falls back to the interpreter for the rest).
 - Fast startup for scripts (compile cache + prelude snapshots).
+- Status (prototype, 2026-01-19): Evaluate `load`/`require` file forms via the compiled evaluator (`evalFormsCompiled`) for faster module loading (especially parse-cache hits).
 - Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec` and `with-exec-stub` also evaluate their bodies via the compiled evaluator.
 - Status (prototype, 2026-01-19): Speed up warm `run`/`load`/`require` parse-cache hits by decoding cached tokens without per-token allocations/copies (borrow slices from the cache file bytes under an arena allocator).
 - Status (prototype, 2026-01-18): `zsh-lisp run` evaluates scripts using an arena allocator (including parse-cache hits) to reduce allocation/cleanup overhead.

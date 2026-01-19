@@ -134,3 +134,4 @@
 2026-01-19 02:14 Shell mode: persist exported env across shell commandlines (capture `env`, apply `:env` deltas; `nil` unsets) + tests
 2026-01-19 02:33 Speed up script evaluation by using the compiled evaluator for top-level forms (and `with-exec`/`with-exec-stub` bodies)
 2026-01-19 03:06 Add `zsh-lisp playground` (local web UI for evaluating forms in a persistent session) + tests
+2026-01-19 03:40 Use compiled evaluator for load/require file evaluation (faster module loads on parse-cache hits)
