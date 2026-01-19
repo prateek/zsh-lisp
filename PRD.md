@@ -203,6 +203,7 @@ Must:
 
 Should:
 - Minimal config surface, with “house style” defaults.
+  - Status (prototype, 2026-01-19): `zsh-lisp fmt` reads `.zsh-lisp/config.zl` (auto-discovered by walking up parent dirs) to default `{:fmt {:drop-comments true}}` for comment-dropping formatting; disable with `--no-config`.
 
 ### 8.5 Linting / static analysis (“ShellCheck for zsh-lisp”)
 

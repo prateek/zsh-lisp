@@ -12,7 +12,7 @@ const help =
     \\  zsh-lisp exec [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmd> [args...]
     \\  zsh-lisp exec --shell [--shell-backend <zsh|bash>] [--shell-bin <path>] [--shell-rc] [--cwd <dir>] [--env <KEY=VALUE>]... [--max-output-bytes <n>] [--stdin <text> | --stdin-b64 <b64> | --stdin-file <path>] -- <cmdline> [args...]
     \\  zsh-lisp check [--ci | --dev] <file>
-    \\  zsh-lisp fmt [--drop-comments] [--check | --write] [<file>]
+    \\  zsh-lisp fmt [--drop-comments] [--no-config] [--check | --write] [<file>]
     \\  zsh-lisp run [--trace] [--trace-file <path>] <file> [-- <args...>]
     \\  zsh-lisp test <file> [--filter <substring>] [--update-snapshots] [--json | --junit]
     \\  zsh-lisp koans [<dir>]
@@ -53,7 +53,8 @@ const help =
     \\  - `fmt` prints formatted source to stdout (or use `--check` / `--write`).
     \\  - `fmt --check` exits with non-zero status when formatting would change.
     \\  - `fmt --write` formats files in place.
-    \\  - Note: `fmt` refuses to format sources containing `;` comments unless `--drop-comments` is set (drops comments).
+    \\  - Note: `fmt` refuses to format sources containing `;` comments unless `--drop-comments` is set (drops comments),
+    \\    or `.zsh-lisp/config.zl` enables `{:fmt {:drop-comments true}}` (use `--no-config` to ignore).
     \\  - `cache` shows cache locations and can clear `.zsh-lisp/cache` (parse cache) and `.zsh-lisp/deps` (installed deps).
     \\  - `deps` reads `deps.zl`, installs deps into `.zsh-lisp/deps/`, and writes `deps.lock.zl`.
     \\  - `init` creates a small project scaffold: `README.md`, `main.zl`, `tests/basic.zl`, `.gitignore`, `.github/workflows/ci.yml`.
@@ -427,10 +428,125 @@ const FmtMode = enum {
     write,
 };
 
+fn writeFmtConfigError(stderr: *std.io.Writer, path: []const u8, message: []const u8) void {
+    stderr.print("Error: invalid fmt config at {s}: {s}\n", .{ path, message }) catch {};
+    stderr.flush() catch {};
+}
+
+fn resolveFmtDropCommentsFromConfig(allocator: std.mem.Allocator, fmt_path: ?[]const u8, stderr: *std.io.Writer) ?bool {
+    const config_bytes_limit = 1024 * 1024;
+
+    const start_dir_owned = blk: {
+        if (fmt_path) |p| {
+            const abs_file = std.fs.cwd().realpathAlloc(allocator, p) catch |err| {
+                writeReplError(stderr, err);
+                return null;
+            };
+            defer allocator.free(abs_file);
+
+            const dir_slice = std.fs.path.dirname(abs_file) orelse abs_file;
+            break :blk allocator.dupe(u8, dir_slice) catch |err| {
+                writeReplError(stderr, err);
+                return null;
+            };
+        }
+
+        break :blk std.fs.cwd().realpathAlloc(allocator, ".") catch |err| {
+            writeReplError(stderr, err);
+            return null;
+        };
+    };
+    defer allocator.free(start_dir_owned);
+
+    var current_dir: []const u8 = start_dir_owned;
+    while (true) {
+        const candidate = std.fs.path.join(allocator, &.{ current_dir, ".zsh-lisp", "config.zl" }) catch |err| {
+            writeReplError(stderr, err);
+            return null;
+        };
+        defer allocator.free(candidate);
+
+        const file_opt = std.fs.openFileAbsolute(candidate, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => {
+                writeReplError(stderr, err);
+                return null;
+            },
+        };
+        if (file_opt) |file_const| {
+            var file = file_const;
+            defer file.close();
+
+            const source = file.readToEndAlloc(allocator, config_bytes_limit) catch |err| {
+                writeReplError(stderr, err);
+                return null;
+            };
+            defer allocator.free(source);
+
+            const parts = shebang.splitShebang(source);
+            const base_offset: usize = if (parts.line) |line| line.len else 0;
+
+            const prev_ctx = zsh_lisp.lisp.setErrorSourceContext(.{
+                .source_path = candidate,
+                .source = source,
+                .base_offset = base_offset,
+                .source_map = null,
+            });
+            defer _ = zsh_lisp.lisp.setErrorSourceContext(prev_ctx);
+
+            const config_value_opt = zsh_lisp.lisp.readOne(allocator, parts.rest) catch |err| switch (err) {
+                error.EmptyInput => blk: {
+                    zsh_lisp.lisp.clearReaderErrorContext();
+                    break :blk null;
+                },
+                else => {
+                    writeReplError(stderr, err);
+                    return null;
+                },
+            };
+
+            if (config_value_opt) |config_value_const| {
+                var config_value = config_value_const;
+                defer config_value.deinit(allocator);
+
+                if (std.meta.activeTag(config_value) != .map) {
+                    writeFmtConfigError(stderr, candidate, "expected a map like {{:fmt {{:drop-comments true}}}}.");
+                    return null;
+                }
+
+                if (mapKeywordValue(config_value, "fmt")) |fmt_cfg| {
+                    if (std.meta.activeTag(fmt_cfg) != .map) {
+                        writeFmtConfigError(stderr, candidate, ":fmt must be a map.");
+                        return null;
+                    }
+
+                    if (mapKeywordValue(fmt_cfg, "drop-comments")) |drop_value| {
+                        return switch (drop_value) {
+                            .boolean => |b| b,
+                            else => {
+                                writeFmtConfigError(stderr, candidate, ":fmt/:drop-comments must be true or false.");
+                                return null;
+                            },
+                        };
+                    }
+                }
+            }
+        }
+
+        const parent = std.fs.path.dirname(current_dir) orelse break;
+        if (std.mem.eql(u8, parent, current_dir)) break;
+        current_dir = parent;
+    }
+
+    return false;
+}
+
 fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *std.io.Writer, stderr: *std.io.Writer) u8 {
     const max_bytes = 16 * 1024 * 1024;
 
     var drop_comments = false;
+    var drop_comments_explicit = false;
+    var use_config = true;
     var mode: FmtMode = .print;
     var path: ?[]const u8 = null;
 
@@ -445,6 +561,12 @@ fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *s
 
         if (std.mem.eql(u8, arg, "--drop-comments")) {
             drop_comments = true;
+            drop_comments_explicit = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-config")) {
+            use_config = false;
             i += 1;
             continue;
         }
@@ -481,6 +603,11 @@ fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *s
     if (i != args_z.len) return usageError();
 
     if (mode == .write and path == null) return usageError();
+
+    if (use_config and !drop_comments_explicit) {
+        const config_drop = resolveFmtDropCommentsFromConfig(allocator, path, stderr) orelse return 1;
+        if (config_drop) drop_comments = true;
+    }
 
     const source = if (path) |p|
         std.fs.cwd().readFileAlloc(allocator, p, max_bytes) catch |err| {
@@ -8822,6 +8949,107 @@ test "fmt --write formats a file in place" {
     const updated = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
     defer allocator.free(updated);
     try std.testing.expectEqualStrings("(+ 1 2)\n", updated);
+}
+
+test "fmt reads .zsh-lisp/config.zl to default drop-comments" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath(".zsh-lisp");
+    try tmp.dir.writeFile(.{ .sub_path = ".zsh-lisp/config.zl", .data = "{:fmt {:drop-comments true}}\n" });
+
+    try tmp.dir.makePath("sub");
+    try tmp.dir.writeFile(.{ .sub_path = "sub/main.zl", .data = "(+ 1 2) ; keep this\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "sub/main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("(+ 1 2)\n", stdout_alloc.written());
+    try std.testing.expectEqualStrings("", stderr_alloc.written());
+}
+
+test "fmt --no-config ignores .zsh-lisp/config.zl" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath(".zsh-lisp");
+    try tmp.dir.writeFile(.{ .sub_path = ".zsh-lisp/config.zl", .data = "{:fmt {:drop-comments true}}\n" });
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "(+ 1 2) ; keep this\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const no_config_z = try allocator.dupeZ(u8, "--no-config");
+    defer allocator.free(no_config_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, no_config_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqualStrings("", stdout_alloc.written());
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "refusing to format") != null);
+}
+
+test "fmt ignores empty .zsh-lisp/config.zl" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath(".zsh-lisp");
+    try tmp.dir.writeFile(.{ .sub_path = ".zsh-lisp/config.zl", .data = "" });
+
+    try tmp.dir.writeFile(.{ .sub_path = "main.zl", .data = "(+ 1 2)\n" });
+    const path = try tmp.dir.realpathAlloc(allocator, "main.zl");
+    defer allocator.free(path);
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "fmt");
+    defer allocator.free(arg1_z);
+    const check_z = try allocator.dupeZ(u8, "--check");
+    defer allocator.free(check_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const args_z = [_][:0]u8{ arg0_z, arg1_z, check_z, path_z };
+    const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("", stdout_alloc.written());
+    try std.testing.expectEqualStrings("", stderr_alloc.written());
 }
 
 test "check rule packs control warnings-as-errors" {
