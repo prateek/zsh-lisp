@@ -96,6 +96,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Zig tests: use `std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 })` to assert a code path does zero allocations (parse/setup with a separate allocator).
 - Zig 0.15 `std.fmt`: `fmtSliceHexLower` doesn’t exist; use `std.fmt.bytesToHex(<bytes>, .lower)` for hex encoding.
 - Zig format strings: escape literal `{`/`}` in `std.fmt.allocPrint` with `{{`/`}}` (easy to hit when embedding Lisp maps like `{:stdio :capture}` in test strings).
+- Zig 0.15: `std.fmt.format` expects a writer that supports `adaptToNewApi`; when wrapping a writer type, prefer delegating `.print(...)` to the inner writer (or implement `adaptToNewApi`) to avoid build errors.
 - Zig JSON: `std.json.Stringify.value(...)` expects a `*std.Io.Writer`; for test capture use `var out = std.io.Writer.Allocating.init(allocator); defer out.deinit();` then pass `&out.writer` and assert on `out.written()`.
 - Zig `std.io.Writer.Allocating` has no `.reset()`; to clear captured output, `deinit()` and re-`init(allocator)` (or create a new instance).
 - Zig JSON: `std.json.ParseOptions.duplicate_field_behavior` defaults to `."error"`; use `.use_last` for “last-wins” parsing when desired.

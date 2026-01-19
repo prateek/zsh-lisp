@@ -3734,30 +3734,53 @@ fn builtinStringSplit(allocator: std.mem.Allocator, args: []const Value) anyerro
     return .{ .vector = try out.toOwnedSlice() };
 }
 
-fn shellQuoteWrite(writer: anytype, raw: []const u8) anyerror!void {
-    try writer.writeByte('\'');
-    for (raw) |ch| {
-        if (ch == '\'') {
-            try writer.writeAll("'\"'\"'");
-        } else {
-            try writer.writeByte(ch);
+fn ShellSingleQuoteEscapingWriter(comptime InnerWriter: type) type {
+    return struct {
+        inner: InnerWriter,
+
+        pub fn writeAll(self: *@This(), bytes: []const u8) anyerror!void {
+            for (bytes) |ch| try self.writeByte(ch);
         }
+
+        pub fn writeByte(self: *@This(), ch: u8) anyerror!void {
+            if (ch == '\'') {
+                try self.inner.writeAll("'\"'\"'");
+            } else {
+                try self.inner.writeByte(ch);
+            }
+        }
+
+        pub fn print(self: *@This(), comptime fmt: []const u8, args: anytype) anyerror!void {
+            try self.inner.print(fmt, args);
+        }
+    };
+}
+
+fn shellQuoteWrite(writer: anytype, raw: []const u8) anyerror!void {
+    var escaping_writer = ShellSingleQuoteEscapingWriter(@TypeOf(writer)){ .inner = writer };
+    try escaping_writer.inner.writeByte('\'');
+    try escaping_writer.writeAll(raw);
+    try escaping_writer.inner.writeByte('\'');
+}
+
+fn shellQuoteWriteValue(writer: anytype, value: Value) anyerror!void {
+    var escaping_writer = ShellSingleQuoteEscapingWriter(@TypeOf(writer)){ .inner = writer };
+    try escaping_writer.inner.writeByte('\'');
+    switch (value) {
+        .nil => {},
+        .string => |bytes| try escaping_writer.writeAll(bytes),
+        else => try printer.writeValue(&escaping_writer, value),
     }
-    try writer.writeByte('\'');
+    try escaping_writer.inner.writeByte('\'');
 }
 
 fn builtinShellQuote(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     if (args.len != 1) return errors.failExpectedArity("shell/quote", 1, 1, args.len);
 
-    const raw = switch (args[0]) {
-        .string => |s| s,
-        else => return error.ExpectedString,
-    };
-
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
 
-    try shellQuoteWrite(out.writer(), raw);
+    try shellQuoteWriteValue(out.writer(), args[0]);
 
     return .{ .string = try out.toOwnedSlice() };
 }
@@ -3789,11 +3812,7 @@ fn builtinShellTemplate(allocator: std.mem.Allocator, args: []const Value) anyer
             if (next != '}') return error.InvalidShellTemplate;
 
             if (arg_index >= args.len) return error.ShellTemplateArityMismatch;
-            const raw = switch (args[arg_index]) {
-                .string => |s| s,
-                else => return error.ExpectedString,
-            };
-            try shellQuoteWrite(writer, raw);
+            try shellQuoteWriteValue(writer, args[arg_index]);
             arg_index += 1;
             i += 2;
             continue;
@@ -8775,6 +8794,12 @@ test "shell/quote returns a single shell token" {
     }
 
     {
+        var out = try evalOne(allocator, env, "(shell/quote nil)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("''", out.string);
+    }
+
+    {
         var out = try evalOne(allocator, env, "(shell/quote \"hello world\")");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("'hello world'", out.string);
@@ -8784,6 +8809,18 @@ test "shell/quote returns a single shell token" {
         var out = try evalOne(allocator, env, "(shell/quote \"a'b\")");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("'a'\"'\"'b'", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/quote 123)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("'123'", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/quote :k)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("':k'", out.string);
     }
 }
 
@@ -8796,6 +8833,12 @@ test "shell/template builds a shell commandline from a template and args" {
         var out = try evalOne(allocator, env, "(shell/template \"echo {}\" \"hi\")");
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("echo 'hi'", out.string);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(shell/template \"echo {} {}\" 1 :k)");
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("echo '1' ':k'", out.string);
     }
 
     {

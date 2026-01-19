@@ -179,7 +179,7 @@ Should:
   - Status (prototype, 2026-01-19): `exec` supports `{:detach true :stdio :inherit|:ignore}` to spawn a background process (returns `{:pid ... :duration-ms ...}`) and reaps it on exit to avoid zombies.
   - Status (prototype, 2026-01-19): Add `wait` to block until detached processes exit: `(wait)` waits for all detached pids and returns a vector of results; `(wait <pid>)` returns `{:pid ... :exit ... :signal ...}`, and `(wait <pid>...)` / `(wait [<pid>...])` return a vector of those maps.
 - A “shell AST” abstraction so the same program can target zsh first, then bash where possible (fish later).
-  - Status (prototype, 2026-01-19): Add core builtins `shell/quote` and `shell/template` to safely build shell commandlines from template strings (POSIX single-quote style; compatible with zsh and bash).
+  - Status (prototype, 2026-01-19): Add core builtins `shell/quote` and `shell/template` to safely build shell commandlines from template strings (POSIX single-quote style; compatible with zsh and bash). `shell/quote` and `shell/template` stringify non-string args like `str` before quoting.
 
 ### 8.3 Testing (world-class, from day 1)
 

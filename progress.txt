@@ -172,3 +172,4 @@
 2026-01-19 19:29 Fast-path builtin `+`/`-`/`*`/`/`/`=` calls with literal args in the compiled evaluator + tests
 2026-01-19 20:03 Add a minimal tree-sitter grammar for `.zl` under `editors/tree-sitter-zsh-lisp`
 2026-01-19 20:29 Add prelude helper `exec-parallel` (detached `exec` + `wait`) for running commands concurrently + tests
+2026-01-19 20:49 Make `shell/quote` and `shell/template` accept non-string args (stringify like `str`) + tests
