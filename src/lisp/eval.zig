@@ -406,6 +406,18 @@ fn evalQuote(allocator: std.mem.Allocator, items: []const Value) anyerror!Value 
 fn evalIf(allocator: std.mem.Allocator, env: *Env, items: []const Value) anyerror!Value {
     if (items.len < 3 or items.len > 4) return errors.failExpectedArity("if", 2, 3, items.len - 1);
 
+    const cond_truthy: ?bool = switch (items[1]) {
+        .nil => false,
+        .boolean => |b| b,
+        .integer, .float, .string, .keyword => true,
+        else => null,
+    };
+    if (cond_truthy) |truthy| {
+        if (truthy) return eval(allocator, env, items[2]);
+        if (items.len == 4) return eval(allocator, env, items[3]);
+        return .nil;
+    }
+
     var cond = try eval(allocator, env, items[1]);
     defer cond.deinit(allocator);
 
@@ -1452,6 +1464,18 @@ fn evalCompiledList(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
 
 fn evalIfCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda.CompiledList) anyerror!Value {
     if (list.items.len < 3 or list.items.len > 4) return errors.failExpectedArity("if", 2, 3, list.items.len - 1);
+
+    const cond_truthy: ?bool = switch (list.compiled_items[1]) {
+        .nil => false,
+        .boolean => |b| b,
+        .integer, .float, .string, .keyword => true,
+        else => null,
+    };
+    if (cond_truthy) |truthy| {
+        if (truthy) return evalCompiled(allocator, env, list.compiled_items[2]);
+        if (list.items.len == 4) return evalCompiled(allocator, env, list.compiled_items[3]);
+        return .nil;
+    }
 
     var cond = try evalCompiled(allocator, env, list.compiled_items[1]);
     defer cond.deinit(allocator);
@@ -9598,6 +9622,67 @@ test "eval supports if, do, and def!" {
         var out = try evalOne(allocator, env, "(do (def! a 4) (+ a 1))");
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(i64, 5), out.integer);
+    }
+}
+
+test "if skips allocations for literal string/keyword conditions" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const reader_mod = @import("reader.zig");
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    const fail_allocator = failing.allocator();
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(if \"x\" 1 2)");
+        defer ast.deinit(allocator);
+
+        var out = try eval(fail_allocator, env, ast);
+        defer out.deinit(fail_allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(if :k 1 2)");
+        defer ast.deinit(allocator);
+
+        var out = try eval(fail_allocator, env, ast);
+        defer out.deinit(fail_allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+}
+
+test "compiled if skips allocations for literal string/keyword conditions" {
+    const allocator = std.testing.allocator;
+    const env = try initCoreEnv(allocator);
+    defer env.teardown();
+
+    const reader_mod = @import("reader.zig");
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    const fail_allocator = failing.allocator();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(if \"x\" 1 2)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(fail_allocator, env, compiled);
+        defer out.deinit(fail_allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
+    }
+
+    {
+        var ast = try reader_mod.readOne(allocator, "(if :k 1 2)");
+        defer ast.deinit(allocator);
+        const compiled = try compileExpr(arena.allocator(), &ast);
+
+        var out = try evalCompiled(fail_allocator, env, compiled);
+        defer out.deinit(fail_allocator);
+        try std.testing.expectEqual(@as(i64, 1), out.integer);
     }
 }
 

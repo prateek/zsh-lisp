@@ -89,6 +89,7 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Trace events (`:trace`) write to the trace writer (`zsh_lisp.lisp.setTraceWriter`); `setStderrWriter` doesn’t affect it (default: process stderr).
 - Zig time: use `std.Thread.sleep(<ns>)` for sleeps (Zig 0.15 has no `std.time.sleep`).
 - Zig random: for deterministic tests use `var prng = std.Random.DefaultPrng.init(std.testing.random_seed); const random = prng.random();`.
+- Zig tests: use `std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 })` to assert a code path does zero allocations (parse/setup with a separate allocator).
 - Zig 0.15 `std.fmt`: `fmtSliceHexLower` doesn’t exist; use `std.fmt.bytesToHex(<bytes>, .lower)` for hex encoding.
 - Zig format strings: escape literal `{`/`}` in `std.fmt.allocPrint` with `{{`/`}}` (easy to hit when embedding Lisp maps like `{:stdio :capture}` in test strings).
 - Zig JSON: `std.json.Stringify.value(...)` expects a `*std.Io.Writer`; for test capture use `var out = std.io.Writer.Allocating.init(allocator); defer out.deinit();` then pass `&out.writer` and assert on `out.written()`.
