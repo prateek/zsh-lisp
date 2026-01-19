@@ -8185,6 +8185,18 @@ test "collection builtins: count/first/rest/nth/get/assoc/dissoc" {
         defer out.deinit(allocator);
         try std.testing.expect(std.meta.activeTag(out) == .nil);
     }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [m {:a 1 :b 2} m2 (assoc m :a 99)] (= m {:a 1 :b 2}))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [m {:a 1 :b 2} m2 (dissoc m :a)] (= m {:a 1 :b 2}))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
 }
 
 test "collection builtins: conj" {
@@ -8230,6 +8242,24 @@ test "collection builtins: conj" {
         try std.testing.expectEqual(@as(usize, 3), out.set.len);
         var expected_items = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } };
         try std.testing.expect(Value.eql(out, .{ .set = expected_items[0..] }));
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [v [1 2] v2 (conj v 3)] (= v [1 2]))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [l (list 1 2) l2 (conj l 3)] (= l (list 1 2)))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
+    }
+
+    {
+        var out = try evalOne(allocator, env, "(let* [s #{1 2} s2 (conj s 3)] (= s #{1 2}))");
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(true, out.boolean);
     }
 
     try std.testing.expectError(error.ExpectedCollection, evalOne(allocator, env, "(conj 1 2)"));

@@ -103,6 +103,7 @@ Must:
 
 Should:
 - Persistent/immutable data structures by default.
+- Status (prototype, 2026-01-19): Core collection operations (`assoc`/`dissoc`/`conj`) return new values and do not mutate their inputs.
 - A small, principled stdlib (collections, strings, paths, time, concurrency primitives).
 - Status (prototype, 2026-01-17): Add `str` and `pr-str` for basic string concatenation and value stringification.
 - Status (prototype, 2026-01-19): Add `string/split` core builtin to split a string by a delimiter (returns a vector of strings).
