@@ -18,6 +18,7 @@ const help =
     \\  zsh-lisp repl
     \\  zsh-lisp shell
     \\  zsh-lisp lsp
+    \\  zsh-lisp dap
     \\  zsh-lisp cache [--dir <dir>]
     \\  zsh-lisp cache clear [--dir <dir>] [--parse] [--deps] [--all]
     \\  zsh-lisp deps [--dir <dir>]
@@ -39,6 +40,7 @@ const help =
     \\  - `repl` stores the last three values in `*1*`/`*2*`/`*3*`, and the last error in `*e*` (a map).
     \\  - `shell` starts a shell-first interactive mode: run shell commandlines by default, and evaluate Lisp with `, <form>`.
     \\  - `lsp` runs a minimal LSP server over stdio (supports formatting + completion + hover + diagnostics + go-to-definition).
+    \\  - `dap` runs a minimal Debug Adapter Protocol server over stdio (stop-on-error + stack traces).
     \\  - `run` exposes script args as `*args*` (a vector of strings).
     \\  - `run --trace` enables JSON trace events for `exec`/`pipe` (printed to stderr).
     \\  - `run --trace-file <path>` writes JSON trace events for `exec`/`pipe` to a file (one JSON object per line).
@@ -111,6 +113,10 @@ pub fn main() u8 {
 
     if (std.mem.eql(u8, subcommand, "lsp")) {
         return runLsp(allocator, args_z);
+    }
+
+    if (std.mem.eql(u8, subcommand, "dap")) {
+        return runDap(allocator, args_z);
     }
 
     if (std.mem.eql(u8, subcommand, "cache")) {
@@ -2612,6 +2618,506 @@ fn runLsp(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
     return code;
 }
 
+fn runDap(allocator: std.mem.Allocator, args_z: []const [:0]u8) u8 {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    const stdout = &stdout_writer.interface;
+
+    var stdin = std.fs.File.stdin().deprecatedReader();
+    return runDapWithIo(allocator, args_z, &stdin, stdout, stderr);
+}
+
+fn runDapWithIo(
+    allocator: std.mem.Allocator,
+    args_z: []const [:0]u8,
+    stdin: anytype,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+) u8 {
+    if (args_z.len != 2) return usageError();
+
+    var server: DapServer = .{
+        .allocator = allocator,
+        .stdout = stdout,
+        .stderr = stderr,
+    };
+    defer server.deinit();
+
+    const code = server.run(stdin) catch |err| {
+        stderr.print("Error: {s}\n", .{@errorName(err)}) catch {};
+        stderr.flush() catch {};
+        return 1;
+    };
+
+    stdout.flush() catch return 1;
+    return code;
+}
+
+const DapServer = struct {
+    allocator: std.mem.Allocator,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+    next_seq: u32 = 1,
+    saw_initialize: bool = false,
+    configuration_done: bool = false,
+    program_started: bool = false,
+    program_terminated: bool = false,
+    pending_terminated: bool = false,
+    launch_config: ?LaunchConfig = null,
+    last_trace: ?zsh_lisp.lisp.CapturedTrace = null,
+
+    const thread_id: u32 = 1;
+
+    const LaunchConfig = struct {
+        program: []u8,
+        args: [][]u8,
+        trace: bool,
+
+        fn deinit(self: *LaunchConfig, allocator: std.mem.Allocator) void {
+            allocator.free(self.program);
+            for (self.args) |arg| allocator.free(arg);
+            allocator.free(self.args);
+            self.* = undefined;
+        }
+    };
+
+    fn deinit(self: *DapServer) void {
+        if (self.launch_config) |*cfg| {
+            cfg.deinit(self.allocator);
+            self.launch_config = null;
+        }
+        if (self.last_trace) |*trace| {
+            trace.deinit(self.allocator);
+            self.last_trace = null;
+        }
+    }
+
+    fn run(self: *DapServer, stdin: anytype) !u8 {
+        while (true) {
+            const msg = (try readLspMessageAlloc(self.allocator, stdin)) orelse break;
+            defer self.allocator.free(msg);
+
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, msg, .{}) catch |err| {
+                self.stderr.print("Error: DAP parse error: {s}\n", .{@errorName(err)}) catch {};
+                self.stderr.flush() catch {};
+                continue;
+            };
+            defer parsed.deinit();
+
+            if (try self.handleMessage(parsed.value)) |exit_code| return exit_code;
+        }
+
+        return 0;
+    }
+
+    fn handleMessage(self: *DapServer, message: std.json.Value) !?u8 {
+        const obj = switch (message) {
+            .object => |o| o,
+            else => return null,
+        };
+
+        const type_val = obj.get("type") orelse return null;
+        const msg_type = switch (type_val) {
+            .string => |s| s,
+            else => return null,
+        };
+
+        if (!std.mem.eql(u8, msg_type, "request")) return null;
+
+        const seq = jsonU32Field(message, "seq") orelse return null;
+        const command = jsonStringField(message, "command") orelse return null;
+        const args = obj.get("arguments");
+
+        if (std.mem.eql(u8, command, "initialize")) {
+            self.saw_initialize = true;
+            self.configuration_done = false;
+            self.program_started = false;
+            self.program_terminated = false;
+            self.pending_terminated = false;
+            if (self.launch_config) |*cfg| {
+                cfg.deinit(self.allocator);
+                self.launch_config = null;
+            }
+            if (self.last_trace) |*trace| {
+                trace.deinit(self.allocator);
+                self.last_trace = null;
+            }
+
+            const Body = struct {
+                supportsConfigurationDoneRequest: bool = true,
+                supportsEvaluateForHovers: bool = false,
+            };
+            try self.sendResponse(seq, command, Body{});
+            try self.sendEvent("initialized", struct {}{});
+            return null;
+        }
+
+        if (!self.saw_initialize) {
+            try self.sendErrorResponse(seq, command, "expected initialize");
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "launch")) {
+            const cfg = self.parseLaunchConfig(args) catch |err| {
+                try self.sendErrorResponse(seq, command, @errorName(err));
+                return null;
+            };
+            if (self.launch_config) |*old| old.deinit(self.allocator);
+            self.launch_config = cfg;
+
+            try self.sendResponse(seq, command, struct {}{});
+            try self.maybeStartProgram();
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "configurationDone")) {
+            self.configuration_done = true;
+            try self.sendResponse(seq, command, struct {}{});
+            try self.maybeStartProgram();
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "threads")) {
+            const Thread = struct {
+                id: u32,
+                name: []const u8,
+            };
+            const Body = struct {
+                threads: []const Thread,
+            };
+            const threads: []const Thread = &.{.{ .id = thread_id, .name = "main" }};
+            try self.sendResponse(seq, command, Body{ .threads = threads });
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "stackTrace")) {
+            const FrameSource = struct {
+                name: ?[]const u8 = null,
+                path: ?[]const u8 = null,
+            };
+            const StackFrame = struct {
+                id: u32,
+                name: []const u8,
+                source: ?FrameSource = null,
+                line: u32 = 1,
+                column: u32 = 1,
+            };
+            const Body = struct {
+                stackFrames: []const StackFrame,
+                totalFrames: u32,
+            };
+
+            if (self.last_trace) |trace| {
+                const frames = try self.allocator.alloc(StackFrame, trace.frames.len);
+                defer self.allocator.free(frames);
+
+                for (trace.frames, 0..) |frame, idx| {
+                    const id: u32 = @intCast(idx + 1);
+                    const src: ?FrameSource = if (frame.path) |path| .{
+                        .name = std.fs.path.basename(path),
+                        .path = path,
+                    } else null;
+                    frames[idx] = .{
+                        .id = id,
+                        .name = frame.label,
+                        .source = src,
+                        .line = @intCast(frame.line orelse 1),
+                        .column = @intCast(frame.column orelse 1),
+                    };
+                }
+
+                try self.sendResponse(seq, command, Body{ .stackFrames = frames, .totalFrames = @intCast(trace.frames.len) });
+                return null;
+            }
+
+            const empty: []const StackFrame = &.{};
+            try self.sendResponse(seq, command, Body{ .stackFrames = empty, .totalFrames = 0 });
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "setBreakpoints")) {
+            const Breakpoint = struct {
+                verified: bool = false,
+            };
+            const Body = struct {
+                breakpoints: []const Breakpoint,
+            };
+
+            const requested = if (args) |a| jsonArrayField(a, "breakpoints") else null;
+            if (requested) |items| {
+                const breakpoints = try self.allocator.alloc(Breakpoint, items.len);
+                defer self.allocator.free(breakpoints);
+                for (breakpoints) |*bp| bp.* = .{};
+                try self.sendResponse(seq, command, Body{ .breakpoints = breakpoints });
+                return null;
+            }
+
+            const empty: []const Breakpoint = &.{};
+            try self.sendResponse(seq, command, Body{ .breakpoints = empty });
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "continue")) {
+            const Body = struct {
+                allThreadsContinued: bool = true,
+            };
+            try self.sendResponse(seq, command, Body{});
+
+            const ContinuedEvent = struct {
+                threadId: u32,
+                allThreadsContinued: bool = true,
+            };
+            try self.sendEvent("continued", ContinuedEvent{ .threadId = thread_id });
+
+            if (self.pending_terminated and !self.program_terminated) {
+                self.program_terminated = true;
+                try self.sendEvent("terminated", struct {}{});
+            }
+            return null;
+        }
+
+        if (std.mem.eql(u8, command, "disconnect")) {
+            try self.sendResponse(seq, command, struct {}{});
+            return 0;
+        }
+
+        try self.sendErrorResponse(seq, command, "command not supported");
+        return null;
+    }
+
+    fn parseLaunchConfig(self: *DapServer, maybe_args: ?std.json.Value) !LaunchConfig {
+        const args = maybe_args orelse return error.MissingLaunchArguments;
+
+        const program = jsonStringField(args, "program") orelse return error.MissingLaunchProgram;
+        const trace_enabled = jsonBoolField(args, "trace") orelse false;
+
+        const args_array = jsonArrayField(args, "args") orelse &.{};
+        var argv = std.array_list.Managed([]u8).init(self.allocator);
+        errdefer {
+            for (argv.items) |a| self.allocator.free(a);
+            argv.deinit();
+        }
+
+        for (args_array) |item| {
+            const s = switch (item) {
+                .string => |str| str,
+                else => return error.InvalidLaunchArgs,
+            };
+            const owned = try self.allocator.dupe(u8, s);
+            errdefer self.allocator.free(owned);
+            try argv.append(owned);
+        }
+
+        const program_owned = try self.allocator.dupe(u8, program);
+        errdefer self.allocator.free(program_owned);
+
+        return .{
+            .program = program_owned,
+            .args = try argv.toOwnedSlice(),
+            .trace = trace_enabled,
+        };
+    }
+
+    fn maybeStartProgram(self: *DapServer) !void {
+        if (self.program_started) return;
+        if (!self.configuration_done) return;
+        if (self.launch_config == null) return;
+        try self.startProgram();
+    }
+
+    fn startProgram(self: *DapServer) !void {
+        const cfg = self.launch_config orelse return;
+        self.program_started = true;
+
+        if (self.last_trace) |*trace| {
+            trace.deinit(self.allocator);
+            self.last_trace = null;
+        }
+
+        var stdout_alloc = std.io.Writer.Allocating.init(self.allocator);
+        defer stdout_alloc.deinit();
+        var stderr_alloc = std.io.Writer.Allocating.init(self.allocator);
+        defer stderr_alloc.deinit();
+
+        const stdout = &stdout_alloc.writer;
+        const stderr = &stderr_alloc.writer;
+
+        const prev_protocol = zsh_lisp.lisp.setExecPipeProtocolMode(true);
+        defer _ = zsh_lisp.lisp.setExecPipeProtocolMode(prev_protocol);
+
+        const script_args = try self.allocator.alloc([]const u8, cfg.args.len);
+        defer self.allocator.free(script_args);
+        for (cfg.args, 0..) |arg, i| script_args[i] = arg;
+
+        runScriptForDap(self.allocator, cfg.program, script_args, stdout, stderr, .{ .trace = cfg.trace }) catch |err| {
+            try self.sendOutputBytes("stdout", stdout_alloc.written());
+            try self.sendOutputBytes("stderr", stderr_alloc.written());
+
+            self.last_trace = try zsh_lisp.lisp.captureLastTraceAlloc(self.allocator);
+
+            var err_out = std.io.Writer.Allocating.init(self.allocator);
+            defer err_out.deinit();
+            zsh_lisp.lisp.writeError(&err_out.writer, err) catch {};
+            try self.sendOutputBytes("stderr", err_out.written());
+
+            const Body = struct {
+                reason: []const u8,
+                threadId: u32,
+                description: []const u8,
+            };
+            try self.sendEvent("stopped", Body{
+                .reason = "exception",
+                .threadId = thread_id,
+                .description = @errorName(err),
+            });
+
+            self.pending_terminated = true;
+            return;
+        };
+
+        try self.sendOutputBytes("stdout", stdout_alloc.written());
+        try self.sendOutputBytes("stderr", stderr_alloc.written());
+        self.program_terminated = true;
+        try self.sendEvent("terminated", struct {}{});
+    }
+
+    fn sendOutputBytes(self: *DapServer, category: []const u8, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+
+        if (std.unicode.utf8ValidateSlice(bytes)) {
+            const Body = struct {
+                category: []const u8,
+                output: []const u8,
+            };
+            try self.sendEvent("output", Body{
+                .category = category,
+                .output = bytes,
+            });
+            return;
+        }
+
+        const b64 = try base64Alloc(self.allocator, bytes);
+        defer self.allocator.free(b64);
+        const out = try std.fmt.allocPrint(self.allocator, "[base64] {s}\n", .{b64});
+        defer self.allocator.free(out);
+
+        const Body = struct {
+            category: []const u8,
+            output: []const u8,
+        };
+        try self.sendEvent("output", Body{
+            .category = category,
+            .output = out,
+        });
+    }
+
+    fn nextSeq(self: *DapServer) u32 {
+        const out = self.next_seq;
+        self.next_seq +%= 1;
+        return out;
+    }
+
+    fn sendResponse(self: *DapServer, request_seq: u32, command: []const u8, body: anytype) !void {
+        const Payload = struct {
+            seq: u32,
+            type: []const u8 = "response",
+            request_seq: u32,
+            success: bool = true,
+            command: []const u8,
+            body: @TypeOf(body),
+        };
+        try self.sendPayload(Payload{
+            .seq = self.nextSeq(),
+            .request_seq = request_seq,
+            .command = command,
+            .body = body,
+        });
+    }
+
+    fn sendErrorResponse(self: *DapServer, request_seq: u32, command: []const u8, message: []const u8) !void {
+        const Payload = struct {
+            seq: u32,
+            type: []const u8 = "response",
+            request_seq: u32,
+            success: bool = false,
+            command: []const u8,
+            message: []const u8,
+        };
+        try self.sendPayload(Payload{
+            .seq = self.nextSeq(),
+            .request_seq = request_seq,
+            .command = command,
+            .message = message,
+        });
+    }
+
+    fn sendEvent(self: *DapServer, event: []const u8, body: anytype) !void {
+        const Payload = struct {
+            seq: u32,
+            type: []const u8 = "event",
+            event: []const u8,
+            body: @TypeOf(body),
+        };
+        try self.sendPayload(Payload{
+            .seq = self.nextSeq(),
+            .event = event,
+            .body = body,
+        });
+    }
+
+    fn sendPayload(self: *DapServer, payload: anytype) !void {
+        var out: std.io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+
+        const writer = &out.writer;
+        try std.json.Stringify.value(payload, .{}, writer);
+
+        const body = out.written();
+        try self.stdout.print("Content-Length: {d}\r\n\r\n", .{body.len});
+        try self.stdout.writeAll(body);
+        try self.stdout.flush();
+    }
+};
+
+fn runScriptForDap(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    script_args: []const []const u8,
+    stdout: *std.io.Writer,
+    stderr: *std.io.Writer,
+    options: RunProgramOptions,
+) anyerror!void {
+    var cache_key_path: ?[]u8 = null;
+    defer if (cache_key_path) |buf| allocator.free(buf);
+
+    var cache_key: []const u8 = path;
+    cache_key_path = std.fs.cwd().realpathAlloc(allocator, path) catch null;
+    if (cache_key_path) |abs| cache_key = abs;
+
+    const stat = std.fs.cwd().statFile(cache_key) catch null;
+    if (stat) |s| {
+        const mtime: i64 = @intCast(s.mtime);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        const cached_opt = try zsh_lisp.lisp.readCacheForFileAlloc(arena_allocator, std.fs.cwd(), cache_key, s.size, mtime, null);
+        if (cached_opt) |cached_const| {
+            var cached = cached_const;
+            return runCachedProgram(arena_allocator, &cached, path, script_args, stdout, stderr, options);
+        }
+    }
+
+    const source = try std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024);
+    defer allocator.free(source);
+
+    return runProgram(allocator, source, path, script_args, stdout, stderr, options);
+}
+
 const LspPosition = struct {
     line: u32,
     character: u32,
@@ -3440,6 +3946,14 @@ fn jsonU32Field(value: std.json.Value, key: []const u8) ?u32 {
     if (int_value < 0) return null;
     if (int_value > std.math.maxInt(u32)) return null;
     return @intCast(int_value);
+}
+
+fn jsonBoolField(value: std.json.Value, key: []const u8) ?bool {
+    const field = jsonObjectField(value, key) orelse return null;
+    return switch (field) {
+        .bool => |b| b,
+        else => null,
+    };
 }
 
 fn lspDocEndPositionUtf16(text: []const u8) LspPosition {
@@ -8745,6 +9259,118 @@ test "deps installs git and path deps and writes deps.lock.zl" {
     const path_lib = try project_dir.readFileAlloc(allocator, ".zsh-lisp/deps/bar/lib.zl", 1024 * 1024);
     defer allocator.free(path_lib);
     try std.testing.expect(std.mem.indexOf(u8, path_lib, "from-path") != null);
+}
+
+test "dap runs a script, captures output, and reports a stack trace on error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("project");
+    try tmp.dir.writeFile(.{
+        .sub_path = "project/main.zl",
+        .data =
+        \\(do
+        \\  (println "hello")
+        \\  (exec {:stdio :inherit} "/bin/sh" "-c" "echo world; exit 1"))
+        \\
+        ,
+    });
+
+    const script_abs = try tmp.dir.realpathAlloc(allocator, "project/main.zl");
+    defer allocator.free(script_abs);
+
+    var input = std.array_list.Managed(u8).init(allocator);
+    defer input.deinit();
+
+    const w = input.writer();
+
+    const init_req = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}";
+    try w.print("Content-Length: {d}\r\n\r\n{s}", .{ init_req.len, init_req });
+
+    const launch_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\",\"args\":[],\"trace\":false}}}}",
+        .{script_abs},
+    );
+    defer allocator.free(launch_req);
+    try w.print("Content-Length: {d}\r\n\r\n{s}", .{ launch_req.len, launch_req });
+
+    const config_req = "{\"seq\":3,\"type\":\"request\",\"command\":\"configurationDone\"}";
+    try w.print("Content-Length: {d}\r\n\r\n{s}", .{ config_req.len, config_req });
+
+    const stack_req = "{\"seq\":4,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{}}";
+    try w.print("Content-Length: {d}\r\n\r\n{s}", .{ stack_req.len, stack_req });
+
+    const disconnect_req = "{\"seq\":5,\"type\":\"request\",\"command\":\"disconnect\"}";
+    try w.print("Content-Length: {d}\r\n\r\n{s}", .{ disconnect_req.len, disconnect_req });
+
+    var stdin_stream = std.io.fixedBufferStream(input.items);
+    var stdin_reader = stdin_stream.reader();
+
+    const arg0_z = try allocator.dupeZ(u8, "zsh-lisp");
+    defer allocator.free(arg0_z);
+    const arg1_z = try allocator.dupeZ(u8, "dap");
+    defer allocator.free(arg1_z);
+    const args_z = [_][:0]u8{ arg0_z, arg1_z };
+
+    var stdout_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stdout_alloc.deinit();
+    var stderr_alloc = std.io.Writer.Allocating.init(allocator);
+    defer stderr_alloc.deinit();
+
+    const code = runDapWithIo(allocator, args_z[0..], &stdin_reader, &stdout_alloc.writer, &stderr_alloc.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    var out_stream = std.io.fixedBufferStream(stdout_alloc.written());
+    var out_reader = out_stream.reader();
+
+    var saw_initialized = false;
+    var saw_output = false;
+    var saw_stopped = false;
+    var saw_stack_trace = false;
+
+    while (true) {
+        const msg = (try readLspMessageAlloc(allocator, &out_reader)) orelse break;
+        defer allocator.free(msg);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, msg, .{});
+        defer parsed.deinit();
+
+        const msg_type = jsonStringField(parsed.value, "type") orelse continue;
+
+        if (std.mem.eql(u8, msg_type, "event")) {
+            const event = jsonStringField(parsed.value, "event") orelse continue;
+
+            if (std.mem.eql(u8, event, "initialized")) saw_initialized = true;
+
+            if (std.mem.eql(u8, event, "output")) {
+                const body = jsonObjectField(parsed.value, "body") orelse continue;
+                const output = jsonStringField(body, "output") orelse continue;
+                if (std.mem.indexOf(u8, output, "hello") != null and std.mem.indexOf(u8, output, "world") != null) {
+                    saw_output = true;
+                }
+            }
+
+            if (std.mem.eql(u8, event, "stopped")) saw_stopped = true;
+        } else if (std.mem.eql(u8, msg_type, "response")) {
+            const command = jsonStringField(parsed.value, "command") orelse continue;
+
+            if (std.mem.eql(u8, command, "stackTrace")) {
+                const body = jsonObjectField(parsed.value, "body") orelse continue;
+                const frames = jsonArrayField(body, "stackFrames") orelse continue;
+                if (frames.len > 0) saw_stack_trace = true;
+            }
+        }
+    }
+
+    try std.testing.expect(saw_initialized);
+    try std.testing.expect(saw_output);
+    try std.testing.expect(saw_stopped);
+    try std.testing.expect(saw_stack_trace);
 }
 
 test "cache shows cache locations and clears parse cache by default" {

@@ -22,6 +22,7 @@ pub const setLoadDirFromPath = @import("lisp/eval.zig").setLoadDirFromPath;
 pub const setTraceWriter = @import("lisp/eval.zig").setTraceWriter;
 pub const setStdoutWriter = @import("lisp/eval.zig").setStdoutWriter;
 pub const setStderrWriter = @import("lisp/eval.zig").setStderrWriter;
+pub const setExecPipeProtocolMode = @import("lisp/eval.zig").setExecPipeProtocolMode;
 pub const writeValue = @import("lisp/printer.zig").writeValue;
 pub const valueToStringAlloc = @import("lisp/printer.zig").valueToStringAlloc;
 pub const writeError = @import("lisp/errors.zig").writeError;

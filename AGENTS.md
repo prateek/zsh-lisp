@@ -27,6 +27,8 @@ Build a modern Lisp designed for shell automation that exposes zsh power with Li
 - Shell-mode exec defaults to no startup files; use `--shell-rc` (CLI) or `:shell-rc true` with `:shell true` (Lisp) to allow reading startup files (zsh: omits `-f`; bash: omits `--noprofile --norc`).
 - Shell-mode exec can override the shell executable: `--shell-bin <path>` (CLI) or `:shell-bin "<path>"` with `:shell true` (Lisp). For tests without zsh: `(exec {:shell true :shell-bin "/bin/echo"} "HELLO")`.
 - Run language server (LSP over stdio): `zig build run -- lsp`
+- Run debug adapter (DAP over stdio): `zig build run -- dap`
+- Note: stdio protocol servers (LSP/DAP) use stdout for messages; use `zsh_lisp.lisp.setExecPipeProtocolMode(true)` when evaluating code under the server so `exec`/`pipe` don’t inherit stdout/stderr (prevents corrupting the protocol stream).
 - Run benchmarks (JSON): `zig build run -- bench` (tune with `--startup-iters <n>`, `--eval-iters <n>`, `--no-startup`, `--no-eval`; enforce default budgets with `--check` (defaults apply only when no budget flags are provided), override via `--check --max-startup-p95-ms <n> --max-startup-run-p95-ms <n> --max-eval-ns-per-op <n>`)
 - VS Code syntax highlighting extension: `mkdir -p ~/.vscode/extensions && ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/zsh-lisp`
 - LSP best-effort parsing for editor buffers: loop `Reader.readNext(...)` and stop on error (instead of `readAll*`) so features can work on incomplete forms.

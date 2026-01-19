@@ -31,6 +31,7 @@ const ExecContext = struct {
 
 threadlocal var active_exec_context: ?*const ExecContext = null;
 threadlocal var active_exec_stub: ?[]const MapEntry = null;
+threadlocal var active_exec_pipe_protocol_mode: bool = false;
 threadlocal var active_trace_writer: ?*std.io.Writer = null;
 threadlocal var active_stdout_writer: ?*std.io.Writer = null;
 threadlocal var active_stderr_writer: ?*std.io.Writer = null;
@@ -50,6 +51,12 @@ pub fn setStdoutWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
 pub fn setStderrWriter(writer: ?*std.io.Writer) ?*std.io.Writer {
     const prev = active_stderr_writer;
     active_stderr_writer = writer;
+    return prev;
+}
+
+pub fn setExecPipeProtocolMode(enabled: bool) bool {
+    const prev = active_exec_pipe_protocol_mode;
+    active_exec_pipe_protocol_mode = enabled;
     return prev;
 }
 
@@ -2854,6 +2861,29 @@ fn printBuiltin(stream: PrintStream, args: []const Value, newline: bool) anyerro
     try printBuiltinToWriter(writer, args, newline);
 }
 
+fn writeBytesToPrintStream(stream: PrintStream, bytes: []const u8) anyerror!void {
+    const maybe_writer: ?*std.io.Writer = switch (stream) {
+        .stdout => active_stdout_writer,
+        .stderr => active_stderr_writer,
+    };
+
+    if (maybe_writer) |writer| {
+        try writer.writeAll(bytes);
+        try writer.flush();
+        return;
+    }
+
+    var buf: [4096]u8 = undefined;
+    var file_writer = switch (stream) {
+        .stdout => std.fs.File.stdout().writerStreaming(&buf),
+        .stderr => std.fs.File.stderr().writerStreaming(&buf),
+    };
+    const writer = &file_writer.interface;
+
+    try writer.writeAll(bytes);
+    try writer.flush();
+}
+
 fn builtinPrint(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
     _ = allocator;
     try printBuiltin(.stdout, args, false);
@@ -3926,6 +3956,8 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var check_exit = true;
     var stdout_stream: ExecStream = .capture;
     var stderr_stream: ExecStream = .capture;
+    var forward_stdout = false;
+    var forward_stderr = false;
     var max_output_bytes: usize = 1024 * 1024;
     var stdin: ExecStdin = .none;
     var stdin_owned: ?[]u8 = null;
@@ -3964,6 +3996,13 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             );
         },
         else => {},
+    }
+
+    if (active_exec_pipe_protocol_mode) {
+        forward_stdout = stdout_stream == .inherit;
+        forward_stderr = stderr_stream == .inherit;
+        if (forward_stdout) stdout_stream = .capture;
+        if (forward_stderr) stderr_stream = .capture;
     }
 
     if (active_exec_stub) |stubs| {
@@ -4350,9 +4389,33 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
 
     if (check_exit) {
         switch (term) {
-            .Exited => |code| if (code != 0) return errors.failExecNonZeroExit(term),
-            .Signal, .Stopped => return errors.failExecSignaled(term),
-            else => return errors.failExecFailed(term),
+            .Exited => |code| if (code != 0) {
+                if (forward_stdout) {
+                    if (stdout_bytes) |buf| try writeBytesToPrintStream(.stdout, buf);
+                }
+                if (forward_stderr) {
+                    if (stderr_bytes) |buf| try writeBytesToPrintStream(.stderr, buf);
+                }
+                return errors.failExecNonZeroExit(term);
+            },
+            .Signal, .Stopped => {
+                if (forward_stdout) {
+                    if (stdout_bytes) |buf| try writeBytesToPrintStream(.stdout, buf);
+                }
+                if (forward_stderr) {
+                    if (stderr_bytes) |buf| try writeBytesToPrintStream(.stderr, buf);
+                }
+                return errors.failExecSignaled(term);
+            },
+            else => {
+                if (forward_stdout) {
+                    if (stdout_bytes) |buf| try writeBytesToPrintStream(.stdout, buf);
+                }
+                if (forward_stderr) {
+                    if (stderr_bytes) |buf| try writeBytesToPrintStream(.stderr, buf);
+                }
+                return errors.failExecFailed(term);
+            },
         }
     }
 
@@ -4427,6 +4490,13 @@ fn builtinExec(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         stderr_b64_owned = null;
     }
     count += 1;
+
+    if (forward_stdout) {
+        if (stdout_bytes) |buf| try writeBytesToPrintStream(.stdout, buf);
+    }
+    if (forward_stderr) {
+        if (stderr_bytes) |buf| try writeBytesToPrintStream(.stderr, buf);
+    }
 
     if (stdout_bytes) |buf| {
         if (stdout_str == null) allocator.free(buf);
@@ -4945,6 +5015,8 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     var check_exit = true;
     var stdout_stream: ExecStream = .inherit;
     var stderr_stream: ExecStream = .inherit;
+    var forward_stdout = false;
+    var forward_stderr = false;
     var max_output_bytes: usize = 1024 * 1024;
     var stdin: ExecStdin = .none;
     var stdin_owned: ?[]u8 = null;
@@ -4976,6 +5048,13 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
             );
         },
         else => {},
+    }
+
+    if (active_exec_pipe_protocol_mode) {
+        forward_stdout = stdout_stream == .inherit;
+        forward_stderr = stderr_stream == .inherit;
+        if (forward_stdout) stdout_stream = .capture;
+        if (forward_stderr) stderr_stream = .capture;
     }
 
     if (cmd_args.len < 2) return errors.failExpectedArity("pipe", 2, null, cmd_args.len);
@@ -5326,7 +5405,15 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
     if (trace) emitPipeTraceBestEffort(allocator, argvs, terms, cwd, duration_ms);
 
     if (check_exit) {
-        if (pipeCheckError(terms)) |err| return err;
+        if (pipeCheckError(terms)) |err| {
+            if (forward_stdout) {
+                if (stdout_bytes) |buf| try writeBytesToPrintStream(.stdout, buf);
+            }
+            if (forward_stderr) {
+                if (stderr_bytes) |buf| try writeBytesToPrintStream(.stderr, buf);
+            }
+            return err;
+        }
     }
 
     var stages_value = try pipeStagesValue(allocator, terms);
@@ -5414,6 +5501,13 @@ fn builtinPipe(allocator: std.mem.Allocator, args: []const Value) anyerror!Value
         stderr_b64_owned = null;
     }
     count += 1;
+
+    if (forward_stdout) {
+        if (stdout_for_b64) |buf| try writeBytesToPrintStream(.stdout, buf);
+    }
+    if (forward_stderr) {
+        if (stderr_for_b64) |buf| try writeBytesToPrintStream(.stderr, buf);
+    }
 
     if (stdout_bytes) |buf| allocator.free(buf);
     if (stderr_bytes) |buf| allocator.free(buf);
