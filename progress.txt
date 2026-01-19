@@ -166,3 +166,4 @@
 2026-01-19 17:02 Optimize `if` by skipping evaluation of literal conditions to avoid allocations (interpreter + compiled eval) + tests
 2026-01-19 17:29 Detect circular `require` dependencies (error on cycles) + tests
 2026-01-19 18:03 Add `and`/`or` short-circuit special forms + compiled eval + check/LSP wiring + tests
+2026-01-19 18:26 Optimize compiled-eval value evaluation to preallocate output slices (avoid ArrayList growth)

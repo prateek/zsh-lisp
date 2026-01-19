@@ -1759,19 +1759,19 @@ fn evalCallCompiled(allocator: std.mem.Allocator, env: *Env, list: *const Lambda
 }
 
 fn evalCompiledValues(allocator: std.mem.Allocator, env: *Env, items: []const Lambda.CompiledExpr) anyerror![]Value {
-    var out = std.array_list.Managed(Value).init(allocator);
+    const out = try allocator.alloc(Value, items.len);
+    var i: usize = 0;
     errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit();
+        for (out[0..i]) |*item| item.deinit(allocator);
+        allocator.free(out);
     }
 
     for (items) |item| {
-        var evaluated = try evalCompiled(allocator, env, item);
-        errdefer evaluated.deinit(allocator);
-        try out.append(evaluated);
+        out[i] = try evalCompiled(allocator, env, item);
+        i += 1;
     }
 
-    return out.toOwnedSlice();
+    return out;
 }
 
 fn evalCompiledSetValues(allocator: std.mem.Allocator, env: *Env, items: []const Lambda.CompiledExpr) anyerror![]Value {

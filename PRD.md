@@ -256,6 +256,7 @@ Must:
 - Status (prototype, 2026-01-19): Store compiled top-level forms in the on-disk parse cache and reuse them on cache hits for `run` and `load`/`require` to skip per-run compilation.
 - Status (prototype, 2026-01-19): Reduce compiled-eval overhead by skipping compilation of quoted subtrees and non-compiled special forms (they fall back to the interpreter).
 - Status (prototype, 2026-01-19): Reduce compiled-eval call overhead by evaluating small argument lists without per-call heap allocations (stack fast path).
+- Status (prototype, 2026-01-19): Reduce compiled-eval call overhead for larger argument lists by allocating the evaluated args slice up front (no incremental ArrayList growth).
 - Status (prototype, 2026-01-19): Optimize `if` by skipping evaluation of literal conditions (nil/bool/number/string/keyword) so truthiness checks don’t allocate (interpreter + compiled eval).
 - Status (prototype, 2026-01-19): Evaluate `load`/`require` file forms via the compiled evaluator (`evalFormsCompiled`) for faster module loading (especially parse-cache hits).
 - Status (prototype, 2026-01-19): Evaluate top-level forms via the compiled evaluator (`evalFormsCompiled`) for faster script execution; `with-exec`, `with-exec-stub`, and `with-pipe-stub` are compiled-eval supported (no interpreter fallback) and can be stored in `.zlpc` compiled forms.
