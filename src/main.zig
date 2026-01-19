@@ -635,7 +635,7 @@ fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *s
     if (mode == .print) {
         formatSourceWithOptions(allocator, source, stdout, .{ .drop_comments = drop_comments }) catch |err| {
             if (err == error.CommentsNotSupported) {
-                stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
+                stderr.writeAll("Error: `fmt` does not preserve comments inside forms yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
                 flushIfPossible(stderr) catch {};
                 return 1;
             }
@@ -652,7 +652,7 @@ fn runFmtWithIo(allocator: std.mem.Allocator, args_z: []const [:0]u8, stdout: *s
 
     formatSourceWithOptions(allocator, source, formatted.writer(), .{ .drop_comments = drop_comments }) catch |err| {
         if (err == error.CommentsNotSupported) {
-            stderr.writeAll("Error: `fmt` does not preserve comments yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
+            stderr.writeAll("Error: `fmt` does not preserve comments inside forms yet; refusing to format to avoid dropping them. Use `--drop-comments` to drop comments.\n") catch {};
             flushIfPossible(stderr) catch {};
             return 1;
         }
@@ -6927,13 +6927,18 @@ fn formatSource(allocator: std.mem.Allocator, source: []const u8, stdout: anytyp
 fn formatSourceWithOptions(allocator: std.mem.Allocator, source: []const u8, stdout: anytype, options: FormatSourceOptions) anyerror!void {
     const parts = shebang.splitShebang(source);
 
-    const parsed = try zsh_lisp.lisp.readAllWithMeta(allocator, parts.rest);
+    const parsed = try zsh_lisp.lisp.readAllForFmt(allocator, parts.rest);
     defer {
-        for (parsed.forms) |*form| form.deinit(allocator);
-        allocator.free(parsed.forms);
+        for (parsed.items) |*item| {
+            switch (item.*) {
+                .comment => {},
+                .form => |*form| form.deinit(allocator),
+            }
+        }
+        allocator.free(parsed.items);
     }
 
-    if (parsed.saw_comment and !options.drop_comments) return error.CommentsNotSupported;
+    if (parsed.saw_comment_in_form and !options.drop_comments) return error.CommentsNotSupported;
 
     if (parts.line) |line| {
         try stdout.writeAll(line);
@@ -6942,9 +6947,18 @@ fn formatSourceWithOptions(allocator: std.mem.Allocator, source: []const u8, std
         }
     }
 
-    for (parsed.forms) |form| {
-        try zsh_lisp.lisp.writeValue(stdout, form);
-        try stdout.writeByte('\n');
+    for (parsed.items) |item| {
+        switch (item) {
+            .comment => |comment| {
+                if (options.drop_comments) continue;
+                try stdout.writeAll(comment);
+                try stdout.writeByte('\n');
+            },
+            .form => |form| {
+                try zsh_lisp.lisp.writeValue(stdout, form);
+                try stdout.writeByte('\n');
+            },
+        }
     }
 }
 
@@ -8840,13 +8854,24 @@ test "formatSource preserves shebang line" {
     try std.testing.expectEqualStrings("#!/usr/bin/env zsh-lisp\n(+ 1 2)\n", out.items);
 }
 
-test "formatSource refuses to format sources with comments" {
+test "formatSource preserves top-level comments" {
     const allocator = std.testing.allocator;
 
     var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
 
-    const source = "(+ 1 2) ; keep this\n";
+    const source = "( + 1 2 ) ; keep this\n; another\n(+ 3 4)\n";
+    try formatSource(allocator, source, out.writer());
+    try std.testing.expectEqualStrings("(+ 1 2)\n; keep this\n; another\n(+ 3 4)\n", out.items);
+}
+
+test "formatSource refuses to format comments inside forms" {
+    const allocator = std.testing.allocator;
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+
+    const source = "(+ 1 ; keep this\n 2)\n";
     try std.testing.expectError(error.CommentsNotSupported, formatSource(allocator, source, out.writer()));
     try std.testing.expectEqualStrings("", out.items);
 }
@@ -9022,9 +9047,9 @@ test "fmt --no-config ignores .zsh-lisp/config.zl" {
 
     const args_z = [_][:0]u8{ arg0_z, arg1_z, no_config_z, path_z };
     const code = runFmtWithIo(allocator, args_z[0..], &stdout_alloc.writer, &stderr_alloc.writer);
-    try std.testing.expectEqual(@as(u8, 1), code);
-    try std.testing.expectEqualStrings("", stdout_alloc.written());
-    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "refusing to format") != null);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("(+ 1 2)\n; keep this\n", stdout_alloc.written());
+    try std.testing.expectEqualStrings("", stderr_alloc.written());
 }
 
 test "fmt ignores empty .zsh-lisp/config.zl" {

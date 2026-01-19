@@ -60,6 +60,38 @@ pub const Reader = struct {
         };
     }
 
+    pub fn readNextForFmt(self: *Reader, allocator: std.mem.Allocator) ReadError!?ReadFmtItem {
+        reader_diagnostics.clearReaderErrorContext();
+
+        while (self.peek()) |ch| {
+            if (!std.ascii.isWhitespace(ch)) break;
+            _ = self.advance();
+        }
+
+        if (self.eof()) return null;
+
+        if (self.peek() == ';') {
+            const start = self.index;
+            _ = self.advance();
+            while (self.peek()) |ch| {
+                if (ch == '\n') break;
+                _ = self.advance();
+            }
+            var end = self.index;
+            if (end > start and self.input[end - 1] == '\r') end -= 1;
+            if (self.peek() == '\n') _ = self.advance();
+
+            return .{ .comment = self.input[start..end] };
+        }
+
+        const next = self.readForm(allocator) catch |err| {
+            const loc = self.location();
+            reader_diagnostics.captureReaderError(err, loc.index, loc.line, loc.column);
+            return err;
+        };
+        return .{ .form = next };
+    }
+
     fn eof(self: Reader) bool {
         return self.index >= self.input.len;
     }
@@ -375,6 +407,48 @@ pub fn readAllWithMeta(allocator: std.mem.Allocator, input: []const u8) ReadErro
     return .{
         .forms = try out.toOwnedSlice(),
         .saw_comment = reader.saw_comment,
+    };
+}
+
+pub const ReadFmtItem = union(enum) {
+    form: Value,
+    comment: []const u8,
+};
+
+pub const ReadAllForFmtResult = struct {
+    items: []ReadFmtItem,
+    saw_comment_in_form: bool,
+};
+
+pub fn readAllForFmt(allocator: std.mem.Allocator, input: []const u8) ReadError!ReadAllForFmtResult {
+    var reader = Reader.init(input);
+
+    var out = std.array_list.Managed(ReadFmtItem).init(allocator);
+    errdefer {
+        for (out.items) |*item| {
+            switch (item.*) {
+                .comment => {},
+                .form => |*form| form.deinit(allocator),
+            }
+        }
+        out.deinit();
+    }
+
+    while (true) {
+        const next = try reader.readNextForFmt(allocator) orelse break;
+        errdefer switch (next) {
+            .comment => {},
+            .form => |form| {
+                var tmp = form;
+                tmp.deinit(allocator);
+            },
+        };
+        try out.append(next);
+    }
+
+    return .{
+        .items = try out.toOwnedSlice(),
+        .saw_comment_in_form = reader.saw_comment,
     };
 }
 
